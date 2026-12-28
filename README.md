@@ -67,13 +67,17 @@ These numbers measure deterministic local verifier logic only — not live LLM i
 
 ## Cross-Harness Lifecycle & AST Mutation Arena
 
-Separately from the 36-case synthetic harness above, an offline stdlib-only stateful multi-turn simulator and AST mutation test harness evaluates the **3 self-built suite repositories** (`Agent Verification Skills` x `Antigravity Session Radar` x `ReviewLatch`) alongside **optional external host handoff interop (`Compaction Guard`)** across `50` multi-turn lifecycle traces (`34` chaos campaigns + `16` paired benign controls) and `195` single-site AST mutants:
+Separately from the 36-case synthetic harness above, an offline stdlib-only stateful multi-turn simulator and AST mutation test harness evaluates the **3 self-built suite repositories** (`Agent Verification Skills` × `Antigravity Session Radar` × `ReviewLatch`) alongside **optional external host handoff interop ([`Compaction Guard`](https://github.com/Riho-He/antigravity-compaction-guard))** across `50` multi-turn lifecycle traces (`34` chaos campaigns + `16` paired benign controls) and `195` single-site AST mutants:
 
-- **Hardened Stack**: `34/34 (100.0%)` chaos caught, `0/16 (0.0%)` blocked benign FP (`0/16` behavioral mismatches, `0/16` schema mismatches), `0` replay drift (50 iterations), `195/195 (100.0%)` AST mutants killed (`chaos_only=90`, `killed_by_both=62`, `control_only=43`).
-- **Naive Baseline**: `0/34 (0.0%)` chaos caught, `3/16 (18.75%)` blocked benign FP (`2/16` non-blocking behavioral mismatches, `0/16` schema mismatches).
+| System | Chaos Catch Rate | Control False-Positive Rate | Behavioral Mismatches | Schema Mismatches | Replay Drift |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Naive Baseline | 0/34 (0.0%) | 3/16 (18.75%) | 2/16 (12.5%) | 0/16 (0.0%) | — |
+| **Hardened 3-Layer Stack** | **34/34 (100.0%)** | **0/16 (0.0%)** | **0/16 (0.0%)** | **0/16 (0.0%)** | **0** |
+
+- **AST Mutation Kill Score**: **195/195 (100.0%)** semantic mutants killed (`chaos_only=90`, `killed_by_both=62`, `control_only=43`; inclusive totals: `killed_by_chaos=152`, `killed_by_control=105`; `0` exception-only, `0` survived).
 - **AST Attribution**: Layer 1 AVS `25/25`, Optional External Interop (Compaction Guard) `34/34`, Layer 2 Session Radar `43/43`, Layer 3 ReviewLatch `93/93`.
 
-See [Lifecycle & Mutation Arena Guide](benchmarks/lifecycle-mutation-arena/README.md) and [Latest Arena Report](benchmarks/lifecycle-mutation-arena/REPORT.md).
+These numbers measure deterministic local Python replicas only — not live LLM inference, token cost, real GitHub merges, or IDE hook execution. See [Lifecycle & Mutation Arena Guide](benchmarks/lifecycle-mutation-arena/README.md) and [Latest Arena Report](benchmarks/lifecycle-mutation-arena/REPORT.md).
 
 ## Contributing
 

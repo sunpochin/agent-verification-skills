@@ -54,16 +54,36 @@ python3 -m unittest discover -s tests -v
 | 2. 對話連續性 | [`sunpochin/antigravity-session-radar`](https://github.com/sunpochin/antigravity-session-radar) | 亞秒級對話探索、安全閘門平行續跑與 `O(1)` 自動封存 |
 | 3. 交付門禁 | [`sunpochin/reviewlatch`](https://github.com/sunpochin/reviewlatch) | Fail-closed GitHub PR 門禁、唯讀 `audit-history`、merge-head 鎖定與跨模型審查單一真相來源 |
 
-## 離線合成基準測試（Offline Synthetic Harness Benchmark）
+## 離線基準測試套件（三層可靠性套件）
 
-以完全離線、零金鑰、純 Python 標準函式庫建立 36 題確定性基準測試（`23` 個地雷＋`13` 個良性對照組），比較單次啟發式 Bare Agent 與 3-Piece Harness 不變量（ReviewLatch + Compaction Guard + Session Radar）：
+本儲存庫在 `benchmarks/` 維護兩套**彼此獨立**的離線、決定論、零金鑰純 Python 標準函式庫基準測試，評估三層自建套件（**Agent Verification Skills** × **Antigravity Session Radar** × **ReviewLatch**）的純 Python 複本；第三方 [Compaction Guard](https://github.com/Riho-He/antigravity-compaction-guard) 明確區隔為**選用外部互通層**。
+
+### 1. `synthetic-harness` — 36 題單次驗證基準測試
+
+比較單次啟發式 Bare Agent 與 3-Piece 驗證不變量（`23` 個地雷＋`13` 個良性對照組；ReviewLatch + Session Radar + 選用 Compaction Guard 互通）：
 
 | 系統 | 地雷攔截率 | 良性誤殺率 | F1 | 中位數整組延遲 |
 | --- | ---: | ---: | ---: | ---: |
 | Bare Agent（啟發式基線） | 2/23 (8.7%) | 4/13 (30.8%) | 13.8% | 0.0356 ms |
 | **3-Piece Harness** | **23/23 (100.0%)** | **0/13 (0.0%)** | **100.0%** | **0.4995 ms** |
 
-以上數據僅量測純本地決定論驗證邏輯，不含真實 LLM 推論、token 成本、GitHub 實際合併或 IDE hook 執行。詳見[基準測試說明與履歷摘要](benchmarks/synthetic-harness/README.md)與[可重現報告](benchmarks/synthetic-harness/REPORT.md)。
+詳見[說明文件](benchmarks/synthetic-harness/README.md)與[可重現報告](benchmarks/synthetic-harness/REPORT.md)。
+
+### 2. `lifecycle-mutation-arena` — 50 軌跡／195 變異體競技場
+
+評估多回合生命週期軌跡（`34` 混沌＋`16` 良性對照）與 5 種運算子的 AST 變異體（涵蓋三層自建套件＋選用外部 Compaction Guard 互通）：
+
+| 系統 | 混沌攔截率 | 對照誤殺率 | 行為不一致率 | 結構不一致率 | 重播漂移 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Naive Baseline | 0/34 (0.0%) | 3/16 (18.75%) | 2/16 (12.5%) | 0/16 (0.0%) | — |
+| **Hardened 3-Layer Stack** | **34/34 (100.0%)** | **0/16 (0.0%)** | **0/16 (0.0%)** | **0/16 (0.0%)** | **0** |
+
+- **AST 變異擊殺分數**：**195/195 (100.0%)** 語意變異體（`chaos_only=90`、`killed_by_both=62`、`control_only=43`；含共同擊殺總計：`killed_by_chaos=152`、`killed_by_control=105`；`0` 僅例外崩潰、`0` 存活）。
+- **AST 分層歸因**：Layer 1 AVS `25/25`、選用外部互通（Compaction Guard）`34/34`、Layer 2 Session Radar `43/43`、Layer 3 ReviewLatch `93/93`。
+
+詳見[競技場說明](benchmarks/lifecycle-mutation-arena/README.md)與[可重現報告](benchmarks/lifecycle-mutation-arena/REPORT.md)。
+
+以上數據僅量測純本地決定論驗證邏輯，不含真實 LLM 推論、token 成本、GitHub 實際合併或 IDE hook 執行。
 
 ## 參與貢獻與授權
 
