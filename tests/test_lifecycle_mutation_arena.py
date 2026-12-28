@@ -209,6 +209,88 @@ class LifecycleMutationArenaTests(unittest.TestCase):
         self.assertEqual(out_same_line, "[REDACTED_PRIVATE_KEY]")
         self.assertLess(elapsed_same_line_ms, 30.0, f"2,000 same-line BEGINs took {elapsed_same_line_ms:.2f} ms")
 
+    def test_unterminated_outer_begin_never_smuggles_inner_key(self) -> None:
+        # 動態組裝合成標頭，驗證未閉合外層遇到同行或帶前綴的內層金鑰時不會漏遮內層 payload 與 END。
+        pem_rsa_hdr = "-----BEGIN RSA " + "PRIVATE KEY-----"
+        pem_ec_hdr = "-----BEGIN EC " + "PRIVATE KEY-----"
+        pem_ec_ftr = "-----END EC " + "PRIVATE KEY-----"
+        pem_pgp_hdr = "-----BEGIN PGP " + "PRIVATE KEY BLOCK-----"
+        pem_pgp_ftr = "-----END PGP " + "PRIVATE KEY BLOCK-----"
+
+        cases = [
+            (
+                "same_line_unterm_rsa_then_complete_pgp",
+                f"{pem_rsa_hdr} {pem_pgp_hdr}\nVersion: GnuPG v2\n\nSECRET_PGP_BODY\n{pem_pgp_ftr}\n\n## 5. Next\nSafe",
+                "[REDACTED_PRIVATE_KEY]\n\n## 5. Next\nSafe",
+                2,
+                ("SECRET_PGP_BODY", "Version: GnuPG v2", pem_pgp_ftr, pem_rsa_hdr, pem_pgp_hdr),
+            ),
+            (
+                "same_line_unterm_rsa_then_complete_ec_blank",
+                f"{pem_rsa_hdr} {pem_ec_hdr}\nEC_PART_1\n\nSECRET_EC_PART_2\n{pem_ec_ftr}\n\n## 5. Next\nSafe",
+                "[REDACTED_PRIVATE_KEY]\n\n## 5. Next\nSafe",
+                2,
+                ("EC_PART_1", "SECRET_EC_PART_2", pem_ec_ftr, pem_rsa_hdr, pem_ec_hdr),
+            ),
+            (
+                "log_prefix_unterm_rsa_then_complete_pgp",
+                f"{pem_rsa_hdr}\nlog1: RSA_BODY\nlog2: {pem_pgp_hdr}\nVersion: GnuPG v2\n\nSECRET_LOG_PGP\n{pem_pgp_ftr}\n\n## 5. Next\nSafe",
+                "[REDACTED_PRIVATE_KEY]\n\n## 5. Next\nSafe",
+                2,
+                ("RSA_BODY", "SECRET_LOG_PGP", "Version: GnuPG v2", pem_pgp_ftr, pem_rsa_hdr, pem_pgp_hdr),
+            ),
+            (
+                "blockquote_unterm_rsa_then_pgp",
+                f"{pem_rsa_hdr}\n> {pem_pgp_hdr}\n> Version: GnuPG v2\n\n> SECRET_QUOTE_PGP\n> {pem_pgp_ftr}\n\nSafe",
+                "[REDACTED_PRIVATE_KEY]\n\nSafe",
+                2,
+                ("SECRET_QUOTE_PGP", "Version: GnuPG v2", pem_pgp_ftr, pem_rsa_hdr, pem_pgp_hdr),
+            ),
+            (
+                "bullet_unterm_rsa_then_pgp",
+                f"{pem_rsa_hdr}\n- {pem_pgp_hdr}\n- Version: GnuPG v2\n\n- SECRET_BULLET_PGP\n- {pem_pgp_ftr}\n\nSafe",
+                "[REDACTED_PRIVATE_KEY]\n\nSafe",
+                2,
+                ("SECRET_BULLET_PGP", "Version: GnuPG v2", pem_pgp_ftr, pem_rsa_hdr, pem_pgp_hdr),
+            ),
+            (
+                "same_line_unterm_rsa_then_unterm_pgp",
+                f"{pem_rsa_hdr} {pem_pgp_hdr}\nVersion: GnuPG v2\n\nSECRET_UNTERM_PGP\n\n## 5. Next\nSafe",
+                "[REDACTED_PRIVATE_KEY]\n\n## 5. Next\nSafe",
+                1,
+                ("SECRET_UNTERM_PGP", "Version: GnuPG v2", pem_rsa_hdr, pem_pgp_hdr),
+            ),
+            (
+                "log_prefix_unterm_rsa_then_unterm_pgp",
+                f"{pem_rsa_hdr}\nlog1: RSA_BODY\nlog2: {pem_pgp_hdr}\nlog2: Version: GnuPG v2\n\nlog2: SECRET_UNTERM_LOG\n\nSafe",
+                "[REDACTED_PRIVATE_KEY]\nlog2: [REDACTED_PRIVATE_KEY]\n\nSafe",
+                2,
+                ("RSA_BODY", "SECRET_UNTERM_LOG", "Version: GnuPG v2", pem_rsa_hdr, pem_pgp_hdr),
+            ),
+            (
+                "blockquote_unterm_rsa_then_unterm_pgp",
+                f"{pem_rsa_hdr}\n> {pem_pgp_hdr}\n> Version: GnuPG v2\n\n> SECRET_UNTERM_QUOTE\n\nSafe",
+                "[REDACTED_PRIVATE_KEY]\n> [REDACTED_PRIVATE_KEY]\n\nSafe",
+                2,
+                ("SECRET_UNTERM_QUOTE", "Version: GnuPG v2", pem_rsa_hdr, pem_pgp_hdr),
+            ),
+            (
+                "bullet_unterm_rsa_then_unterm_pgp",
+                f"{pem_rsa_hdr}\n- {pem_pgp_hdr}\n- Version: GnuPG v2\n\n- SECRET_UNTERM_BULLET\n\nSafe",
+                "[REDACTED_PRIVATE_KEY]\n- [REDACTED_PRIVATE_KEY]\n\nSafe",
+                2,
+                ("SECRET_UNTERM_BULLET", "Version: GnuPG v2", pem_rsa_hdr, pem_pgp_hdr),
+            ),
+        ]
+
+        for name, sample, expected_out, expected_cnt, forbidden in cases:
+            with self.subTest(case=name):
+                out, cnt = arena_engine.redact_secrets(sample)
+                self.assertEqual(cnt, expected_cnt)
+                self.assertEqual(out, expected_out)
+                for secret_part in forbidden:
+                    self.assertNotIn(secret_part, out)
+
 
 if __name__ == "__main__":
     unittest.main()

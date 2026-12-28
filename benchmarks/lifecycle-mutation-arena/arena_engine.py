@@ -102,12 +102,13 @@ _KV_SECRET_RE = re.compile(
     r"(?im)(?:^|[\s,{])(['\"]?(?:api_key|apikey|secret_key|access_token|refresh_token|client_secret|password|passwd|private_key|webhook_secret|auth_token|aws_secret_access_key)['\"]?\s*[:=]\s*|--(?:token|api-key|password|secret)[= ])"
     r"(?:\"([^\"\r\n]{6,})\"|'([^'\r\n]{6,})'|([^\s,;\"'}\]]{6,}))"
 )
-# 改用單趟掃描而非含 [\s\S]*? 反向參照的正規表達式，避免大量未閉合 BEGIN 觸發 O(n^2) ReDoS 回溯。
+# 改用兩趟 O(n) 掃描而非含 [\s\S]*? 反向參照的正規表達式，避免未閉合 BEGIN 觸發 ReDoS 或吞掉內層成對私鑰。
 _PEM_BEGIN_RE = re.compile(r"(?i)-----BEGIN ([A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?)-----")
 _PEM_END_RE = re.compile(r"(?i)-----END ([A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?)-----")
+_PGP_ARMOR_PREFIX_RE = re.compile(r"^(?:[ \t>]|[-*+][ \t])+")
 _PGP_ARMOR_HEADER_RE = re.compile(r"^[A-Za-z0-9-]+:[ \t]")
-# 遇下一個裝甲標頭或 Markdown 標題即停止，避免殘缺私鑰區塊吞掉後續章節或另一把金鑰。
-_PEM_STOP_HEADER_RE = re.compile(r"(?i)^[ \t]*(?:-----BEGIN [A-Z0-9 ]+-----|#{1,6}[ \t]+)")
+# 任意欄位出現下一個裝甲標頭或行首 Markdown 標題即停止，防止前綴行（log/引用/條列）吞掉內層金鑰。
+_PEM_STOP_HEADER_RE = re.compile(r"(?i)(?:-----BEGIN [A-Z0-9 ]+-----|^[ \t]*#{1,6}[ \t]+)")
 
 _PLACEHOLDERS = frozenset({
     "redacted", "[redacted]", "[redacted_secret]", "[redacted_token]",
@@ -286,76 +287,119 @@ def _looks_like_secret_value(val: str) -> bool:
 
 
 def _redact_private_key_blocks(text: str) -> tuple[str, int]:
-    """以單趟 O(n) 索引掃描遮罩成對或殘缺的 PEM/PGP 私鑰區塊，避免正規表達式回溯引發 O(n^2) ReDoS。"""
+    """以兩趟 O(n) 掃描遮罩成對與殘缺的 PEM/PGP 私鑰區塊，避免 ReDoS 回溯與未閉合外層吞掉內層金鑰。"""
     begin_matches = list(_PEM_BEGIN_RE.finditer(text))
     if not begin_matches:
         return text, 0
 
-    # 先收集各標籤的 END 區間佇列，讓後續判斷是否存在配對結尾保持 amortized O(1)。
+    # 先收集各標籤的 END 區間佇列，讓成對判斷保持 amortized O(1)。
     end_positions: dict[str, deque[tuple[int, int]]] = {}
     for end_match in _PEM_END_RE.finditer(text):
         label = end_match.group(1).upper()
         end_positions.setdefault(label, deque()).append((end_match.start(), end_match.end()))
 
+    # 第一趟僅取代完整成對的 BEGIN...END 區塊，確保外層未閉合標記不會吞掉內層完整金鑰的 payload 與 END。
+    pass1_parts: list[str] = []
+    pos = 0
+    pass1_count = 0
+    if end_positions:
+        for begin_match in begin_matches:
+            b_start = begin_match.start()
+            if b_start < pos:
+                continue
+            b_end = begin_match.end()
+            label = begin_match.group(1).upper()
+
+            end_queue = end_positions.get(label)
+            while end_queue and end_queue[0][0] < b_end:
+                end_queue.popleft()
+            if not end_queue:
+                continue
+
+            block_end = end_queue.popleft()[1]
+            pass1_parts.append(text[pos:b_start])
+            pass1_parts.append("[REDACTED_PRIVATE_KEY]")
+            pos = block_end
+            pass1_count += 1
+
+    if pass1_count:
+        pass1_parts.append(text[pos:])
+        pass1_text = "".join(pass1_parts)
+        unterm_begins = list(_PEM_BEGIN_RE.finditer(pass1_text))
+    else:
+        pass1_text = text
+        unterm_begins = begin_matches
+
+    if not unterm_begins:
+        return pass1_text, pass1_count
+
+    # 第二趟掃描剩餘未閉合 BEGIN，並在遇到下一個任意位置 BEGIN 或 Markdown 標題時立即停止。
     parts: list[str] = []
     pos = 0
-    redactions = 0
-    text_len = len(text)
+    pass2_count = 0
+    text_len = len(pass1_text)
+    idx = 0
+    num_begins = len(unterm_begins)
 
-    for begin_match in begin_matches:
+    while idx < num_begins:
+        begin_match = unterm_begins[idx]
+        idx += 1
         b_start = begin_match.start()
         if b_start < pos:
             continue
         b_end = begin_match.end()
         label = begin_match.group(1).upper()
+        # 缺漏 END 時逐行消耗 payload；PGP 依 RFC 4880 額外容許裝甲標頭後的單一空白行。
+        is_pgp = label == "PGP PRIVATE KEY BLOCK"
 
-        end_queue = end_positions.get(label)
-        while end_queue and end_queue[0][0] < b_end:
-            end_queue.popleft()
-
-        if end_queue:
-            block_end = end_queue.popleft()[1]
+        nl_idx = pass1_text.find("\n", b_end)
+        if nl_idx == -1:
+            block_end = text_len
         else:
-            # 缺漏 END 時逐行消耗 payload；PGP 依 RFC 4880 額外容許裝甲標頭後的單一空白行。
-            is_pgp = label == "PGP PRIVATE KEY BLOCK"
-            nl_idx = text.find("\n", b_end)
-            if nl_idx == -1:
-                block_end = text_len
-            else:
-                block_end = nl_idx - 1 if nl_idx > b_end and text[nl_idx - 1] == "\r" else nl_idx
-                cur = nl_idx + 1
-                seen_header_blank = False
-                seen_payload = False
-                while cur < text_len:
-                    next_nl = text.find("\n", cur)
-                    line_end = text_len if next_nl == -1 else next_nl
-                    content_end = line_end - 1 if line_end > cur and text[line_end - 1] == "\r" else line_end
-                    line = text[cur:content_end]
-                    if not line.strip(" \t"):
-                        if is_pgp and not seen_header_blank and not seen_payload:
-                            # 暫不推進 block_end，若空白行後沒有 payload 仍可保留原有段落分隔。
-                            seen_header_blank = True
-                        else:
-                            break
+            block_end = nl_idx - 1 if nl_idx > b_end and pass1_text[nl_idx - 1] == "\r" else nl_idx
+            # 若同一行後面出現未閉合 PGP 標記，合併套用 PGP 裝甲空白行規則以免同行外層截斷後洩漏 payload。
+            while idx < num_begins and unterm_begins[idx].start() < block_end:
+                if unterm_begins[idx].group(1).upper() == "PGP PRIVATE KEY BLOCK":
+                    is_pgp = True
+                idx += 1
+            cur = nl_idx + 1
+            seen_header_blank = False
+            seen_payload = False
+            while cur < text_len:
+                next_nl = pass1_text.find("\n", cur)
+                line_end = text_len if next_nl == -1 else next_nl
+                content_end = line_end - 1 if line_end > cur and pass1_text[line_end - 1] == "\r" else line_end
+                line = pass1_text[cur:content_end]
+                if not line.strip(" \t"):
+                    if is_pgp and not seen_header_blank and not seen_payload:
+                        # 暫不推進 block_end，若空白行後沒有 payload 仍可保留原有段落分隔。
+                        seen_header_blank = True
                     else:
-                        if _PEM_STOP_HEADER_RE.match(line):
-                            break
-                        if is_pgp and not seen_header_blank and not seen_payload and _PGP_ARMOR_HEADER_RE.match(line):
-                            block_end = content_end
-                        else:
-                            seen_payload = True
-                            block_end = content_end
-                    if next_nl == -1:
                         break
-                    cur = next_nl + 1
+                else:
+                    if _PEM_STOP_HEADER_RE.search(line):
+                        break
+                    header_candidate = line
+                    if is_pgp and not seen_header_blank and not seen_payload:
+                        prefix_match = _PGP_ARMOR_PREFIX_RE.match(line)
+                        if prefix_match:
+                            header_candidate = line[prefix_match.end():]
+                    if is_pgp and not seen_header_blank and not seen_payload and _PGP_ARMOR_HEADER_RE.match(header_candidate):
+                        block_end = content_end
+                    else:
+                        seen_payload = True
+                        block_end = content_end
+                if next_nl == -1:
+                    break
+                cur = next_nl + 1
 
-        parts.append(text[pos:b_start])
+        parts.append(pass1_text[pos:b_start])
         parts.append("[REDACTED_PRIVATE_KEY]")
         pos = block_end
-        redactions += 1
+        pass2_count += 1
 
-    parts.append(text[pos:])
-    return "".join(parts), redactions
+    parts.append(pass1_text[pos:])
+    return "".join(parts), pass1_count + pass2_count
 
 
 def redact_secrets(text: str) -> tuple[str, int]:
