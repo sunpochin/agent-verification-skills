@@ -1,39 +1,60 @@
 #!/usr/bin/env python3
-"""檔案用途：零相依 Python 3.10+ AST 匯入與純核心邊界檢查器（不執行目標程式碼，攔截違規匯入、相對路徑逃逸、危險呼叫與符號連結）。所在層：可複製標準件（templates/invariants）。主要關聯：templates/invariants/README.md、docs/INVARIANT_TEMPLATES.md、tests/test_invariant_templates.py。"""
+"""檔案用途：零相依 Python 3.10+ AST 匯入與純核心邊界檢查器（不執行目標程式碼，攔截違規匯入、相對路徑逃逸、內建副作用別名與符號連結）。所在層：可複製標準件（templates/invariants）。主要關聯：templates/invariants/README.md、docs/INVARIANT_TEMPLATES.md、tests/test_invariant_templates.py。"""
 
 from __future__ import annotations
 
 import argparse
 import ast
+import io
 import json
 import os
 import sys
+import tokenize
+from dataclasses import dataclass, field
 from pathlib import Path
 
+# 在使用者明確指定的 --pure-dir 內僅跳過 VCS 與第三方快取，不跳過名為 build/、dist/、coverage/、venv/ 的純領域子套件。
 IGNORED_DIRS = {
     ".git",
     "__pycache__",
-    ".venv",
-    "venv",
     "node_modules",
-    "dist",
-    "build",
-    ".mypy_cache",
-    ".pytest_cache",
-    ".ruff_cache",
 }
 
-# 預設阻擋作業系統、子行程、網路、資料庫、並行執行緒與動態載入模組；保留 json、dataclasses、typing 等純資料標準函式庫。
+ALLOWED_CONFIG_KEYS = {
+    "pureDirs",
+    "pureFiles",
+    "forbidModules",
+    "allowModules",
+    "forbidCalls",
+    "allowCalls",
+    "useDefaults",
+}
+
+# 預設阻擋作業系統、檔案系統、低階 I/O、反序列化執行、子行程、網路、資料庫、並行與動態載入模組；保留 json、dataclasses、typing 等純資料標準函式庫。
 DEFAULT_FORBIDDEN_MODULES = (
+    "builtins",
+    "sys",
     "subprocess",
     "os",
+    "posix",
+    "nt",
+    "pathlib",
+    "io",
+    "_io",
+    "fileinput",
     "pty",
     "fcntl",
     "resource",
     "signal",
+    "select",
+    "selectors",
     "ctypes",
     "mmap",
+    "pickle",
+    "_pickle",
+    "marshal",
     "socket",
+    "_socket",
     "ssl",
     "urllib",
     "urllib3",
@@ -44,6 +65,7 @@ DEFAULT_FORBIDDEN_MODULES = (
     "smtplib",
     "telnetlib",
     "xmlrpc",
+    "webbrowser",
     "requests",
     "httpx",
     "aiohttp",
@@ -52,6 +74,11 @@ DEFAULT_FORBIDDEN_MODULES = (
     "shutil",
     "tempfile",
     "glob",
+    "zipfile",
+    "tarfile",
+    "gzip",
+    "bz2",
+    "lzma",
     "sqlite3",
     "dbm",
     "shelve",
@@ -63,6 +90,7 @@ DEFAULT_FORBIDDEN_MODULES = (
     "redis",
     "multiprocessing",
     "threading",
+    "_thread",
     "concurrent.futures",
     "asyncio",
     "importlib",
@@ -84,8 +112,8 @@ DEFAULT_FORBIDDEN_CALLS = (
 )
 
 REMEDIATION_FORBIDDEN_IMPORT = (
-    "Move OS, subprocess, filesystem, network, and dynamic-loader imports out of the pure core "
-    "into an imperative adapter/CLI shell, and pass plain immutable data structures "
+    "Move OS, subprocess, filesystem, network, serialization-loader, and runtime-state imports out "
+    "of the pure core into an imperative adapter/CLI shell, and pass plain immutable data structures "
     "(e.g. `dataclasses`, `TypedDict`, primitives) into the pure domain functions."
 )
 
@@ -96,9 +124,10 @@ REMEDIATION_RELATIVE_ESCAPE = (
 )
 
 REMEDIATION_FORBIDDEN_CALL = (
-    "Remove dynamic code evaluation (`eval`, `exec`, `compile`, `__import__`) and direct I/O calls "
-    "(`open`, `input`) from the pure module: replace dynamic code execution with explicit dispatch "
-    "tables or structured parsers (`json.loads`, `ast.literal_eval`), and perform file/stream I/O in the caller."
+    "Remove dynamic code evaluation (`eval`, `exec`, `compile`, `__import__`), `__builtins__` access, "
+    "and direct I/O builtins (`open`, `input`, including aliased references like `loader = open`) from "
+    "the pure module: use explicit dispatch tables or structured parsers (`json.loads`, `ast.literal_eval`), "
+    "and perform file/stream I/O in the caller."
 )
 
 REMEDIATION_SYMLINK = (
@@ -107,8 +136,16 @@ REMEDIATION_SYMLINK = (
 )
 
 REMEDIATION_SYNTAX = (
-    "Fix the Python syntax error in this module so the static AST boundary verifier can parse every statement."
+    "Fix the Python syntax, encoding, or nesting error in this module so the static AST boundary "
+    "verifier can parse every statement safely."
 )
+
+
+@dataclass
+class _LexicalScope:
+    locals: set[str] = field(default_factory=set)
+    aliases: dict[str, str] = field(default_factory=dict)
+    globals_declared: set[str] = field(default_factory=set)
 
 
 def _split_csv_items(values: list[str]) -> list[str]:
@@ -121,10 +158,13 @@ def _split_csv_items(values: list[str]) -> list[str]:
     return items
 
 
+def _is_explicitly_allowed(candidate: str, allowed: set[str]) -> bool:
+    return any(candidate == allow or candidate.startswith(f"{allow}.") for allow in allowed)
+
+
 def _matches_module_rule(candidate: str, rules: set[str], allowed: set[str]) -> str | None:
-    for allow in allowed:
-        if candidate == allow or candidate.startswith(f"{allow}."):
-            return None
+    if _is_explicitly_allowed(candidate, allowed):
+        return None
     for rule in sorted(rules):
         if candidate == rule or candidate.startswith(f"{rule}."):
             return rule
@@ -132,23 +172,26 @@ def _matches_module_rule(candidate: str, rules: set[str], allowed: set[str]) -> 
 
 
 def _dotted_expr_name(node: ast.AST) -> str | None:
-    if isinstance(node, ast.Name):
-        return node.id
-    if isinstance(node, ast.Attribute):
-        parent = _dotted_expr_name(node.value)
-        if parent:
-            return f"{parent}.{node.attr}"
+    """以迴圈展開 `a.b.c` 屬性鏈，避免超深巢狀屬性存取觸發 Python RecursionError。"""
+    parts: list[str] = []
+    current = node
+    while isinstance(current, ast.Attribute):
+        parts.append(current.attr)
+        current = current.value
+    if isinstance(current, ast.Name):
+        parts.append(current.id)
+        parts.reverse()
+        return ".".join(parts)
     return None
 
 
 def _relative_import_escapes(file_path: Path, pure_boundary: Path, level: int) -> bool:
-    """依據 PEP 328 相對匯入規則計算錨點目錄：level=1 留在當前套件目錄，level>=2 向上攀升 level-1 層。"""
+    """依據 PEP 328 計算相對匯入錨點：level=1 留在當前套件目錄，level>=2 向上攀升 level-1 層。"""
     if level <= 0:
         return False
     boundary_resolved = pure_boundary.resolve()
     anchor = file_path.resolve().parent
-    steps_up = level - 1
-    for _ in range(steps_up):
+    for _ in range(level - 1):
         parent = anchor.parent
         if parent == anchor:
             return True
@@ -156,8 +199,71 @@ def _relative_import_escapes(file_path: Path, pure_boundary: Path, level: int) -
     return not anchor.is_relative_to(boundary_resolved)
 
 
-def scan_python_source(
-    source: str,
+def _decode_source_lines(raw_bytes: bytes) -> list[str]:
+    try:
+        encoding, _ = tokenize.detect_encoding(io.BytesIO(raw_bytes).readline)
+        text = raw_bytes.decode(encoding, errors="replace")
+    except (SyntaxError, LookupError, UnicodeDecodeError):
+        text = raw_bytes.decode("utf-8", errors="replace")
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    return text.splitlines()
+
+
+def _collect_store_names(target: ast.AST) -> list[str]:
+    """以非遞迴堆疊抽取賦值左值中的綁定名稱。"""
+    names: list[str] = []
+    stack = [target]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, ast.Name) and isinstance(cur.ctx, ast.Store):
+            names.append(cur.id)
+        elif isinstance(cur, (ast.Tuple, ast.List)):
+            stack.extend(cur.elts)
+        elif isinstance(cur, ast.Starred):
+            stack.append(cur.value)
+    return names
+
+
+def _resolve_identifier(
+    ident: str, scope_chain: list[_LexicalScope]
+) -> tuple[str, str | None]:
+    """回傳 ('alias', target) | ('local', None) | ('ambient', None)。"""
+    top = scope_chain[-1]
+    if ident in top.globals_declared:
+        mod_scope = scope_chain[0]
+        if ident in mod_scope.aliases:
+            return ("alias", mod_scope.aliases[ident])
+        if ident in mod_scope.locals:
+            return ("local", None)
+        return ("ambient", None)
+
+    for scope in reversed(scope_chain):
+        if ident in scope.aliases:
+            return ("alias", scope.aliases[ident])
+        if ident in scope.locals:
+            return ("local", None)
+    return ("ambient", None)
+
+
+def _bind_local(name: str, scope_chain: list[_LexicalScope]) -> None:
+    target_scope = (
+        scope_chain[0] if name in scope_chain[-1].globals_declared else scope_chain[-1]
+    )
+    target_scope.locals.add(name)
+    target_scope.aliases.pop(name, None)
+
+
+def _bind_alias(name: str, resolved: str, scope_chain: list[_LexicalScope]) -> None:
+    target_scope = (
+        scope_chain[0] if name in scope_chain[-1].globals_declared else scope_chain[-1]
+    )
+    target_scope.aliases[name] = resolved
+    target_scope.locals.discard(name)
+
+
+def scan_python_bytes(
+    raw_bytes: bytes,
     file_path: Path,
     *,
     pure_boundary: Path,
@@ -167,11 +273,11 @@ def scan_python_source(
     allowed_calls: set[str] | None = None,
     display_path: str | None = None,
 ) -> list[dict[str, object]]:
-    """純靜態 `ast.parse` 掃描單一 Python 原始碼，絕不 import 或執行目標模組。"""
+    """以純 bytes 呼叫 `ast.parse`（原生支援 UTF-8 BOM 與 PEP 263 編碼標頭），並以非遞迴工作堆疊遍歷 AST。"""
     allowed_mod_set = allowed_modules or set()
     allowed_call_set = allowed_calls or set()
     reported_file = display_path or str(file_path)
-    lines = source.splitlines()
+    lines = _decode_source_lines(raw_bytes)
 
     def snippet_at(lineno: int) -> str:
         if 1 <= lineno <= len(lines):
@@ -179,119 +285,54 @@ def scan_python_source(
         return ""
 
     try:
-        tree = ast.parse(source, filename=reported_file)
-    except SyntaxError as exc:
-        lineno = exc.lineno or 1
-        col = exc.offset or 1
+        tree = ast.parse(raw_bytes, filename=reported_file)
+    except (SyntaxError, ValueError, UnicodeDecodeError, RecursionError, MemoryError) as exc:
+        lineno = getattr(exc, "lineno", None) or 1
+        col = getattr(exc, "offset", None) or 1
+        detail = getattr(exc, "msg", None) or str(exc) or exc.__class__.__name__
         return [
             {
                 "rule": "syntax-error",
                 "file": reported_file,
-                "line": lineno,
-                "column": col,
-                "snippet": snippet_at(lineno),
-                "message": f"Unable to parse Python AST: {exc.msg}.",
+                "line": int(lineno),
+                "column": int(col),
+                "snippet": snippet_at(int(lineno)),
+                "message": f"Unable to parse Python AST safely ({exc.__class__.__name__}): {detail}.",
                 "remediation": REMEDIATION_SYNTAX,
             }
         ]
 
     violations: list[dict[str, object]] = []
-    # 記錄別名映射（如 `import builtins as b`），防止以模組別名繞過 `b.eval(...)` 呼叫檢查。
-    alias_map: dict[str, str] = {}
+    bare_forbidden_builtins = {
+        rule for rule in forbidden_calls if "." not in rule and rule not in allowed_call_set
+    }
 
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                local_name = alias.asname or alias.name.split(".", 1)[0]
-                alias_map[local_name] = alias.name
-                matched = _matches_module_rule(alias.name, forbidden_modules, allowed_mod_set)
-                if matched:
-                    violations.append(
-                        {
-                            "rule": "forbidden-import",
-                            "file": reported_file,
-                            "line": node.lineno,
-                            "column": (node.col_offset or 0) + 1,
-                            "snippet": snippet_at(node.lineno),
-                            "message": (
-                                f"Pure module imports forbidden module `{alias.name}` "
-                                f"(matched rule `{matched}`)."
-                            ),
-                            "remediation": REMEDIATION_FORBIDDEN_IMPORT,
-                        }
-                    )
-
-        elif isinstance(node, ast.ImportFrom):
-            if node.level and _relative_import_escapes(file_path, pure_boundary, node.level):
-                dots = "." * node.level
-                target_label = f"{dots}{node.module or ''}"
-                violations.append(
-                    {
-                        "rule": "relative-import-escape",
-                        "file": reported_file,
-                        "line": node.lineno,
-                        "column": (node.col_offset or 0) + 1,
-                        "snippet": snippet_at(node.lineno),
-                        "message": (
-                            f"Relative import `from {target_label} import ...` escapes pure boundary "
-                            f"`{pure_boundary}`."
-                        ),
-                        "remediation": REMEDIATION_RELATIVE_ESCAPE,
-                    }
-                )
-                continue
-
-            base_mod = node.module or ""
-            for alias in node.names:
-                full_target = f"{base_mod}.{alias.name}" if base_mod else alias.name
-                local_name = alias.asname or alias.name
-                if alias.name != "*":
-                    alias_map[local_name] = full_target
-
-                matched = None
-                if base_mod:
-                    matched = _matches_module_rule(base_mod, forbidden_modules, allowed_mod_set)
-                if not matched:
-                    matched = _matches_module_rule(full_target, forbidden_modules, allowed_mod_set)
-
-                if matched:
-                    violations.append(
-                        {
-                            "rule": "forbidden-import",
-                            "file": reported_file,
-                            "line": node.lineno,
-                            "column": (node.col_offset or 0) + 1,
-                            "snippet": snippet_at(node.lineno),
-                            "message": (
-                                f"Pure module imports forbidden target `{full_target}` "
-                                f"(matched rule `{matched}`)."
-                            ),
-                            "remediation": REMEDIATION_FORBIDDEN_IMPORT,
-                        }
-                    )
-
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
+    def check_call_node(node: ast.Call, scope_chain: list[_LexicalScope]) -> bool:
+        """檢查呼叫節點；若已判定為違規或已作為直接識別字呼叫檢查完畢，回傳是否略過 node.func 的二次裸名檢查。"""
         raw_callee = _dotted_expr_name(node.func)
         if not raw_callee:
-            continue
+            return False
 
-        candidates = [raw_callee]
         head, dot, tail = raw_callee.partition(".")
-        if head in alias_map:
-            resolved = f"{alias_map[head]}.{tail}" if dot else alias_map[head]
+        kind, alias_target = _resolve_identifier(head, scope_chain)
+
+        if kind == "local":
+            return isinstance(node.func, ast.Name)
+
+        candidates: list[str] = []
+        if kind == "alias" and alias_target is not None:
+            # 匯入的安全同名符號（例如 `from re import compile`）僅比對實際目標 `re.compile`，不誤判為內建 `compile`。
+            resolved = f"{alias_target}.{tail}" if dot else alias_target
             candidates.append(resolved)
+        else:
+            candidates.append(raw_callee)
+
         for candidate in list(candidates):
             if candidate.startswith("builtins.") or candidate.startswith("__builtins__."):
                 candidates.append(candidate.split(".", 1)[1])
 
-        if any(
-            c == allow or c.startswith(f"{allow}.")
-            for c in candidates
-            for allow in allowed_call_set
-        ):
-            continue
+        if any(_is_explicitly_allowed(c, allowed_call_set) for c in candidates):
+            return isinstance(node.func, ast.Name)
 
         matched_call: str | None = None
         for candidate in candidates:
@@ -317,9 +358,338 @@ def scan_python_source(
                     "remediation": REMEDIATION_FORBIDDEN_CALL,
                 }
             )
+            return True
+
+        return isinstance(node.func, ast.Name)
+
+    def check_load_name(node: ast.Name, scope_chain: list[_LexicalScope]) -> None:
+        ident = node.id
+        kind, alias_target = _resolve_identifier(ident, scope_chain)
+        if kind == "local":
+            return
+        if kind == "alias" and alias_target is not None:
+            stripped = (
+                alias_target.split(".", 1)[1]
+                if alias_target.startswith(("builtins.", "__builtins__."))
+                else alias_target
+            )
+            if stripped in bare_forbidden_builtins:
+                violations.append(
+                    {
+                        "rule": "forbidden-call",
+                        "file": reported_file,
+                        "line": node.lineno,
+                        "column": (node.col_offset or 0) + 1,
+                        "snippet": snippet_at(node.lineno),
+                        "message": f"Pure module references forbidden builtin `{ident}` (resolved to `{alias_target}`).",
+                        "remediation": REMEDIATION_FORBIDDEN_CALL,
+                    }
+                )
+            return
+
+        if ident == "__builtins__" and "__builtins__" not in allowed_call_set:
+            violations.append(
+                {
+                    "rule": "forbidden-call",
+                    "file": reported_file,
+                    "line": node.lineno,
+                    "column": (node.col_offset or 0) + 1,
+                    "snippet": snippet_at(node.lineno),
+                    "message": "Pure module accesses `__builtins__` directly.",
+                    "remediation": REMEDIATION_FORBIDDEN_CALL,
+                }
+            )
+            return
+
+        if ident in bare_forbidden_builtins:
+            violations.append(
+                {
+                    "rule": "forbidden-call",
+                    "file": reported_file,
+                    "line": node.lineno,
+                    "column": (node.col_offset or 0) + 1,
+                    "snippet": snippet_at(node.lineno),
+                    "message": (
+                        f"Pure module references forbidden builtin `{ident}` "
+                        f"(aliasing or passing forbidden builtins is not allowed)."
+                    ),
+                    "remediation": REMEDIATION_FORBIDDEN_CALL,
+                }
+            )
+
+    root_scope = _LexicalScope()
+    # 工作堆疊元素：("node", ast_node, scope_chain) 或 ("bind_names", [names], scope_chain)
+    work_stack: list[tuple[str, object, list[_LexicalScope]]] = [
+        ("node", stmt, [root_scope]) for stmt in reversed(tree.body)
+    ]
+
+    try:
+        while work_stack:
+            op, payload, scopes = work_stack.pop()
+            if op == "bind_names":
+                for bound_name in payload:  # type: ignore[union-attr]
+                    _bind_local(str(bound_name), scopes)
+                continue
+
+            node = payload  # type: ignore[assignment]
+            assert isinstance(node, ast.AST)
+
+            if isinstance(node, ast.Global):
+                scopes[-1].globals_declared.update(node.names)
+                continue
+
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    local_name = alias.asname or alias.name.split(".", 1)[0]
+                    bound_target = alias.name if alias.asname else alias.name.split(".", 1)[0]
+                    _bind_alias(local_name, bound_target, scopes)
+                    matched = _matches_module_rule(alias.name, forbidden_modules, allowed_mod_set)
+                    if matched:
+                        violations.append(
+                            {
+                                "rule": "forbidden-import",
+                                "file": reported_file,
+                                "line": node.lineno,
+                                "column": (node.col_offset or 0) + 1,
+                                "snippet": snippet_at(node.lineno),
+                                "message": (
+                                    f"Pure module imports forbidden module `{alias.name}` "
+                                    f"(matched rule `{matched}`)."
+                                ),
+                                "remediation": REMEDIATION_FORBIDDEN_IMPORT,
+                            }
+                        )
+                continue
+
+            if isinstance(node, ast.ImportFrom):
+                if node.level and node.level > 0:
+                    if _relative_import_escapes(file_path, pure_boundary, node.level):
+                        dots = "." * node.level
+                        target_label = f"{dots}{node.module or ''}"
+                        violations.append(
+                            {
+                                "rule": "relative-import-escape",
+                                "file": reported_file,
+                                "line": node.lineno,
+                                "column": (node.col_offset or 0) + 1,
+                                "snippet": snippet_at(node.lineno),
+                                "message": (
+                                    f"Relative import `from {target_label} import ...` escapes pure boundary "
+                                    f"`{pure_boundary}`."
+                                ),
+                                "remediation": REMEDIATION_RELATIVE_ESCAPE,
+                            }
+                        )
+                    else:
+                        # 留在純邊界內的相對匯入（如 `from .code import parse`）屬於同套件模組，不得套用標準函式庫黑名單。
+                        dots = "." * node.level
+                        rel_base = f"{dots}{node.module or ''}"
+                        for alias in node.names:
+                            if alias.name != "*":
+                                local_name = alias.asname or alias.name
+                                _bind_alias(local_name, f"{rel_base}.{alias.name}", scopes)
+                    continue
+
+                base_mod = node.module or ""
+                for alias in node.names:
+                    full_target = f"{base_mod}.{alias.name}" if base_mod else alias.name
+                    if alias.name != "*":
+                        local_name = alias.asname or alias.name
+                        _bind_alias(local_name, full_target, scopes)
+
+                    # 先檢查更精確的 `--allow-module`（例如 `--allow-module os.path` 放行 `from os import path`），再檢查上層 `base_mod`。
+                    if _is_explicitly_allowed(full_target, allowed_mod_set) or (
+                        base_mod and _is_explicitly_allowed(base_mod, allowed_mod_set)
+                    ):
+                        continue
+
+                    matched = None
+                    if base_mod:
+                        matched = _matches_module_rule(base_mod, forbidden_modules, allowed_mod_set)
+                    if not matched:
+                        matched = _matches_module_rule(full_target, forbidden_modules, allowed_mod_set)
+
+                    if matched:
+                        violations.append(
+                            {
+                                "rule": "forbidden-import",
+                                "file": reported_file,
+                                "line": node.lineno,
+                                "column": (node.col_offset or 0) + 1,
+                                "snippet": snippet_at(node.lineno),
+                                "message": (
+                                    f"Pure module imports forbidden target `{full_target}` "
+                                    f"(matched rule `{matched}`)."
+                                ),
+                                "remediation": REMEDIATION_FORBIDDEN_IMPORT,
+                            }
+                        )
+                continue
+
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                fn_scope = _LexicalScope()
+                all_args = [
+                    *node.args.posonlyargs,
+                    *node.args.args,
+                    *node.args.kwonlyargs,
+                ]
+                if node.args.vararg:
+                    all_args.append(node.args.vararg)
+                if node.args.kwarg:
+                    all_args.append(node.args.kwarg)
+                for arg in all_args:
+                    fn_scope.locals.add(arg.arg)
+
+                inner_scopes = [*scopes, fn_scope]
+                if isinstance(node, ast.Lambda):
+                    work_stack.append(("node", node.body, inner_scopes))
+                else:
+                    for stmt in reversed(node.body):
+                        work_stack.append(("node", stmt, inner_scopes))
+                    work_stack.append(("bind_names", [node.name], scopes))
+                    if node.returns:
+                        work_stack.append(("node", node.returns, scopes))
+                    for arg in reversed(all_args):
+                        if arg.annotation:
+                            work_stack.append(("node", arg.annotation, scopes))
+                    for dec in reversed(node.decorator_list):
+                        work_stack.append(("node", dec, scopes))
+
+                # 預設參數值在外層作用域求值（`def f(x=open):` 必須攔截外層的 `open`）。
+                for kw_def in reversed(node.args.kw_defaults):
+                    if kw_def is not None:
+                        work_stack.append(("node", kw_def, scopes))
+                for pos_def in reversed(node.args.defaults):
+                    work_stack.append(("node", pos_def, scopes))
+                continue
+
+            if isinstance(node, ast.ClassDef):
+                cls_scope = _LexicalScope()
+                inner_scopes = [*scopes, cls_scope]
+                work_stack.append(("bind_names", [node.name], scopes))
+                for stmt in reversed(node.body):
+                    work_stack.append(("node", stmt, inner_scopes))
+                for kw in reversed(node.keywords):
+                    work_stack.append(("node", kw.value, scopes))
+                for base in reversed(node.bases):
+                    work_stack.append(("node", base, scopes))
+                for dec in reversed(node.decorator_list):
+                    work_stack.append(("node", dec, scopes))
+                continue
+
+            if isinstance(node, ast.Assign):
+                bound: list[str] = []
+                for target in node.targets:
+                    bound.extend(_collect_store_names(target))
+                # 先檢查右值再綁定左值，確保 `open = open` 或 `loader = open` 不會被左值自身遮蔽。
+                work_stack.append(("bind_names", bound, scopes))
+                for target in reversed(node.targets):
+                    work_stack.append(("node", target, scopes))
+                work_stack.append(("node", node.value, scopes))
+                continue
+
+            if isinstance(node, ast.AnnAssign):
+                bound = _collect_store_names(node.target)
+                work_stack.append(("bind_names", bound, scopes))
+                work_stack.append(("node", node.target, scopes))
+                if node.annotation:
+                    work_stack.append(("node", node.annotation, scopes))
+                if node.value:
+                    work_stack.append(("node", node.value, scopes))
+                continue
+
+            if isinstance(node, ast.NamedExpr):
+                bound = _collect_store_names(node.target)
+                work_stack.append(("bind_names", bound, scopes))
+                work_stack.append(("node", node.target, scopes))
+                work_stack.append(("node", node.value, scopes))
+                continue
+
+            if isinstance(node, (ast.For, ast.AsyncFor)):
+                bound = _collect_store_names(node.target)
+                for stmt in reversed(node.orelse):
+                    work_stack.append(("node", stmt, scopes))
+                for stmt in reversed(node.body):
+                    work_stack.append(("node", stmt, scopes))
+                work_stack.append(("bind_names", bound, scopes))
+                work_stack.append(("node", node.target, scopes))
+                work_stack.append(("node", node.iter, scopes))
+                continue
+
+            if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
+                comp_scope = _LexicalScope()
+                comp_scopes = [*scopes, comp_scope]
+                if isinstance(node, ast.DictComp):
+                    work_stack.append(("node", node.value, comp_scopes))
+                    work_stack.append(("node", node.key, comp_scopes))
+                else:
+                    work_stack.append(("node", node.elt, comp_scopes))
+                for gen_idx in range(len(node.generators) - 1, -1, -1):
+                    gen = node.generators[gen_idx]
+                    for if_clause in reversed(gen.ifs):
+                        work_stack.append(("node", if_clause, comp_scopes))
+                    work_stack.append(("bind_names", _collect_store_names(gen.target), comp_scopes))
+                    work_stack.append(("node", gen.target, comp_scopes))
+                    iter_scopes = scopes if gen_idx == 0 else comp_scopes
+                    work_stack.append(("node", gen.iter, iter_scopes))
+                continue
+
+            if isinstance(node, ast.Call):
+                skip_func_bare_name = check_call_node(node, scopes)
+                for kw in reversed(node.keywords):
+                    work_stack.append(("node", kw.value, scopes))
+                for arg_node in reversed(node.args):
+                    work_stack.append(("node", arg_node, scopes))
+                if not (skip_func_bare_name and isinstance(node.func, ast.Name)):
+                    work_stack.append(("node", node.func, scopes))
+                continue
+
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                check_load_name(node, scopes)
+                continue
+
+            children = list(ast.iter_child_nodes(node))
+            for child in reversed(children):
+                work_stack.append(("node", child, scopes))
+    except (RecursionError, MemoryError) as exc:
+        return [
+            {
+                "rule": "syntax-error",
+                "file": reported_file,
+                "line": 1,
+                "column": 1,
+                "snippet": snippet_at(1),
+                "message": f"AST traversal aborted safely ({exc.__class__.__name__}).",
+                "remediation": REMEDIATION_SYNTAX,
+            }
+        ]
 
     violations.sort(key=lambda item: (int(item["line"]), int(item["column"]), str(item["rule"])))
     return violations
+
+
+def scan_python_source(
+    source: str | bytes,
+    file_path: Path,
+    *,
+    pure_boundary: Path,
+    forbidden_modules: set[str],
+    allowed_modules: set[str] | None = None,
+    forbidden_calls: set[str],
+    allowed_calls: set[str] | None = None,
+    display_path: str | None = None,
+) -> list[dict[str, object]]:
+    raw_bytes = source.encode("utf-8") if isinstance(source, str) else source
+    return scan_python_bytes(
+        raw_bytes,
+        file_path,
+        pure_boundary=pure_boundary,
+        forbidden_modules=forbidden_modules,
+        allowed_modules=allowed_modules,
+        forbidden_calls=forbidden_calls,
+        allowed_calls=allowed_calls,
+        display_path=display_path,
+    )
 
 
 def collect_python_targets(
@@ -416,19 +786,19 @@ def build_parser() -> argparse.ArgumentParser:
         "--allow-module",
         action="append",
         default=[],
-        help="Explicitly allowed module prefix overriding defaults.",
+        help="Explicitly allowed module or dotted symbol prefix overriding defaults (e.g. os.path).",
     )
     parser.add_argument(
         "--forbid-call",
         action="append",
         default=[],
-        help="Additional forbidden function/method call name (repeatable or comma-separated).",
+        help="Additional forbidden function/method call or builtin name (repeatable or comma-separated).",
     )
     parser.add_argument(
         "--allow-call",
         action="append",
         default=[],
-        help="Explicitly allowed call name overriding defaults.",
+        help="Explicitly allowed call/builtin name overriding defaults.",
     )
     parser.add_argument(
         "--no-defaults",
@@ -437,7 +807,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--config",
-        help="Path to JSON configuration file (`pureDirs`, `pureFiles`, `forbidModules`, `forbidCalls`, `useDefaults`).",
+        help="Path to JSON configuration file (`pureDirs`, `pureFiles`, `forbidModules`, `allowModules`, `forbidCalls`, `allowCalls`, `useDefaults`).",
     )
     parser.add_argument(
         "--json",
@@ -445,6 +815,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Emit structured JSON report with remediation hints.",
     )
     return parser
+
+
+def _require_string_list(raw_obj: dict[str, object], key: str) -> list[str]:
+    if key not in raw_obj:
+        return []
+    val = raw_obj[key]
+    if not isinstance(val, list) or any(
+        not isinstance(item, str) or not item.strip() for item in val
+    ):
+        raise ValueError(f'Config field "{key}" must be an array of non-empty strings.')
+    return [item.strip() for item in val]
 
 
 def resolve_configuration(args: argparse.Namespace) -> dict[str, object]:
@@ -461,31 +842,30 @@ def resolve_configuration(args: argparse.Namespace) -> dict[str, object]:
         raw = json.loads(cfg_path.read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
             raise ValueError("Configuration JSON root must be an object.")
+        unknown_keys = sorted(set(raw.keys()) - ALLOWED_CONFIG_KEYS)
+        if unknown_keys:
+            raise ValueError(f"Unknown configuration field(s): {', '.join(unknown_keys)}.")
         cfg_dir = cfg_path.resolve().parent
 
+        # 設定檔內的相對路徑固定相對於設定檔所在目錄解析，若路徑不存在由後續 collect_python_targets 直接 fail-closed 回傳 exit 2。
         def resolve_cfg_target(raw_target: str) -> Path:
             candidate = Path(raw_target)
-            if candidate.is_absolute():
-                return candidate
-            rel_to_cfg = cfg_dir / candidate
-            if rel_to_cfg.exists() or rel_to_cfg.is_symlink():
-                return rel_to_cfg
-            return candidate
+            return candidate if candidate.is_absolute() else (cfg_dir / candidate)
 
-        if raw.get("useDefaults") is False:
-            use_defaults = False
-        for item in raw.get("pureDirs", []):
-            pure_dirs.append(resolve_cfg_target(str(item)))
-        for item in raw.get("pureFiles", []):
-            pure_files.append(resolve_cfg_target(str(item)))
-        for item in raw.get("forbidModules", []):
-            extra_modules.append(str(item).strip())
-        for item in raw.get("allowModules", []):
-            allow_modules.append(str(item).strip())
-        for item in raw.get("forbidCalls", []):
-            extra_calls.append(str(item).strip())
-        for item in raw.get("allowCalls", []):
-            allow_calls.append(str(item).strip())
+        if "useDefaults" in raw:
+            if not isinstance(raw["useDefaults"], bool):
+                raise ValueError('Config field "useDefaults" must be a boolean.')
+            if raw["useDefaults"] is False:
+                use_defaults = False
+
+        for item in _require_string_list(raw, "pureDirs"):
+            pure_dirs.append(resolve_cfg_target(item))
+        for item in _require_string_list(raw, "pureFiles"):
+            pure_files.append(resolve_cfg_target(item))
+        extra_modules.extend(_require_string_list(raw, "forbidModules"))
+        allow_modules.extend(_require_string_list(raw, "allowModules"))
+        extra_calls.extend(_require_string_list(raw, "forbidCalls"))
+        allow_calls.extend(_require_string_list(raw, "allowCalls"))
 
     forbidden_modules = set(DEFAULT_FORBIDDEN_MODULES if use_defaults else ())
     forbidden_modules.update(m for m in extra_modules if m)
@@ -503,59 +883,71 @@ def resolve_configuration(args: argparse.Namespace) -> dict[str, object]:
     }
 
 
+def _emit_error(json_mode: bool, message: str) -> int:
+    if json_mode:
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "invariant": "py-import-boundary",
+                    "error": message,
+                    "violations": [],
+                },
+                indent=2,
+            )
+        )
+    else:
+        print(f"[py-import-boundary] Error: {message}", file=sys.stderr)
+    return 2
+
+
 def main(argv: list[str] | None = None) -> int:
+    effective_argv = sys.argv[1:] if argv is None else list(argv)
+    wants_json = "--json" in effective_argv
     parser = build_parser()
+
+    if "-h" in effective_argv or "--help" in effective_argv:
+        try:
+            parser.parse_args(effective_argv)
+        except SystemExit as exc:
+            return int(exc.code) if exc.code is not None else 0
+        return 0
+
+    err_buf = io.StringIO()
     try:
-        args = parser.parse_args(argv)
+        old_stderr = sys.stderr
+        sys.stderr = err_buf
+        try:
+            args = parser.parse_args(effective_argv)
+        finally:
+            sys.stderr = old_stderr
     except SystemExit as exc:
-        return int(exc.code) if exc.code is not None else 2
+        code = int(exc.code) if exc.code is not None else 2
+        if code == 0:
+            return 0
+        msg = err_buf.getvalue().strip().splitlines()[-1] if err_buf.getvalue().strip() else "Invalid CLI arguments."
+        return _emit_error(wants_json, msg)
 
     try:
         cfg = resolve_configuration(args)
     except (OSError, ValueError, json.JSONDecodeError) as exc:
-        if args.json:
-            print(
-                json.dumps(
-                    {
-                        "ok": False,
-                        "invariant": "py-import-boundary",
-                        "error": str(exc),
-                        "violations": [],
-                    },
-                    indent=2,
-                )
-            )
-        else:
-            print(f"[py-import-boundary] Config error: {exc}", file=sys.stderr)
-        return 2
+        return _emit_error(args.json, str(exc))
 
     pure_dirs: list[Path] = cfg["pure_dirs"]  # type: ignore[assignment]
     pure_files: list[Path] = cfg["pure_files"]  # type: ignore[assignment]
     if not pure_dirs and not pure_files:
-        msg = "Specify at least one --pure-dir, --pure-file, or --config with targets."
-        if args.json:
-            print(
-                json.dumps(
-                    {
-                        "ok": False,
-                        "invariant": "py-import-boundary",
-                        "error": msg,
-                        "violations": [],
-                    },
-                    indent=2,
-                )
-            )
-        else:
-            print(f"[py-import-boundary] {msg}", file=sys.stderr)
-        return 2
+        return _emit_error(
+            args.json,
+            "Specify at least one --pure-dir, --pure-file, or --config with targets.",
+        )
 
     try:
         targets, skipped_symlinks, violations = collect_python_targets(pure_dirs, pure_files)
         for file_path, boundary_dir in targets:
-            source = file_path.read_text(encoding="utf-8")
+            raw_bytes = file_path.read_bytes()
             violations.extend(
-                scan_python_source(
-                    source,
+                scan_python_bytes(
+                    raw_bytes,
                     file_path,
                     pure_boundary=boundary_dir,
                     forbidden_modules=cfg["forbidden_modules"],  # type: ignore[arg-type]
@@ -565,21 +957,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
     except OSError as exc:
-        if args.json:
-            print(
-                json.dumps(
-                    {
-                        "ok": False,
-                        "invariant": "py-import-boundary",
-                        "error": str(exc),
-                        "violations": [],
-                    },
-                    indent=2,
-                )
-            )
-        else:
-            print(f"[py-import-boundary] Error: {exc}", file=sys.stderr)
-        return 2
+        return _emit_error(args.json, str(exc))
 
     ok = len(violations) == 0
     if args.json:

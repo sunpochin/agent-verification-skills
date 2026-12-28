@@ -10,8 +10,8 @@ Every file in this directory has **zero external package dependencies** and **ze
 | Template | Runtime | What It Enforces |
 | --- | --- | --- |
 | [ts-no-type-assertions.mjs](ts-no-type-assertions.mjs) | Node.js >= 18 | Flags general TypeScript `as SomeType` and `as unknown as Target` assertions across files or unified diffs while allowing `as const`, module import/export aliases, comments, and string literals |
-| [ts-pure-core-boundary.mjs](ts-pure-core-boundary.mjs) | Node.js >= 18 | Verifies pure TypeScript/ESM directories or files do not import I/O modules (`node:fs`, `node:child_process`, `node:https`, custom adapters), call dynamic non-literal `import()`/`require()`, or access ambient globals (`fetch(`, `process.`) |
-| [py-import-boundary.py](py-import-boundary.py) | Python >= 3.10 | Parses Python AST without executing target code to block forbidden modules (`subprocess`, `os`, `urllib`), dangerous calls (`eval`, `exec`, `open`), relative-import boundary escapes, and symlinks |
+| [ts-pure-core-boundary.mjs](ts-pure-core-boundary.mjs) | Node.js >= 18 | Verifies pure TypeScript/ESM directories or files do not import I/O modules (`node:fs`, `node:child_process`, `node:https`, escaped specifiers, custom adapters), call dynamic non-literal `import()`/`require()`, index `globalThis[...]`, or reference ambient globals (`fetch`, `process`, `eval`, `Function`, `Bun`, `Deno`) |
+| [py-import-boundary.py](py-import-boundary.py) | Python >= 3.10 | Parses Python AST bytes without executing target code to block forbidden modules (`subprocess`, `os`, `sys`, `pathlib`, `io`, `pickle`, `urllib`), direct or aliased dangerous builtins (`eval`, `exec`, `open`, `__builtins__`), relative-import boundary escapes, and symlinks |
 | [call-graph-checklist.md](call-graph-checklist.md) | Markdown (any tool) | 5-step caller/callee/contract impact checklist and PR receipt template for LSP, compiler references, tree-sitter, or semantic code navigation |
 
 ## Quick Copy & Run
