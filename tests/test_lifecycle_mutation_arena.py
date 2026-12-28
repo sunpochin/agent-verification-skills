@@ -291,6 +291,34 @@ class LifecycleMutationArenaTests(unittest.TestCase):
                 for secret_part in forbidden:
                     self.assertNotIn(secret_part, out)
 
+    def test_midline_non_private_begin_does_not_abort_redaction(self) -> None:
+        # 驗證行中出現非私鑰 BEGIN 標記時不會提早中斷 Pass 2 遮罩，但行首標記仍維持停止邊界。
+        pem_rsa_hdr = "-----BEGIN RSA " + "PRIVATE KEY-----"
+        pub_hdr = "-----BEGIN " + "PUBLIC KEY-----"
+        cert_hdr = "-----BEGIN " + "CERTIFICATE-----"
+        note_hdr = "-----BEGIN " + "NOTE-----"
+
+        cases = [
+            ("space_public_key", f"LINE2_SECRET {pub_hdr}"),
+            ("adjacent_certificate", f"LINE2_SECRET{cert_hdr}"),
+            ("space_note", f"LINE2_SECRET {note_hdr}"),
+        ]
+
+        for name, line2 in cases:
+            with self.subTest(case=name):
+                sample = f"{pem_rsa_hdr}\n{line2}\nLINE3_SECRET\nLINE4_SECRET\n\nSafe"
+                out, cnt = arena_engine.redact_secrets(sample)
+                leaked = [tok for tok in ("LINE2_SECRET", "LINE3_SECRET", "LINE4_SECRET") if tok in out]
+                self.assertEqual(leaked, [])
+                self.assertEqual(cnt, 1)
+                self.assertEqual(out, "[REDACTED_PRIVATE_KEY]\n\nSafe")
+
+        line_start_sample = f"{pem_rsa_hdr}\nLINE2_SECRET\n{pub_hdr}\nPUBLIC_BODY"
+        out_anchored, cnt_anchored = arena_engine.redact_secrets(line_start_sample)
+        self.assertEqual(cnt_anchored, 1)
+        self.assertNotIn("LINE2_SECRET", out_anchored)
+        self.assertEqual(out_anchored, f"[REDACTED_PRIVATE_KEY]\n{pub_hdr}\nPUBLIC_BODY")
+
 
 if __name__ == "__main__":
     unittest.main()

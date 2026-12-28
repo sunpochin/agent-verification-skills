@@ -107,8 +107,8 @@ _PEM_BEGIN_RE = re.compile(r"(?i)-----BEGIN ([A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?)--
 _PEM_END_RE = re.compile(r"(?i)-----END ([A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?)-----")
 _PGP_ARMOR_PREFIX_RE = re.compile(r"^(?:[ \t>]|[-*+][ \t])+")
 _PGP_ARMOR_HEADER_RE = re.compile(r"^[A-Za-z0-9-]+:[ \t]")
-# 任意欄位出現下一個裝甲標頭或行首 Markdown 標題即停止，防止前綴行（log/引用/條列）吞掉內層金鑰。
-_PEM_STOP_HEADER_RE = re.compile(r"(?i)(?:-----BEGIN [A-Z0-9 ]+-----|^[ \t]*#{1,6}[ \t]+)")
+# 僅在行首出現裝甲標頭或 Markdown 標題時停止，避免行中非私鑰標記中斷遮罩而外洩後續 secret 行。
+_PEM_STOP_HEADER_RE = re.compile(r"(?i)^[ \t]*(?:-----BEGIN [A-Z0-9 ]+-----|#{1,6}[ \t]+)")
 
 _PLACEHOLDERS = frozenset({
     "redacted", "[redacted]", "[redacted_secret]", "[redacted_token]",
@@ -377,7 +377,8 @@ def _redact_private_key_blocks(text: str) -> tuple[str, int]:
                     else:
                         break
                 else:
-                    if _PEM_STOP_HEADER_RE.search(line):
+                    # 行中僅於私鑰 BEGIN（含 log/引用/條列前綴）切開下一輪遮罩，避免非私鑰標記提早截斷。
+                    if _PEM_STOP_HEADER_RE.match(line) or _PEM_BEGIN_RE.search(line):
                         break
                     header_candidate = line
                     if is_pgp and not seen_header_blank and not seen_payload:
