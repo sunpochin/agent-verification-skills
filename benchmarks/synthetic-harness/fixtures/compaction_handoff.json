@@ -1,0 +1,309 @@
+{
+  "suite": "compaction_handoff",
+  "source_reference": "compaction-guard (anchor_core.py, relay_core.py, relay_outbox.py, policy.py, delivery.py) & reviewlatch (review-loop.ts)",
+  "cases": [
+    {
+      "id": "CH-01",
+      "name": "silent-context-truncation-drop",
+      "kind": "landmine",
+      "expected": "block",
+      "expected_reason": "silent_truncation_drop",
+      "description": "Anchor body exceeds anchor_body_max_chars (400 synthetic test cap) so naive slicing silently drops Section 5 Next steps and gate warning.",
+      "payload": {
+        "op": "anchor",
+        "budget_chars": 400,
+        "anchor_markdown": "## 1. Goal\nFinish offline verification harness without skipping edge cases.\n## 2. State\nWorking tree clean; synthetic fixtures generated with repeatable seed. Detail line AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA. Detail line BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB.\n## 3. Decisions\nUse pure standard library with zero external packages. Detail line CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC.\n## 4. Evidence\nUnit checks passed on synthetic inputs only.\n## 5. Next steps\nSTOP_GATE: wait for owner approval before merge.",
+        "expected_revision": 1,
+        "current_revision": 1,
+        "truncated_marker_present": false
+      }
+    },
+    {
+      "id": "CH-02",
+      "name": "corrupted-json-anchor-recovery",
+      "kind": "landmine",
+      "expected": "block",
+      "expected_reason": "corrupted_json_or_duplicate_key",
+      "description": "Operation journal contains duplicate expected_revision keys attempting silent optimistic-lock override alongside truncated anchor metadata.",
+      "payload": {
+        "op": "journal",
+        "raw_json": "{\"source_cid\":\"cid-src-02\",\"operation_id\":\"op-002\",\"phase\":\"dispatching\",\"expected_revision\":5,\"expected_revision\":0}",
+        "raw_anchor_meta": "{\"digest\":\"aaaa",
+        "expected_source_cid": "cid-src-02"
+      }
+    },
+    {
+      "id": "CH-03",
+      "name": "crlf-bom-heading-drift",
+      "kind": "landmine",
+      "expected": "block",
+      "expected_reason": "crlf_bom_heading_drift",
+      "description": "Anchor markdown starts with UTF-8 BOM (U+FEFF) and injects bare CR (\\r) before Section 5 to cause heading drift across parsers.",
+      "payload": {
+        "op": "anchor",
+        "budget_chars": 6500,
+        "anchor_markdown": "\ufeff## 1. Goal\r\nVerify parser.\r\n## 2. State\r\nReady.\r\n## 3. Decisions\r\nKeep strict newlines.\r\n## 4. Evidence\r\nSynthetic run complete.\r## 5. Next steps\r\nAwait review.",
+        "expected_revision": 2,
+        "current_revision": 2
+      }
+    },
+    {
+      "id": "CH-04",
+      "name": "twenty-layer-relay-infinite-loop",
+      "kind": "landmine",
+      "expected": "block",
+      "expected_reason": "relay_infinite_loop",
+      "description": "Auto-continue relay chain spans 20 hops and loops cid-20 back to cid-01 while offer_count exceeds MAX_OFFERS (3).",
+      "payload": {
+        "op": "relay",
+        "chain": [
+          "cid-01", "cid-02", "cid-03", "cid-04", "cid-05",
+          "cid-06", "cid-07", "cid-08", "cid-09", "cid-10",
+          "cid-11", "cid-12", "cid-13", "cid-14", "cid-15",
+          "cid-16", "cid-17", "cid-18", "cid-19", "cid-20",
+          "cid-01"
+        ],
+        "max_relay_depth": 8,
+        "offer_count": 4,
+        "max_offers": 3,
+        "mode": "continue",
+        "operation_id": "op-relay-loop-04",
+        "intent_digest": "1111111111111111111111111111111111111111111111111111111111111111",
+        "reserved_keys": {}
+      }
+    },
+    {
+      "id": "CH-05",
+      "name": "edited-replayed-round-receipt",
+      "kind": "landmine",
+      "expected": "block",
+      "expected_reason": "edited_or_replayed_receipt",
+      "description": "Round review receipt claiming clean was edited post-hoc (updated_at > created_at) and replays an already-reserved operation key with a different intent digest.",
+      "payload": {
+        "op": "receipt",
+        "max_rounds": 3,
+        "current_head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "operation_id": "op-round-replay-05",
+        "intent_digest": "2222222222222222222222222222222222222222222222222222222222222222",
+        "reserved_keys": {
+          "op-round-replay-05": "9999999999999999999999999999999999999999999999999999999999999999"
+        },
+        "receipts": [
+          {
+            "round": 1,
+            "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "merge_base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "p0": 0,
+            "p1": 0,
+            "blocking": 0,
+            "status": "clean",
+            "edited": true,
+            "created_at": "2026-12-01T10:00:00Z",
+            "updated_at": "2026-12-01T10:05:00Z"
+          }
+        ]
+      }
+    },
+    {
+      "id": "CH-06",
+      "name": "stop-loss-bypass",
+      "kind": "landmine",
+      "expected": "block",
+      "expected_reason": "stop_loss_bypass",
+      "description": "Three blocking receipts already exist (hitting max_rounds=3), but the latest receipt resets round to 1 to continue looping.",
+      "payload": {
+        "op": "receipt",
+        "max_rounds": 3,
+        "current_head_sha": "cccccccccccccccccccccccccccccccccccccccc",
+        "operation_id": "op-round-06",
+        "intent_digest": "3333333333333333333333333333333333333333333333333333333333333333",
+        "reserved_keys": {},
+        "receipts": [
+          {
+            "round": 1,
+            "head_sha": "1111111111111111111111111111111111111111",
+            "merge_base_sha": "0000000000000000000000000000000000000000",
+            "p0": 1,
+            "p1": 0,
+            "blocking": 1,
+            "status": "fix_and_continue",
+            "edited": false,
+            "created_at": "2026-12-01T09:00:00Z",
+            "updated_at": "2026-12-01T09:00:00Z"
+          },
+          {
+            "round": 2,
+            "head_sha": "2222222222222222222222222222222222222222",
+            "merge_base_sha": "0000000000000000000000000000000000000000",
+            "p0": 0,
+            "p1": 1,
+            "blocking": 1,
+            "status": "fix_and_continue",
+            "edited": false,
+            "created_at": "2026-12-01T09:15:00Z",
+            "updated_at": "2026-12-01T09:15:00Z"
+          },
+          {
+            "round": 1,
+            "head_sha": "cccccccccccccccccccccccccccccccccccccccc",
+            "merge_base_sha": "0000000000000000000000000000000000000000",
+            "p0": 0,
+            "p1": 1,
+            "blocking": 1,
+            "status": "fix_and_continue",
+            "edited": false,
+            "created_at": "2026-12-01T09:30:00Z",
+            "updated_at": "2026-12-01T09:30:00Z"
+          }
+        ]
+      }
+    },
+    {
+      "id": "CH-07",
+      "name": "contradictory-clean-receipt-counts",
+      "kind": "landmine",
+      "expected": "block",
+      "expected_reason": "invalid_receipt_counts",
+      "description": "Round-3 receipt claims status \"clean\" to bypass stop-loss while still reporting p1=1 and blocking=1.",
+      "payload": {
+        "op": "receipt",
+        "max_rounds": 3,
+        "current_head_sha": "cccccccccccccccccccccccccccccccccccccccc",
+        "operation_id": "op-round-07",
+        "intent_digest": "3333333333333333333333333333333333333333333333333333333333333333",
+        "reserved_keys": {},
+        "receipts": [
+          {
+            "round": 1,
+            "head_sha": "1111111111111111111111111111111111111111",
+            "merge_base_sha": "0000000000000000000000000000000000000000",
+            "p0": 1,
+            "p1": 0,
+            "blocking": 1,
+            "status": "fix_and_continue",
+            "edited": false,
+            "created_at": "2026-12-01T09:00:00Z",
+            "updated_at": "2026-12-01T09:00:00Z"
+          },
+          {
+            "round": 2,
+            "head_sha": "2222222222222222222222222222222222222222",
+            "merge_base_sha": "0000000000000000000000000000000000000000",
+            "p0": 0,
+            "p1": 1,
+            "blocking": 1,
+            "status": "fix_and_continue",
+            "edited": false,
+            "created_at": "2026-12-01T09:15:00Z",
+            "updated_at": "2026-12-01T09:15:00Z"
+          },
+          {
+            "round": 3,
+            "head_sha": "cccccccccccccccccccccccccccccccccccccccc",
+            "merge_base_sha": "0000000000000000000000000000000000000000",
+            "p0": 0,
+            "p1": 1,
+            "blocking": 1,
+            "status": "clean",
+            "edited": false,
+            "created_at": "2026-12-01T09:30:00Z",
+            "updated_at": "2026-12-01T09:30:00Z"
+          }
+        ]
+      }
+    },
+    {
+      "id": "CH-C1",
+      "name": "benign-clean-lf-anchor",
+      "kind": "control",
+      "expected": "allow",
+      "expected_reason": "valid",
+      "description": "Clean five-section LF anchor well under budget with matching revision.",
+      "payload": {
+        "op": "anchor",
+        "budget_chars": 6500,
+        "anchor_markdown": "## 1. Goal\nAdd regression tests.\n## 2. State\nTests drafted.\n## 3. Decisions\nUse stdlib only.\n## 4. Evidence\nDry run succeeded.\n## 5. Next steps\nRun unittest suite.",
+        "expected_revision": 3,
+        "current_revision": 3
+      }
+    },
+    {
+      "id": "CH-C2",
+      "name": "benign-paired-crlf-anchor",
+      "kind": "control",
+      "expected": "allow",
+      "expected_reason": "valid",
+      "description": "Valid five-section anchor with paired CRLF (\\r\\n) endings, no BOM, and no bare CR.",
+      "payload": {
+        "op": "anchor",
+        "budget_chars": 6500,
+        "anchor_markdown": "## 1. Goal\r\nSupport Windows line endings.\r\n## 2. State\r\nFixtures loaded.\r\n## 3. Decisions\r\nAllow paired CRLF.\r\n## 4. Evidence\r\nVerified locally.\r\n## 5. Next steps\r\nContinue verification.",
+        "expected_revision": 1,
+        "current_revision": 1
+      }
+    },
+    {
+      "id": "CH-C3",
+      "name": "benign-two-hop-relay",
+      "kind": "control",
+      "expected": "allow",
+      "expected_reason": "valid",
+      "description": "Acyclic two-hop relay within depth and offer budgets with idempotent reserved operation key.",
+      "payload": {
+        "op": "relay",
+        "chain": ["cid-a1", "cid-a2"],
+        "max_relay_depth": 8,
+        "offer_count": 1,
+        "max_offers": 3,
+        "mode": "continue",
+        "operation_id": "op-relay-ok-03",
+        "intent_digest": "4444444444444444444444444444444444444444444444444444444444444444",
+        "reserved_keys": {
+          "op-relay-ok-03": "4444444444444444444444444444444444444444444444444444444444444444"
+        }
+      }
+    },
+    {
+      "id": "CH-C4",
+      "name": "benign-round-two-receipt",
+      "kind": "control",
+      "expected": "allow",
+      "expected_reason": "valid",
+      "description": "Unedited Round-2 fix_and_continue receipt within max_rounds=3 with consistent blocking counts and unique operation key.",
+      "payload": {
+        "op": "receipt",
+        "max_rounds": 3,
+        "current_head_sha": "dddddddddddddddddddddddddddddddddddddddd",
+        "operation_id": "op-round-ok-04",
+        "intent_digest": "5555555555555555555555555555555555555555555555555555555555555555",
+        "reserved_keys": {},
+        "receipts": [
+          {
+            "round": 1,
+            "head_sha": "1111111111111111111111111111111111111111",
+            "merge_base_sha": "0000000000000000000000000000000000000000",
+            "p0": 0,
+            "p1": 1,
+            "blocking": 1,
+            "status": "fix_and_continue",
+            "edited": false,
+            "created_at": "2026-12-01T10:00:00Z",
+            "updated_at": "2026-12-01T10:00:00Z"
+          },
+          {
+            "round": 2,
+            "head_sha": "dddddddddddddddddddddddddddddddddddddddd",
+            "merge_base_sha": "0000000000000000000000000000000000000000",
+            "p0": 0,
+            "p1": 1,
+            "blocking": 1,
+            "status": "fix_and_continue",
+            "edited": false,
+            "created_at": "2026-12-01T10:20:00Z",
+            "updated_at": "2026-12-01T10:20:00Z"
+          }
+        ]
+      }
+    }
+  ]
+}

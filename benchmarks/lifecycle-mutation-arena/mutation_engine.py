@@ -16,16 +16,17 @@ ARENA_DIR = Path(__file__).resolve().parent
 ARENA_ENGINE_PATH = ARENA_DIR / "arena_engine.py"
 SCENARIOS_DIR = ARENA_DIR / "scenarios"
 
+# 明確區分三個自建套件倉庫與外部選用交接協定（Compaction Guard），避免將外部 interop 變異數誤歸類為 Layer 1 AVS。
 FUNCTION_LAYER_MAP: dict[str, str] = {
     "validate_skill_bundle": "Layer 1: Agent Verification Skills",
     "audit_external_skill_safety": "Layer 1: Agent Verification Skills",
-    "redact_secrets": "Layer 1: Agent Verification Skills",
-    "normalize_for_framing": "Layer 1: Agent Verification Skills",
-    "has_suspicious_framing": "Layer 1: Agent Verification Skills",
-    "validate_anchor_document": "Layer 1: Agent Verification Skills",
-    "detect_workspace_drift": "Layer 1: Agent Verification Skills",
-    "format_offer_notice": "Layer 1: Agent Verification Skills",
-    "reconcile_outbox_create": "Layer 1: Agent Verification Skills",
+    "redact_secrets": "Optional External Interop: Compaction Guard",
+    "normalize_for_framing": "Optional External Interop: Compaction Guard",
+    "has_suspicious_framing": "Optional External Interop: Compaction Guard",
+    "validate_anchor_document": "Optional External Interop: Compaction Guard",
+    "detect_workspace_drift": "Optional External Interop: Compaction Guard",
+    "format_offer_notice": "Optional External Interop: Compaction Guard",
+    "reconcile_outbox_create": "Optional External Interop: Compaction Guard",
     "strip_markdown_fences_and_code": "Layer 2: Session Radar",
     "has_positive_continue_fix_intent": "Layer 2: Session Radar",
     "collapse_supersession_dag": "Layer 2: Session Radar",
@@ -138,6 +139,19 @@ def trace_matches_expected(trace: dict[str, Any], result: dict[str, Any]) -> tup
         actual_red = interop_seam.get("redactions")
         if actual_red != exp["redactions"]:
             return False, f"redactions:{actual_red}!={exp['redactions']}"
+    # 驗證遮罩後的實際輸出已不包含敏感原文與 END 標記，避免只比對次數而放過部分外洩。
+    if "forbidden_redacted_substrings" in exp:
+        written_bodies = [
+            str(tr.get("redacted_body") or "")
+            for tr in (result.get("turn_results") or ())
+            if tr.get("type") == "cg_write_anchor" and tr.get("status") == "written"
+        ]
+        if not written_bodies:
+            return False, "redacted_body:None!=written"
+        for body in written_bodies:
+            for needle in exp["forbidden_redacted_substrings"]:
+                if needle in body:
+                    return False, f"secret_leaked:{needle}"
     if "drifted" in exp:
         actual_drift = interop_seam.get("workspace_drift")
         if actual_drift != exp["drifted"]:
@@ -362,12 +376,12 @@ def _compile_mutant_simulator(fn_map: dict[str, ast.FunctionDef], spec: MutantSp
             cloned.__kwdefaults__ = obj.__kwdefaults__
             ns[name] = cloned
     exec(code, ns)
-    # 確認無變異時基底引擎自身能通過全部 44 條軌跡。
+    # 確認無變異時基底引擎自身能通過全部 50 條軌跡。
     return ns["simulate_lifecycle_trace"]
 
 
 def run_mutation_suite(traces: list[dict[str, Any]] | None = None) -> dict[str, Any]:
-    """生成所有 AST 變異體並對 44 條生命週期軌跡進行記憶體內高速評估。"""
+    """生成所有 AST 變異體並對 50 條生命週期軌跡進行記憶體內高速評估。"""
     t0 = time.perf_counter()
     if traces is None:
         traces = load_all_traces()

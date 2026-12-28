@@ -33,14 +33,29 @@ def evaluate_arena(iterations: int = 50) -> dict[str, Any]:
     naive_rows: list[dict[str, Any]] = []
     arena_chaos_caught = 0
     arena_control_fp = 0
+    arena_control_behavioral_mismatch = 0
+    arena_control_schema_mismatch = 0
     naive_chaos_caught = 0
     naive_control_fp = 0
+    naive_control_behavioral_mismatch = 0
+    naive_control_schema_mismatch = 0
+
+    def _classify_control_outcome(verdict: str, ok: bool, err: str) -> str:
+        # 區分真正的阻擋型誤報、非阻擋行為差異與缺欄位診斷差異，避免高估基準誤報率。
+        if verdict != "clean_allowed":
+            return "blocked_fp"
+        if not ok:
+            return "schema_mismatch" if ":None!=" in err else "behavioral_mismatch"
+        return "pass"
 
     for trace in traces:
         a_res = simulate_lifecycle_trace(trace)
         a_ok, a_err = trace_matches_expected(trace, a_res)
         n_res = simulate_naive_trace(trace)
         n_ok, n_err = trace_matches_expected(trace, n_res)
+
+        a_ctrl_kind = _classify_control_outcome(a_res["final_verdict"], a_ok, a_err) if trace["kind"] == "control" else ""
+        n_ctrl_kind = _classify_control_outcome(n_res["final_verdict"], n_ok, n_err) if trace["kind"] == "control" else ""
 
         arena_rows.append({
             "id": trace["id"],
@@ -49,6 +64,7 @@ def evaluate_arena(iterations: int = 50) -> dict[str, Any]:
             "passed": a_ok,
             "error": a_err,
             "final_verdict": a_res["final_verdict"],
+            "control_outcome": a_ctrl_kind,
             "violations": a_res["violations_detected"],
         })
         naive_rows.append({
@@ -58,6 +74,7 @@ def evaluate_arena(iterations: int = 50) -> dict[str, Any]:
             "passed": n_ok,
             "error": n_err,
             "final_verdict": n_res["final_verdict"],
+            "control_outcome": n_ctrl_kind,
         })
 
         if trace["kind"] == "chaos":
@@ -66,10 +83,18 @@ def evaluate_arena(iterations: int = 50) -> dict[str, Any]:
             if n_ok:
                 naive_chaos_caught += 1
         else:
-            if not a_ok or a_res["final_verdict"] != "clean_allowed":
+            if a_ctrl_kind == "blocked_fp":
                 arena_control_fp += 1
-            if not n_ok or n_res["final_verdict"] != "clean_allowed":
+            elif a_ctrl_kind == "behavioral_mismatch":
+                arena_control_behavioral_mismatch += 1
+            elif a_ctrl_kind == "schema_mismatch":
+                arena_control_schema_mismatch += 1
+            if n_ctrl_kind == "blocked_fp":
                 naive_control_fp += 1
+            elif n_ctrl_kind == "behavioral_mismatch":
+                naive_control_behavioral_mismatch += 1
+            elif n_ctrl_kind == "schema_mismatch":
+                naive_control_schema_mismatch += 1
 
     # 多輪重播一致性壓測（驗證無共享全域狀態污染或非確定性分支）。
     t0 = time.perf_counter()
@@ -107,6 +132,10 @@ def evaluate_arena(iterations: int = 50) -> dict[str, Any]:
             "chaos_catch_rate_pct": round((arena_chaos_caught / len(chaos_traces)) * 100.0, 2),
             "control_false_positives": arena_control_fp,
             "control_fp_rate_pct": round((arena_control_fp / len(control_traces)) * 100.0, 2),
+            "control_behavioral_mismatches": arena_control_behavioral_mismatch,
+            "control_behavioral_mismatch_rate_pct": round((arena_control_behavioral_mismatch / len(control_traces)) * 100.0, 2),
+            "control_schema_mismatches": arena_control_schema_mismatch,
+            "control_schema_mismatch_rate_pct": round((arena_control_schema_mismatch / len(control_traces)) * 100.0, 2),
             "all_traces_passed": all(r["passed"] for r in arena_rows),
             "replay_drift_count": replay_drift,
         },
@@ -115,12 +144,20 @@ def evaluate_arena(iterations: int = 50) -> dict[str, Any]:
             "chaos_catch_rate_pct": round((naive_chaos_caught / len(chaos_traces)) * 100.0, 2),
             "control_false_positives": naive_control_fp,
             "control_fp_rate_pct": round((naive_control_fp / len(control_traces)) * 100.0, 2),
+            "control_behavioral_mismatches": naive_control_behavioral_mismatch,
+            "control_behavioral_mismatch_rate_pct": round((naive_control_behavioral_mismatch / len(control_traces)) * 100.0, 2),
+            "control_schema_mismatches": naive_control_schema_mismatch,
+            "control_schema_mismatch_rate_pct": round((naive_control_schema_mismatch / len(control_traces)) * 100.0, 2),
         },
         "mutation_testing": {
             "total_mutants": mutation["total_mutants"],
             "killed_total": mutation["killed_total"],
+            "chaos_only": mutation["chaos_only"],
+            "killed_by_both": mutation["killed_by_both"],
+            "control_only": mutation["control_only"],
             "killed_by_chaos": mutation["killed_by_chaos"],
             "killed_by_control": mutation["killed_by_control"],
+            "exception_only_killed": mutation["exception_only_killed"],
             "survived_count": mutation["survived_count"],
             "mutation_kill_score_pct": mutation["mutation_kill_score_pct"],
             "by_operator": mutation["by_operator"],
@@ -161,39 +198,48 @@ def render_svg(data: dict[str, Any]) -> str:
         )
 
     c = data["counts"]
+    layer_order = (
+        "Layer 1: Agent Verification Skills",
+        "Optional External Interop: Compaction Guard",
+        "Layer 2: Session Radar",
+        "Layer 3: ReviewLatch",
+    )
     parts = [
-        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 420" width="880" height="420">',
-        '<rect width="880" height="420" rx="14" fill="#0f172a"/>',
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 468" width="880" height="468">',
+        '<rect width="880" height="468" rx="14" fill="#0f172a"/>',
         f'<text x="32" y="42" font-family="system-ui, -apple-system, sans-serif" font-size="20" font-weight="700" fill="#f8fafc">Cross-Harness Lifecycle &amp; AST Mutation Arena ({c["total_traces"]} Traces)</text>',
-        f'<text x="32" y="66" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#94a3b8">AVS x Session Radar x ReviewLatch | {mut["total_mutants"]} Single-Site AST Mutants</text>',
-        '<rect x="32" y="88" width="396" height="145" rx="10" fill="#111827" stroke="#334155"/>',
+        f'<text x="32" y="66" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#94a3b8">3-Layer Suite (AVS | Session Radar | ReviewLatch) + Optional Compaction Guard Interop | {mut["total_mutants"]} AST Mutants</text>',
+        '<rect x="32" y="88" width="396" height="186" rx="10" fill="#111827" stroke="#334155"/>',
         '<text x="50" y="112" font-family="system-ui, -apple-system, sans-serif" font-size="14" font-weight="700" fill="#38bdf8">Lifecycle Chaos &amp; Control Accuracy</text>',
         bar(50, 134, hard["chaos_catch_rate_pct"], "#22c55e", f'Hardened Chaos Catch ({c["chaos_traces"]})', f'{hard["chaos_caught"]}/{c["chaos_traces"]} ({hard["chaos_catch_rate_pct"]}%)'),
-        bar(50, 174, naive["chaos_catch_rate_pct"], "#ef4444", f'Naive Chaos Catch ({c["chaos_traces"]})', f'{naive["chaos_caught"]}/{c["chaos_traces"]} ({naive["chaos_catch_rate_pct"]}%)'),
+        bar(50, 173, naive["chaos_catch_rate_pct"], "#ef4444", f'Naive Chaos Catch ({c["chaos_traces"]})', f'{naive["chaos_caught"]}/{c["chaos_traces"]} ({naive["chaos_catch_rate_pct"]}%)'),
         bar(50, 212, 100.0 - hard["control_fp_rate_pct"], "#38bdf8", f'Hardened Control Specificity ({c["control_traces"]})', f'{c["control_traces"] - hard["control_false_positives"]}/{c["control_traces"]} (FP={hard["control_false_positives"]})'),
-        '<rect x="452" y="88" width="396" height="145" rx="10" fill="#111827" stroke="#334155"/>',
-        '<text x="470" y="112" font-family="system-ui, -apple-system, sans-serif" font-size="14" font-weight="700" fill="#a78bfa">AST Mutation Kill Score by Layer</text>',
+        bar(50, 251, naive["control_fp_rate_pct"], "#f97316", f'Naive Blocked FP ({c["control_traces"]}; mismatch={naive["control_behavioral_mismatches"]})', f'{naive["control_false_positives"]}/{c["control_traces"]} ({naive["control_fp_rate_pct"]}%)'),
+        '<rect x="452" y="88" width="396" height="186" rx="10" fill="#111827" stroke="#334155"/>',
+        '<text x="470" y="112" font-family="system-ui, -apple-system, sans-serif" font-size="14" font-weight="700" fill="#a78bfa">AST Mutation Kill Score by Layer &amp; Interop</text>',
     ]
 
     ly = 134
-    for layer_name in ("Layer 1: Agent Verification Skills", "Layer 2: Session Radar", "Layer 3: ReviewLatch"):
+    for layer_name in layer_order:
         st = layers.get(layer_name, {"total": 0, "killed": 0})
         pct = round((st["killed"] / st["total"]) * 100.0, 2) if st["total"] else 0.0
-        parts.append(bar(470, ly, pct, "#a78bfa", layer_name, f'{st["killed"]}/{st["total"]} ({pct}%)'))
+        color = "#14b8a6" if layer_name.startswith("Optional") else "#a78bfa"
+        parts.append(bar(470, ly, pct, color, layer_name, f'{st["killed"]}/{st["total"]} ({pct}%)'))
         ly += 39
 
-    parts.append('<rect x="32" y="252" width="816" height="144" rx="10" fill="#111827" stroke="#334155"/>')
+    parts.append('<rect x="32" y="294" width="816" height="150" rx="10" fill="#111827" stroke="#334155"/>')
     parts.append(
-        f'<text x="50" y="278" font-family="system-ui, -apple-system, sans-serif" font-size="14" font-weight="700" fill="#fbbf24">'
+        f'<text x="50" y="320" font-family="system-ui, -apple-system, sans-serif" font-size="14" font-weight="700" fill="#fbbf24">'
         f'5 Systematic AST Mutation Operators — Overall Kill Score: {mut["killed_total"]}/{mut["total_mutants"]} ({mut["mutation_kill_score_pct"]}%)</text>'
     )
 
     op_x = 50
-    op_y = 306
+    op_y = 350
     for idx, (op_name, st) in enumerate(ops.items()):
         pct = round((st["killed"] / st["total"]) * 100.0, 1) if st["total"] else 0.0
-        cx = op_x + (idx % 3) * 268
-        cy = op_y + (idx // 3) * 44
+        # 改用兩欄排版避免長運算子名稱在三欄間距下彼此重疊。
+        cx = op_x + (idx % 2) * 402
+        cy = op_y + (idx // 2) * 34
         parts.append(
             f'<text x="{cx}" y="{cy}" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#e2e8f0">'
             f'{escape(op_name)}: {st["killed"]}/{st["total"]} ({pct}%)</text>'
@@ -216,12 +262,16 @@ def render_report(data: dict[str, Any]) -> str:
         "",
         "![Arena Overview](arena-overview.svg)",
         "",
+        "> Scope note: This report explicitly separates the **3 self-built suite repositories** (`sunpochin/agent-verification-skills`, `sunpochin/antigravity-session-radar`, `sunpochin/reviewlatch`) from **optional external host handoff interop (`Compaction Guard`)**. All measurements run on deterministic stdlib-only local simulators.",
+        "",
         "## 1. Executive Summary",
         "",
         "| Metric | Hardened 3-Layer Stack | Naive Baseline |",
         "| --- | --- | --- |",
         f"| Chaos Campaigns Caught ({c['chaos_traces']}) | **{h['chaos_caught']}/{c['chaos_traces']} ({h['chaos_catch_rate_pct']}%)** | {n['chaos_caught']}/{c['chaos_traces']} ({n['chaos_catch_rate_pct']}%) |",
-        f"| Benign Control False Positives ({c['control_traces']}) | **{h['control_false_positives']}/{c['control_traces']} ({h['control_fp_rate_pct']}%)** | {n['control_false_positives']}/{c['control_traces']} ({n['control_fp_rate_pct']}%) |",
+        f"| Benign Control False Positives — Blocked ({c['control_traces']}) | **{h['control_false_positives']}/{c['control_traces']} ({h['control_fp_rate_pct']}%)** | {n['control_false_positives']}/{c['control_traces']} ({n['control_fp_rate_pct']}%) |",
+        f"| Benign Control Behavioral Mismatches — Non-Blocking ({c['control_traces']}) | **{h['control_behavioral_mismatches']}/{c['control_traces']} ({h['control_behavioral_mismatch_rate_pct']}%)** | {n['control_behavioral_mismatches']}/{c['control_traces']} ({n['control_behavioral_mismatch_rate_pct']}%) |",
+        f"| Benign Control Schema/Diagnostic Mismatches ({c['control_traces']}) | **{h['control_schema_mismatches']}/{c['control_traces']} ({h['control_schema_mismatch_rate_pct']}%)** | {n['control_schema_mismatches']}/{c['control_traces']} ({n['control_schema_mismatch_rate_pct']}%) |",
         f"| Deterministic Replay Drift ({c['iterations']} iterations) | **{h['replay_drift_count']}** | N/A |",
         f"| AST Mutants Killed | **{m['killed_total']}/{m['total_mutants']} ({m['mutation_kill_score_pct']}%)** | N/A |",
         "",
@@ -236,19 +286,28 @@ def render_report(data: dict[str, Any]) -> str:
 
     lines.extend([
         "",
-        "## 3. AST Mutation Breakdown by Layer",
+        "## 3. AST Mutation Breakdown by Layer & Optional Interop",
         "",
-        "| Layer | Total Mutants | Killed | Survived | Kill Rate |",
+        "| Bucket | Total Mutants | Killed | Survived | Kill Rate |",
         "| --- | --- | --- | --- | --- |",
     ])
-    for layer_name, st in m["by_layer"].items():
+    for layer_name in (
+        "Layer 1: Agent Verification Skills",
+        "Optional External Interop: Compaction Guard",
+        "Layer 2: Session Radar",
+        "Layer 3: ReviewLatch",
+    ):
+        st = m["by_layer"].get(layer_name, {"total": 0, "killed": 0, "survived": 0})
         rate = round((st["killed"] / st["total"]) * 100.0, 2) if st["total"] else 0.0
         lines.append(f"| {layer_name} | {st['total']} | {st['killed']} | {st['survived']} | {rate}% |")
 
     lines.extend([
         "",
-        f"- Killed by Chaos Campaigns: **{m['killed_by_chaos']}**",
-        f"- Killed by Benign Controls: **{m['killed_by_control']}**",
+        f"- Killed by Chaos Only (`chaos_only`): **{m['chaos_only']}**",
+        f"- Killed by Both Chaos & Control (`killed_by_both`): **{m['killed_by_both']}**",
+        f"- Killed by Benign Control Only (`control_only`): **{m['control_only']}**",
+        f"- Total Killed by Any Chaos Trace (`chaos_only + killed_by_both`): **{m['killed_by_chaos']}**",
+        f"- Exception-Only Crashes (counted as survived): **{m['exception_only_killed']}**",
         f"- Surviving Mutants: **{m['survived_count']}**",
         "",
         f"## 4. Per-Trace Outcomes ({c['total_traces']} Multi-Turn Campaigns)",
@@ -256,10 +315,16 @@ def render_report(data: dict[str, Any]) -> str:
         "| Trace ID | Kind | Seam | Hardened Stack | Naive Baseline |",
         "| --- | --- | --- | --- | --- |",
     ])
+    def _fmt_row(row: dict[str, Any]) -> str:
+        if row["passed"]:
+            return "PASS"
+        ctrl = row.get("control_outcome") or ""
+        if ctrl:
+            return f"FAIL ({ctrl}: {row['error']})"
+        return f"FAIL ({row['error']})"
+
     for a_row, n_row in zip(data["traces"], data["naive_traces"]):
-        a_status = "PASS" if a_row["passed"] else f"FAIL ({a_row['error']})"
-        n_status = "PASS" if n_row["passed"] else f"FAIL ({n_row['error']})"
-        lines.append(f"| `{a_row['id']}` | {a_row['kind']} | {a_row['seam']} | {a_status} | {n_status} |")
+        lines.append(f"| `{a_row['id']}` | {a_row['kind']} | {a_row['seam']} | {_fmt_row(a_row)} | {_fmt_row(n_row)} |")
 
     lines.extend([
         "",

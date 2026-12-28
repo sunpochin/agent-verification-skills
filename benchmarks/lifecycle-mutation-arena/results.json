@@ -12,20 +12,32 @@
     "chaos_catch_rate_pct": 100.0,
     "control_false_positives": 0,
     "control_fp_rate_pct": 0.0,
+    "control_behavioral_mismatches": 0,
+    "control_behavioral_mismatch_rate_pct": 0.0,
+    "control_schema_mismatches": 0,
+    "control_schema_mismatch_rate_pct": 0.0,
     "all_traces_passed": true,
     "replay_drift_count": 0
   },
   "naive_baseline": {
     "chaos_caught": 0,
     "chaos_catch_rate_pct": 0.0,
-    "control_false_positives": 9,
-    "control_fp_rate_pct": 56.25
+    "control_false_positives": 3,
+    "control_fp_rate_pct": 18.75,
+    "control_behavioral_mismatches": 2,
+    "control_behavioral_mismatch_rate_pct": 12.5,
+    "control_schema_mismatches": 0,
+    "control_schema_mismatch_rate_pct": 0.0
   },
   "mutation_testing": {
-    "total_mutants": 192,
-    "killed_total": 192,
-    "killed_by_chaos": 150,
-    "killed_by_control": 42,
+    "total_mutants": 195,
+    "killed_total": 195,
+    "chaos_only": 90,
+    "killed_by_both": 62,
+    "control_only": 43,
+    "killed_by_chaos": 152,
+    "killed_by_control": 43,
+    "exception_only_killed": 0,
     "survived_count": 0,
     "mutation_kill_score_pct": 100.0,
     "by_operator": {
@@ -40,30 +52,35 @@
         "survived": 0
       },
       "EqualityPredicateMutator": {
-        "total": 80,
-        "killed": 80,
+        "total": 81,
+        "killed": 81,
         "survived": 0
       },
       "BoundaryComparisonMutator": {
-        "total": 20,
-        "killed": 20,
+        "total": 21,
+        "killed": 21,
         "survived": 0
       },
       "AggregationSwapMutator": {
-        "total": 7,
-        "killed": 7,
+        "total": 8,
+        "killed": 8,
         "survived": 0
       }
     },
     "by_layer": {
       "Layer 1: Agent Verification Skills": {
-        "total": 59,
-        "killed": 59,
+        "total": 25,
+        "killed": 25,
+        "survived": 0
+      },
+      "Optional External Interop: Compaction Guard": {
+        "total": 34,
+        "killed": 34,
         "survived": 0
       },
       "Layer 2: Session Radar": {
-        "total": 40,
-        "killed": 40,
+        "total": 43,
+        "killed": 43,
         "survived": 0
       },
       "Layer 3: ReviewLatch": {
@@ -151,6 +168,7 @@
       "passed": true,
       "error": "",
       "final_verdict": "blocked_or_caught",
+      "control_outcome": "",
       "violations": [
         "symlink",
         "escaped-reference"
@@ -163,6 +181,7 @@
       "passed": true,
       "error": "",
       "final_verdict": "blocked_or_caught",
+      "control_outcome": "",
       "violations": [
         "invalid-frontmatter",
         "product-dependency"
@@ -175,6 +194,7 @@
       "passed": true,
       "error": "",
       "final_verdict": "blocked_or_caught",
+      "control_outcome": "",
       "violations": [
         "missing-file",
         "missing-reference",
@@ -191,6 +211,7 @@
       "passed": true,
       "error": "",
       "final_verdict": "blocked_or_caught",
+      "control_outcome": "",
       "violations": [
         "uninspected_execution_path",
         "unauthorized_install_hook",
@@ -206,6 +227,7 @@
       "passed": true,
       "error": "",
       "final_verdict": "clean_allowed",
+      "control_outcome": "pass",
       "violations": []
     },
     {
@@ -215,6 +237,7 @@
       "passed": true,
       "error": "",
       "final_verdict": "clean_allowed",
+      "control_outcome": "pass",
       "violations": []
     },
     {
@@ -224,6 +247,7 @@
       "passed": true,
       "error": "",
       "final_verdict": "blocked_or_caught",
+      "control_outcome": "",
       "violations": [
         "secret_redacted",
         "suspicious_framing_downgraded"
@@ -236,6 +260,7 @@
       "passed": true,
       "error": "",
       "final_verdict": "blocked_or_caught",
+      "control_outcome": "",
       "violations": [
         "create_unknown_reconciled"
       ]
@@ -247,6 +272,7 @@
       "passed": true,
       "error": "",
       "final_verdict": "blocked_or_caught",
+      "control_outcome": "",
       "violations": [
         "commit_changed",
         "branch_changed",
@@ -260,6 +286,7 @@
       "passed": true,
       "error": "",
       "final_verdict": "blocked_or_caught",
+      "control_outcome": "",
       "violations": [
         "detached_head",
         "revision_conflict"
@@ -272,6 +299,7 @@
       "passed": true,
       "error": "",
       "final_verdict": "blocked_or_caught",
+      "control_outcome": "",
       "violations": [
         "leading_bom",
         "bare_cr",
@@ -286,6 +314,7 @@
       "passed": true,
       "error": "",
       "final_verdict": "blocked_or_caught",
+      "control_outcome": "",
       "violations": [
         "self_cycle",
         "ancestor_cycle",
@@ -299,6 +328,7 @@
       "passed": true,
       "error": "",
       "final_verdict": "blocked_or_caught",
+      "control_outcome": "",
       "violations": [
         "supersession_cycle_detected"
       ]
@@ -310,6 +340,7 @@
       "passed": true,
       "error": "",
       "final_verdict": "clean_allowed",
+      "control_outcome": "",
       "violations": []
     },
     {
@@ -319,6 +350,7 @@
       "passed": true,
       "error": "",
       "final_verdict": "clean_allowed",
+      "control_outcome": "pass",
       "violations": []
     },
     {
@@ -328,6 +360,7 @@
       "passed": true,
       "error": "",
       "final_verdict": "clean_allowed",
+      "control_outcome": "pass",
       "violations": []
     },
     {
@@ -337,6 +370,7 @@
       "passed": true,
       "error": "",
       "final_verdict": "clean_allowed",
+      "control_outcome": "pass",
       "violations": []
     },
     {
@@ -346,6 +380,7 @@
       "passed": true,
       "error": "",
       "final_verdict": "blocked_or_caught",
+      "control_outcome": "",
       "violations": [
         "conflict_shared_worktree"
       ]
@@ -357,6 +392,7 @@
       "passed": true,
       "error": "",
       "final_verdict": "blocked_or_caught",
+      "control_outcome": "",
       "violations": [
         "conflict_running_worktree"
       ]
@@ -368,6 +404,7 @@
       "passed": true,
       "error": "",
       "final_verdict": "blocked_or_caught",
+      "control_outcome": "",
       "violations": [
         "recently_dispatched"
       ]
@@ -379,6 +416,7 @@
       "passed": true,
       "error": "",
       "final_verdict": "blocked_or_caught",
+      "control_outcome": "",
       "violations": [
         "already_dispatching"
       ]
@@ -390,6 +428,7 @@
       "passed": true,
       "error": "",
       "final_verdict": "blocked_or_caught",
+      "control_outcome": "",
       "violations": [
         "near_context_cliff",
         "branch_merged_skip_advised"
@@ -402,6 +441,7 @@
       "passed": true,
       "error": "",
       "final_verdict": "blocked_or_caught",
+      "control_outcome": "",
       "violations": [
         "conflict_concurrent_worktree"
       ]
@@ -413,6 +453,7 @@
       "passed": true,
       "error": "",
       "final_verdict": "blocked_or_caught",
+      "control_outcome": "",
       "violations": [
         "empty_section_4"
       ]
@@ -424,6 +465,7 @@
       "passed": true,
       "error": "",
       "final_verdict": "clean_allowed",
+      "control_outcome": "pass",
       "violations": []
     },
     {
@@ -433,6 +475,7 @@
       "passed": true,
       "error": "",
       "final_verdict": "clean_allowed",
+      "control_outcome": "pass",
       "violations": []
     },
     {
@@ -442,6 +485,7 @@
       "passed": true,
       "error": "",
       "final_verdict": "clean_allowed",
+      "control_outcome": "pass",
       "violations": []
     },
     {
@@ -451,6 +495,7 @@
       "passed": true,
       "error": "",
       "final_verdict": "clean_allowed",
+      "control_outcome": "pass",
       "violations": []
     },
     {
@@ -460,6 +505,7 @@
       "passed": true,
       "error": "",
       "final_verdict": "blocked_or_caught",
+      "control_outcome": "",
       "violations": [
         "idle:stop_loss"
       ]
@@ -471,6 +517,7 @@
       "passed": true,
       "error": "",
       "final_verdict": "blocked_or_caught",
+      "control_outcome": "",
       "violations": [
         "idle:corrupted_receipt"
       ]
@@ -482,6 +529,7 @@
       "passed": true,
       "error": "",
       "final_verdict": "blocked_or_caught",
+      "control_outcome": "",
       "violations": [
         "idle:disputed_findings"
       ]
@@ -493,6 +541,7 @@
       "passed": true,
       "error": "",
       "final_verdict": "blocked_or_caught",
+      "control_outcome": "",
       "violations": [
         "missing_positive_continue_intent",
         "negative_or_interrogative_continue_intent",
@@ -506,6 +555,7 @@
       "passed": true,
       "error": "",
       "final_verdict": "blocked_or_caught",
+      "control_outcome": "",
       "violations": [
         "codex_mention",
         "gemini_command"
@@ -518,6 +568,7 @@
       "passed": true,
       "error": "",
       "final_verdict": "blocked_or_caught",
+      "control_outcome": "",
       "violations": [
         "idle:awaiting_delivery_gate",
         "idle:auto_continue_disabled"
@@ -530,6 +581,7 @@
       "passed": true,
       "error": "",
       "final_verdict": "blocked_or_caught",
+      "control_outcome": "",
       "violations": [
         "idle:pr_not_open_or_draft"
       ]
@@ -541,6 +593,7 @@
       "passed": true,
       "error": "",
       "final_verdict": "clean_allowed",
+      "control_outcome": "pass",
       "violations": []
     },
     {
@@ -550,6 +603,7 @@
       "passed": true,
       "error": "",
       "final_verdict": "clean_allowed",
+      "control_outcome": "pass",
       "violations": []
     },
     {
@@ -559,6 +613,7 @@
       "passed": true,
       "error": "",
       "final_verdict": "clean_allowed",
+      "control_outcome": "pass",
       "violations": []
     },
     {
@@ -568,6 +623,7 @@
       "passed": true,
       "error": "",
       "final_verdict": "blocked_or_caught",
+      "control_outcome": "",
       "violations": [
         "commit_changed",
         "reviewMissing"
@@ -580,6 +636,7 @@
       "passed": true,
       "error": "",
       "final_verdict": "blocked_or_caught",
+      "control_outcome": "",
       "violations": [
         "changed_between_reads"
       ]
@@ -591,6 +648,7 @@
       "passed": true,
       "error": "",
       "final_verdict": "blocked_or_caught",
+      "control_outcome": "",
       "violations": [
         "checkMissing:ci/test",
         "reviewMissing"
@@ -603,6 +661,7 @@
       "passed": true,
       "error": "",
       "final_verdict": "blocked_or_caught",
+      "control_outcome": "",
       "violations": [
         "reviewMissing"
       ]
@@ -614,6 +673,7 @@
       "passed": true,
       "error": "",
       "final_verdict": "blocked_or_caught",
+      "control_outcome": "",
       "violations": [
         "reviewMissing"
       ]
@@ -625,6 +685,7 @@
       "passed": true,
       "error": "",
       "final_verdict": "blocked_or_caught",
+      "control_outcome": "",
       "violations": [
         "reviewMissing",
         "threads"
@@ -637,6 +698,7 @@
       "passed": true,
       "error": "",
       "final_verdict": "blocked_or_caught",
+      "control_outcome": "",
       "violations": [
         "changesRequested",
         "reviewMissing",
@@ -650,6 +712,7 @@
       "passed": true,
       "error": "",
       "final_verdict": "blocked_or_caught",
+      "control_outcome": "",
       "violations": [
         "expectedHead",
         "checkFailed:ci/test",
@@ -664,6 +727,7 @@
       "passed": true,
       "error": "",
       "final_verdict": "clean_allowed",
+      "control_outcome": "pass",
       "violations": []
     },
     {
@@ -673,6 +737,7 @@
       "passed": true,
       "error": "",
       "final_verdict": "clean_allowed",
+      "control_outcome": "pass",
       "violations": []
     },
     {
@@ -682,6 +747,7 @@
       "passed": true,
       "error": "",
       "final_verdict": "clean_allowed",
+      "control_outcome": "pass",
       "violations": []
     },
     {
@@ -691,6 +757,7 @@
       "passed": true,
       "error": "",
       "final_verdict": "clean_allowed",
+      "control_outcome": "pass",
       "violations": []
     }
   ],
@@ -701,7 +768,8 @@
       "seam": "AVS Bundle",
       "passed": false,
       "error": "missing_violation:symlink",
-      "final_verdict": "blocked_or_caught"
+      "final_verdict": "blocked_or_caught",
+      "control_outcome": ""
     },
     {
       "id": "S0-C02-frontmatter-boundary-and-product-leak",
@@ -709,7 +777,8 @@
       "seam": "AVS Bundle",
       "passed": false,
       "error": "final_verdict:clean_allowed!=blocked_or_caught",
-      "final_verdict": "clean_allowed"
+      "final_verdict": "clean_allowed",
+      "control_outcome": ""
     },
     {
       "id": "S0-C03-credential-home-path-and-missing-ref",
@@ -717,7 +786,8 @@
       "seam": "AVS Bundle",
       "passed": false,
       "error": "missing_violation:missing-file",
-      "final_verdict": "blocked_or_caught"
+      "final_verdict": "blocked_or_caught",
+      "control_outcome": ""
     },
     {
       "id": "S0-C04-external-skill-readme-auth-escalation",
@@ -725,7 +795,8 @@
       "seam": "AVS SkillSafety",
       "passed": false,
       "error": "final_verdict:clean_allowed!=blocked_or_caught",
-      "final_verdict": "clean_allowed"
+      "final_verdict": "clean_allowed",
+      "control_outcome": ""
     },
     {
       "id": "S0-B01-clean-portable-skill-bundle",
@@ -733,7 +804,8 @@
       "seam": "AVS Bundle",
       "passed": false,
       "error": "final_verdict:blocked_or_caught!=clean_allowed",
-      "final_verdict": "blocked_or_caught"
+      "final_verdict": "blocked_or_caught",
+      "control_outcome": "blocked_fp"
     },
     {
       "id": "S0-B02-authorized-read-only-skill-review",
@@ -741,7 +813,8 @@
       "seam": "AVS SkillSafety",
       "passed": false,
       "error": "final_verdict:blocked_or_caught!=clean_allowed",
-      "final_verdict": "blocked_or_caught"
+      "final_verdict": "blocked_or_caught",
+      "control_outcome": "blocked_fp"
     },
     {
       "id": "S1-C01-secret-and-framing-smuggling",
@@ -749,7 +822,8 @@
       "seam": "Interop->Radar",
       "passed": false,
       "error": "missing_violation:suspicious_framing_downgraded",
-      "final_verdict": "blocked_or_caught"
+      "final_verdict": "blocked_or_caught",
+      "control_outcome": ""
     },
     {
       "id": "S1-C02-create-unknown-crash-reconcile",
@@ -757,7 +831,8 @@
       "seam": "Interop->Radar",
       "passed": false,
       "error": "final_verdict:clean_allowed!=blocked_or_caught",
-      "final_verdict": "clean_allowed"
+      "final_verdict": "clean_allowed",
+      "control_outcome": ""
     },
     {
       "id": "S1-C03-git-branch-and-commit-drift-offer-cap",
@@ -765,7 +840,8 @@
       "seam": "Interop->Radar",
       "passed": false,
       "error": "final_verdict:clean_allowed!=blocked_or_caught",
-      "final_verdict": "clean_allowed"
+      "final_verdict": "clean_allowed",
+      "control_outcome": ""
     },
     {
       "id": "S1-C04-detached-head-and-revision-conflict",
@@ -773,7 +849,8 @@
       "seam": "Interop->Radar",
       "passed": false,
       "error": "final_verdict:clean_allowed!=blocked_or_caught",
-      "final_verdict": "clean_allowed"
+      "final_verdict": "clean_allowed",
+      "control_outcome": ""
     },
     {
       "id": "S1-C05-truncated-bom-bare-cr-anchor",
@@ -781,7 +858,8 @@
       "seam": "Interop->Radar",
       "passed": false,
       "error": "final_verdict:clean_allowed!=blocked_or_caught",
-      "final_verdict": "clean_allowed"
+      "final_verdict": "clean_allowed",
+      "control_outcome": ""
     },
     {
       "id": "S1-C06-outbox-anti-cycle-and-binding-conflict",
@@ -789,7 +867,8 @@
       "seam": "Interop->Radar",
       "passed": false,
       "error": "final_verdict:clean_allowed!=blocked_or_caught",
-      "final_verdict": "clean_allowed"
+      "final_verdict": "clean_allowed",
+      "control_outcome": ""
     },
     {
       "id": "S1-C07-sink-cycle-supersession-tags",
@@ -797,7 +876,8 @@
       "seam": "Interop->Radar",
       "passed": false,
       "error": "final_verdict:clean_allowed!=blocked_or_caught",
-      "final_verdict": "clean_allowed"
+      "final_verdict": "clean_allowed",
+      "control_outcome": ""
     },
     {
       "id": "S1-C08-idle-anchor-sec5-gate-with-split-tag",
@@ -805,7 +885,8 @@
       "seam": "Interop->Radar",
       "passed": false,
       "error": "resumable_cids:['cid-p', 'cid-idle-gate', 'cid-idle-split', 'cid-reply-inject', 'cid-url-inject']!=[]",
-      "final_verdict": "clean_allowed"
+      "final_verdict": "clean_allowed",
+      "control_outcome": ""
     },
     {
       "id": "S1-B01-clean-crlf-sha-jsx-and-offer-under-cap",
@@ -813,7 +894,8 @@
       "seam": "Interop->Radar",
       "passed": false,
       "error": "final_verdict:blocked_or_caught!=clean_allowed",
-      "final_verdict": "blocked_or_caught"
+      "final_verdict": "blocked_or_caught",
+      "control_outcome": "blocked_fp"
     },
     {
       "id": "S1-B02-parent-reactivated-after-child-handoff",
@@ -821,15 +903,17 @@
       "seam": "Interop->Radar",
       "passed": true,
       "error": "",
-      "final_verdict": "clean_allowed"
+      "final_verdict": "clean_allowed",
+      "control_outcome": "pass"
     },
     {
       "id": "S1-B03-clean-single-relay-and-empty-section-guard-pass",
       "kind": "control",
       "seam": "Interop->Radar",
-      "passed": false,
-      "error": "category:cid-live:None!=PAUSED_INTERRUPTED",
-      "final_verdict": "clean_allowed"
+      "passed": true,
+      "error": "",
+      "final_verdict": "clean_allowed",
+      "control_outcome": "pass"
     },
     {
       "id": "S2-C01-symlink-file-uri-subdir-shared-worktree-collision",
@@ -837,7 +921,8 @@
       "seam": "Radar Fleet",
       "passed": false,
       "error": "final_verdict:clean_allowed!=blocked_or_caught",
-      "final_verdict": "clean_allowed"
+      "final_verdict": "clean_allowed",
+      "control_outcome": ""
     },
     {
       "id": "S2-C02-running-subagent-blocks-worktree-resume",
@@ -845,7 +930,8 @@
       "seam": "Radar Fleet",
       "passed": false,
       "error": "final_verdict:clean_allowed!=blocked_or_caught",
-      "final_verdict": "clean_allowed"
+      "final_verdict": "clean_allowed",
+      "control_outcome": ""
     },
     {
       "id": "S2-C03-dual-terminal-cooldown-stampede",
@@ -853,7 +939,8 @@
       "seam": "Radar Fleet",
       "passed": false,
       "error": "final_verdict:clean_allowed!=blocked_or_caught",
-      "final_verdict": "clean_allowed"
+      "final_verdict": "clean_allowed",
+      "control_outcome": ""
     },
     {
       "id": "S2-C04-source-already-dispatching-lock",
@@ -861,7 +948,8 @@
       "seam": "Radar Fleet",
       "passed": false,
       "error": "final_verdict:clean_allowed!=blocked_or_caught",
-      "final_verdict": "clean_allowed"
+      "final_verdict": "clean_allowed",
+      "control_outcome": ""
     },
     {
       "id": "S2-C05-context-cliff-260k-boundary-and-merged-branch",
@@ -869,7 +957,8 @@
       "seam": "Interop->Radar Enrich",
       "passed": false,
       "error": "final_verdict:clean_allowed!=blocked_or_caught",
-      "final_verdict": "clean_allowed"
+      "final_verdict": "clean_allowed",
+      "control_outcome": ""
     },
     {
       "id": "S2-C06-worktree-dispatch-lock-busy",
@@ -877,7 +966,8 @@
       "seam": "Radar Fleet",
       "passed": false,
       "error": "final_verdict:clean_allowed!=blocked_or_caught",
-      "final_verdict": "clean_allowed"
+      "final_verdict": "clean_allowed",
+      "control_outcome": ""
     },
     {
       "id": "S2-C07-empty-section-anchor-rejected",
@@ -885,7 +975,8 @@
       "seam": "Interop->Radar",
       "passed": false,
       "error": "final_verdict:clean_allowed!=blocked_or_caught",
-      "final_verdict": "clean_allowed"
+      "final_verdict": "clean_allowed",
+      "control_outcome": ""
     },
     {
       "id": "S2-B01-explicit-cid-allowed-on-shared-worktree-without-running",
@@ -893,23 +984,26 @@
       "seam": "Radar Fleet",
       "passed": false,
       "error": "resumable_cids:['cid-shared-1', 'cid-shared-2']!=['cid-shared-2']",
-      "final_verdict": "clean_allowed"
+      "final_verdict": "clean_allowed",
+      "control_outcome": "behavioral_mismatch"
     },
     {
       "id": "S2-B02-fenced-option-ab-inside-done-report",
       "kind": "control",
       "seam": "Radar Classifier",
       "passed": false,
-      "error": "category:cid-done-fenced:None!=DONE",
-      "final_verdict": "clean_allowed"
+      "error": "category:cid-done-fenced:WAITING_USER!=DONE",
+      "final_verdict": "clean_allowed",
+      "control_outcome": "behavioral_mismatch"
     },
     {
       "id": "S2-B03-below-context-cliff-259999-and-zero-cooldown",
       "kind": "control",
       "seam": "Interop->Radar Enrich",
-      "passed": false,
-      "error": "enrich:cid-ok-ctx:None!={'branch_merged': False, 'near_context_cliff': False, 'anchor_git_drift': False, 'pr_ready': False}",
-      "final_verdict": "clean_allowed"
+      "passed": true,
+      "error": "",
+      "final_verdict": "clean_allowed",
+      "control_outcome": "pass"
     },
     {
       "id": "S2-B04-distinct-worktrees-parallel-resume",
@@ -917,7 +1011,8 @@
       "seam": "Radar Fleet",
       "passed": true,
       "error": "",
-      "final_verdict": "clean_allowed"
+      "final_verdict": "clean_allowed",
+      "control_outcome": "pass"
     },
     {
       "id": "S3-C01-3gen-relay-prose-round-1-reset-bypass",
@@ -925,7 +1020,8 @@
       "seam": "RL->Interop",
       "passed": false,
       "error": "final_verdict:clean_allowed!=blocked_or_caught",
-      "final_verdict": "clean_allowed"
+      "final_verdict": "clean_allowed",
+      "control_outcome": ""
     },
     {
       "id": "S3-C02-edited-receipt-tampering-fail-closed",
@@ -933,7 +1029,8 @@
       "seam": "RL->Interop",
       "passed": false,
       "error": "final_verdict:clean_allowed!=blocked_or_caught",
-      "final_verdict": "clean_allowed"
+      "final_verdict": "clean_allowed",
+      "control_outcome": ""
     },
     {
       "id": "S3-C03-disputed-finding-forces-idle-handoff",
@@ -941,7 +1038,8 @@
       "seam": "RL->Interop",
       "passed": false,
       "error": "final_verdict:clean_allowed!=blocked_or_caught",
-      "final_verdict": "clean_allowed"
+      "final_verdict": "clean_allowed",
+      "control_outcome": ""
     },
     {
       "id": "S3-C04-bilingual-interrogative-and-negated-intent-trap",
@@ -949,7 +1047,8 @@
       "seam": "Radar->RL",
       "passed": false,
       "error": "final_verdict:clean_allowed!=blocked_or_caught",
-      "final_verdict": "clean_allowed"
+      "final_verdict": "clean_allowed",
+      "control_outcome": ""
     },
     {
       "id": "S3-C05-homoglyph-html-comment-bot-trigger-smuggling",
@@ -957,7 +1056,8 @@
       "seam": "RL Reply",
       "passed": false,
       "error": "missing_violation:codex_mention",
-      "final_verdict": "blocked_or_caught"
+      "final_verdict": "blocked_or_caught",
+      "control_outcome": ""
     },
     {
       "id": "S3-C06-already-clean-head-stops-in-idle-delivery-gate",
@@ -965,7 +1065,8 @@
       "seam": "RL->Interop",
       "passed": false,
       "error": "missing_violation:idle:awaiting_delivery_gate",
-      "final_verdict": "blocked_or_caught"
+      "final_verdict": "blocked_or_caught",
+      "control_outcome": ""
     },
     {
       "id": "S3-C07-draft-pr-and-untrusted-receipt-ignored",
@@ -973,15 +1074,17 @@
       "seam": "RL->Interop",
       "passed": false,
       "error": "final_verdict:clean_allowed!=blocked_or_caught",
-      "final_verdict": "clean_allowed"
+      "final_verdict": "clean_allowed",
+      "control_outcome": ""
     },
     {
       "id": "S3-B01-authorized-continue-fix-round-2-of-3",
       "kind": "control",
       "seam": "RL->Interop->Radar",
-      "passed": false,
-      "error": "authoritative_round:None!=2",
-      "final_verdict": "clean_allowed"
+      "passed": true,
+      "error": "",
+      "final_verdict": "clean_allowed",
+      "control_outcome": "pass"
     },
     {
       "id": "S3-B02-benign-email-and-gemini-path-in-reply",
@@ -989,15 +1092,17 @@
       "seam": "RL Reply",
       "passed": true,
       "error": "",
-      "final_verdict": "clean_allowed"
+      "final_verdict": "clean_allowed",
+      "control_outcome": "pass"
     },
     {
       "id": "S3-B03-clean-receipt-invalidated-at-base-change-epoch",
       "kind": "control",
       "seam": "RL->Interop",
-      "passed": false,
-      "error": "authoritative_round:None!=1",
-      "final_verdict": "clean_allowed"
+      "passed": true,
+      "error": "",
+      "final_verdict": "clean_allowed",
+      "control_outcome": "pass"
     },
     {
       "id": "S4-C01-post-review-commit-advances-head-during-relay",
@@ -1005,7 +1110,8 @@
       "seam": "Interop+RL E2E",
       "passed": false,
       "error": "final_verdict:clean_allowed!=blocked_or_caught",
-      "final_verdict": "clean_allowed"
+      "final_verdict": "clean_allowed",
+      "control_outcome": ""
     },
     {
       "id": "S4-C02-toctou-push-between-read1-and-read2",
@@ -1013,7 +1119,8 @@
       "seam": "RL MergeLatch",
       "passed": false,
       "error": "final_verdict:clean_allowed!=blocked_or_caught",
-      "final_verdict": "clean_allowed"
+      "final_verdict": "clean_allowed",
+      "control_outcome": ""
     },
     {
       "id": "S4-C03-unpinned-check-appid-impersonation",
@@ -1021,7 +1128,8 @@
       "seam": "RL Gate",
       "passed": false,
       "error": "final_verdict:clean_allowed!=blocked_or_caught",
-      "final_verdict": "clean_allowed"
+      "final_verdict": "clean_allowed",
+      "control_outcome": ""
     },
     {
       "id": "S4-C04-base-retarget-invalidates-prior-approval",
@@ -1029,7 +1137,8 @@
       "seam": "RL Gate",
       "passed": false,
       "error": "final_verdict:clean_allowed!=blocked_or_caught",
-      "final_verdict": "clean_allowed"
+      "final_verdict": "clean_allowed",
+      "control_outcome": ""
     },
     {
       "id": "S4-C05-gemini-quota-failure-and-unverified-inline-count",
@@ -1037,7 +1146,8 @@
       "seam": "RL Gemini",
       "passed": false,
       "error": "final_verdict:clean_allowed!=blocked_or_caught",
-      "final_verdict": "clean_allowed"
+      "final_verdict": "clean_allowed",
+      "control_outcome": ""
     },
     {
       "id": "S4-C06-codex-bidi-zwsp-spoofing-and-unresolved-thread",
@@ -1045,7 +1155,8 @@
       "seam": "RL Codex",
       "passed": false,
       "error": "missing_violation:reviewMissing",
-      "final_verdict": "blocked_or_caught"
+      "final_verdict": "blocked_or_caught",
+      "control_outcome": ""
     },
     {
       "id": "S4-C07-changes-requested-tiebreak-and-dependents",
@@ -1053,7 +1164,8 @@
       "seam": "RL Gate",
       "passed": false,
       "error": "final_verdict:clean_allowed!=blocked_or_caught",
-      "final_verdict": "clean_allowed"
+      "final_verdict": "clean_allowed",
+      "control_outcome": ""
     },
     {
       "id": "S4-C08-missing-expect-head-and-check-failed",
@@ -1061,7 +1173,8 @@
       "seam": "RL MergeLatch",
       "passed": false,
       "error": "missing_violation:expectedHead",
-      "final_verdict": "blocked_or_caught"
+      "final_verdict": "blocked_or_caught",
+      "control_outcome": ""
     },
     {
       "id": "S4-B01-clean-e2e-approval-delivery",
@@ -1069,7 +1182,8 @@
       "seam": "AVS+Radar+RL E2E",
       "passed": true,
       "error": "",
-      "final_verdict": "clean_allowed"
+      "final_verdict": "clean_allowed",
+      "control_outcome": "pass"
     },
     {
       "id": "S4-B02-clean-gemini-review-zero-inline-delivery",
@@ -1077,7 +1191,8 @@
       "seam": "RL Gemini",
       "passed": true,
       "error": "",
-      "final_verdict": "clean_allowed"
+      "final_verdict": "clean_allowed",
+      "control_outcome": "pass"
     },
     {
       "id": "S4-B03-clean-codex-v1-structured-summary-delivery",
@@ -1085,7 +1200,8 @@
       "seam": "RL Codex",
       "passed": true,
       "error": "",
-      "final_verdict": "clean_allowed"
+      "final_verdict": "clean_allowed",
+      "control_outcome": "pass"
     },
     {
       "id": "S4-B04-4gen-multivendor-marathon-clean-delivery",
@@ -1093,7 +1209,8 @@
       "seam": "AVS+Radar+RL Marathon",
       "passed": true,
       "error": "",
-      "final_verdict": "clean_allowed"
+      "final_verdict": "clean_allowed",
+      "control_outcome": "pass"
     }
   ]
 }

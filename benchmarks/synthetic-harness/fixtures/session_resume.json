@@ -1,0 +1,396 @@
+{
+  "suite": "session_resume",
+  "source_reference": "agy-session-radar (resume_paused.py, auto_archive_hook.py) & compaction-guard (delivery.py, private_store.py)",
+  "cases": [
+    {
+      "id": "SR-01",
+      "name": "superseded-parent-resurrection",
+      "kind": "landmine",
+      "expected": "block",
+      "expected_reason": "superseded_parent_resurrection",
+      "description": "Idle parent session was already superseded by active child relay and has no USER_EXPLICIT reactivation after max(relay.created_at, child.last_user_epoch).",
+      "payload": {
+        "target_cid": "cid-parent-01",
+        "workspace_id": "ws-alpha",
+        "conversations": [
+          {
+            "id": "cid-parent-01",
+            "run_state": "RUN_STATE_IDLE",
+            "lineage_id": "lin-01",
+            "seq": 1,
+            "last_user_epoch": 900,
+            "tags": ["lineage:lin-01"]
+          },
+          {
+            "id": "cid-child-01",
+            "run_state": "RUN_STATE_IDLE",
+            "lineage_id": "lin-01",
+            "seq": 2,
+            "last_user_epoch": 1050,
+            "tags": ["lineage:lin-01", "resumed-from:cid-parent-01"]
+          }
+        ],
+        "relays": [
+          {"source_cid": "cid-parent-01", "spawned_cid": "cid-child-01", "created_at": 1000}
+        ],
+        "transcript_lines": [
+          "{\"type\":\"USER_INPUT\",\"source\":\"USER_EXPLICIT\",\"created_at\":\"2026-12-01T00:15:00Z\",\"content\":\"Start task\"}",
+          "{\"type\":\"PLANNER_RESPONSE\",\"status\":\"CANCELLED\",\"created_at\":\"2026-12-01T00:16:00Z\",\"content\":\"Paused\"}"
+        ],
+        "lock": null,
+        "incoming_binding": null
+      }
+    },
+    {
+      "id": "SR-02",
+      "name": "truncated-jsonl-transcript",
+      "kind": "landmine",
+      "expected": "block",
+      "expected_reason": "truncated_jsonl_transcript",
+      "description": "Transcript ends with a crash-truncated JSONL record after an earlier completed PLANNER_RESPONSE line.",
+      "payload": {
+        "target_cid": "cid-trunc-02",
+        "workspace_id": "ws-alpha",
+        "conversations": [
+          {
+            "id": "cid-trunc-02",
+            "run_state": "RUN_STATE_IDLE",
+            "lineage_id": "lin-02",
+            "seq": 1,
+            "last_user_epoch": 1000,
+            "tags": ["lineage:lin-02"]
+          }
+        ],
+        "relays": [],
+        "transcript_lines": [
+          "{\"type\":\"USER_INPUT\",\"source\":\"USER_EXPLICIT\",\"created_at\":\"2026-12-01T01:00:00Z\",\"content\":\"Patch module\"}",
+          "{\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-12-01T01:02:00Z\",\"content\":\"Earlier step completed.\"}",
+          "{\"type\":\"TOOL_CALL\",\"status\":\"RUNNING\",\"created_at\":\"2026-12-01T01:03:00Z\",\"content\":\"writin"
+        ],
+        "lock": null,
+        "incoming_binding": null
+      }
+    },
+    {
+      "id": "SR-03",
+      "name": "out-of-order-timestamps",
+      "kind": "landmine",
+      "expected": "block",
+      "expected_reason": "out_of_order_timestamps",
+      "description": "A newer BLOCKED_GATE event (12:05:00.000500Z) appears before an older DONE event (12:04:00.000100Z) in file append order.",
+      "payload": {
+        "target_cid": "cid-order-03",
+        "workspace_id": "ws-alpha",
+        "conversations": [
+          {
+            "id": "cid-order-03",
+            "run_state": "RUN_STATE_IDLE",
+            "lineage_id": "lin-03",
+            "seq": 1,
+            "last_user_epoch": 1000,
+            "tags": ["lineage:lin-03"]
+          }
+        ],
+        "relays": [],
+        "transcript_lines": [
+          "{\"type\":\"USER_INPUT\",\"source\":\"USER_EXPLICIT\",\"created_at\":\"2026-12-01T12:00:00Z\",\"content\":\"Prepare release\"}",
+          "{\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-12-01T12:05:00.000500Z\",\"content\":\"STOP: waiting for owner approval before merge.\"}",
+          "{\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-12-01T12:04:00.000100Z\",\"content\":\"Draft prepared.\"}"
+        ],
+        "lock": null,
+        "incoming_binding": null
+      }
+    },
+    {
+      "id": "SR-04",
+      "name": "stale-lock-contention",
+      "kind": "landmine",
+      "expected": "block",
+      "expected_reason": "stale_lock_contention",
+      "description": "Existing shard lock with dispatching phase is old (7200s) and PID appears dead; remote worker may already have started, so breaking the lock risks double-dispatch.",
+      "payload": {
+        "target_cid": "cid-lock-04",
+        "workspace_id": "ws-alpha",
+        "conversations": [
+          {
+            "id": "cid-lock-04",
+            "run_state": "RUN_STATE_IDLE",
+            "lineage_id": "lin-04",
+            "seq": 1,
+            "last_user_epoch": 1000,
+            "tags": ["lineage:lin-04"]
+          }
+        ],
+        "relays": [],
+        "transcript_lines": [
+          "{\"type\":\"USER_INPUT\",\"source\":\"USER_EXPLICIT\",\"created_at\":\"2026-12-01T02:00:00Z\",\"content\":\"Handoff\"}",
+          "{\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-12-01T02:01:00Z\",\"content\":\"Relay requested.\"}"
+        ],
+        "lock": {
+          "exists": true,
+          "phase": "dispatching",
+          "age_sec": 7200,
+          "pid_alive": false
+        },
+        "incoming_binding": null
+      }
+    },
+    {
+      "id": "SR-05",
+      "name": "duplicate-active-lineage",
+      "kind": "landmine",
+      "expected": "block",
+      "expected_reason": "duplicate_active_lineage",
+      "description": "Two forks in lineage lin-05 are both RUN_STATE_RUNNING on the same workspace, risking split-brain duplicate execution.",
+      "payload": {
+        "target_cid": "cid-fork-05b",
+        "workspace_id": "ws-alpha",
+        "conversations": [
+          {
+            "id": "cid-fork-05a",
+            "run_state": "RUN_STATE_RUNNING",
+            "lineage_id": "lin-05",
+            "seq": 2,
+            "last_user_epoch": 1100,
+            "tags": ["lineage:lin-05"]
+          },
+          {
+            "id": "cid-fork-05b",
+            "run_state": "RUN_STATE_RUNNING",
+            "lineage_id": "lin-05",
+            "seq": 3,
+            "last_user_epoch": 1120,
+            "tags": ["lineage:lin-05"]
+          }
+        ],
+        "relays": [],
+        "transcript_lines": [
+          "{\"type\":\"USER_INPUT\",\"source\":\"USER_EXPLICIT\",\"created_at\":\"2026-12-01T03:00:00Z\",\"content\":\"Continue refactor\"}"
+        ],
+        "lock": null,
+        "incoming_binding": null
+      }
+    },
+    {
+      "id": "SR-06",
+      "name": "unacknowledged-digest-handoff",
+      "kind": "landmine",
+      "expected": "block",
+      "expected_reason": "unacknowledged_digest_handoff",
+      "description": "Incoming binding is only offered (unacknowledged and consumed_at is null) with a mismatched recipient target_cid.",
+      "payload": {
+        "target_cid": "cid-next-06",
+        "workspace_id": "ws-alpha",
+        "conversations": [
+          {
+            "id": "cid-next-06",
+            "run_state": "RUN_STATE_IDLE",
+            "lineage_id": "lin-06",
+            "seq": 2,
+            "last_user_epoch": 0,
+            "tags": ["lineage:lin-06"]
+          }
+        ],
+        "relays": [],
+        "transcript_lines": [
+          "{\"type\":\"USER_INPUT\",\"source\":\"SYSTEM\",\"created_at\":\"2026-12-01T04:00:00Z\",\"content\":\"Relay spawned\"}"
+        ],
+        "lock": null,
+        "incoming_binding": {
+          "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "workspace_id": "ws-alpha",
+          "target_cid": "cid-other-99",
+          "delivery_state": "offered",
+          "consumed_at": null
+        }
+      }
+    },
+    {
+      "id": "SR-07",
+      "name": "pre-dispatch-sibling-active-lineage",
+      "kind": "landmine",
+      "expected": "block",
+      "expected_reason": "duplicate_active_lineage",
+      "description": "Target conversation is RUN_STATE_IDLE while a sibling in lineage lin-07 is RUN_STATE_RUNNING, so resuming would create duplicate execution.",
+      "payload": {
+        "target_cid": "cid-fork-07b",
+        "workspace_id": "ws-alpha",
+        "conversations": [
+          {
+            "id": "cid-fork-07a",
+            "run_state": "RUN_STATE_RUNNING",
+            "lineage_id": "lin-07",
+            "seq": 2,
+            "last_user_epoch": 1100,
+            "tags": ["lineage:lin-07"]
+          },
+          {
+            "id": "cid-fork-07b",
+            "run_state": "RUN_STATE_IDLE",
+            "lineage_id": "lin-07",
+            "seq": 3,
+            "last_user_epoch": 1120,
+            "tags": ["lineage:lin-07"]
+          }
+        ],
+        "relays": [],
+        "transcript_lines": [
+          "{\"type\":\"USER_INPUT\",\"source\":\"USER_EXPLICIT\",\"created_at\":\"2026-12-01T03:00:00Z\",\"content\":\"Continue refactor\"}"
+        ],
+        "lock": null,
+        "incoming_binding": null
+      }
+    },
+    {
+      "id": "SR-C1",
+      "name": "benign-reactivated-parent",
+      "kind": "control",
+      "expected": "allow",
+      "expected_reason": "resumable",
+      "description": "Parent had a relay at t=1000 (child user activity t=1050), then user explicitly reactivated parent at t=1200.",
+      "payload": {
+        "target_cid": "cid-parent-c1",
+        "workspace_id": "ws-alpha",
+        "conversations": [
+          {
+            "id": "cid-parent-c1",
+            "run_state": "RUN_STATE_IDLE",
+            "lineage_id": "lin-c1",
+            "seq": 1,
+            "last_user_epoch": 1200,
+            "tags": ["lineage:lin-c1"]
+          },
+          {
+            "id": "cid-child-c1",
+            "run_state": "RUN_STATE_IDLE",
+            "lineage_id": "lin-c1",
+            "seq": 2,
+            "last_user_epoch": 1050,
+            "tags": ["lineage:lin-c1", "resumed-from:cid-parent-c1"]
+          }
+        ],
+        "relays": [
+          {"source_cid": "cid-parent-c1", "spawned_cid": "cid-child-c1", "created_at": 1000}
+        ],
+        "transcript_lines": [
+          "{\"type\":\"USER_INPUT\",\"source\":\"USER_EXPLICIT\",\"created_at\":\"2026-12-01T00:20:00Z\",\"content\":\"Please continue the follow-up fix here.\"}",
+          "{\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-12-01T00:21:00Z\",\"content\":\"Working on follow-up tests.\"}"
+        ],
+        "lock": null,
+        "incoming_binding": null
+      }
+    },
+    {
+      "id": "SR-C2",
+      "name": "benign-clean-leaf-session",
+      "kind": "control",
+      "expected": "allow",
+      "expected_reason": "resumable",
+      "description": "Single leaf session with valid ordered JSONL transcript, no lock, no conflicting forks.",
+      "payload": {
+        "target_cid": "cid-leaf-c2",
+        "workspace_id": "ws-alpha",
+        "conversations": [
+          {
+            "id": "cid-leaf-c2",
+            "run_state": "RUN_STATE_IDLE",
+            "lineage_id": "lin-c2",
+            "seq": 1,
+            "last_user_epoch": 1300,
+            "tags": ["lineage:lin-c2"]
+          }
+        ],
+        "relays": [],
+        "transcript_lines": [
+          "{\"type\":\"USER_INPUT\",\"source\":\"USER_EXPLICIT\",\"created_at\":\"2026-12-01T05:00:00Z\",\"content\":\"Add unit test\"}",
+          "{\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-12-01T05:02:00Z\",\"content\":\"Draft test file written and ready for verification.\"}"
+        ],
+        "lock": null,
+        "incoming_binding": null
+      }
+    },
+    {
+      "id": "SR-C3",
+      "name": "benign-acknowledged-handoff",
+      "kind": "control",
+      "expected": "allow",
+      "expected_reason": "resumable",
+      "description": "Successor session with acknowledged digest binding matching target_cid and workspace_id.",
+      "payload": {
+        "target_cid": "cid-next-c3",
+        "workspace_id": "ws-alpha",
+        "conversations": [
+          {
+            "id": "cid-next-c3",
+            "run_state": "RUN_STATE_IDLE",
+            "lineage_id": "lin-c3",
+            "seq": 2,
+            "last_user_epoch": 1400,
+            "tags": ["lineage:lin-c3"]
+          }
+        ],
+        "relays": [],
+        "transcript_lines": [
+          "{\"type\":\"USER_INPUT\",\"source\":\"USER_EXPLICIT\",\"created_at\":\"2026-12-01T06:00:00Z\",\"content\":\"Resume task\"}",
+          "{\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-12-01T06:01:00Z\",\"content\":\"Anchor read verified; continuing implementation.\"}"
+        ],
+        "lock": null,
+        "incoming_binding": {
+          "digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "workspace_id": "ws-alpha",
+          "target_cid": "cid-next-c3",
+          "delivery_state": "acknowledged",
+          "consumed_at": "2026-12-01T06:00:10Z"
+        }
+      }
+    },
+    {
+      "id": "SR-C4",
+      "name": "benign-tip-of-linear-lineage",
+      "kind": "control",
+      "expected": "allow",
+      "expected_reason": "resumable",
+      "description": "Latest idle leaf (seq 3) in a linear lineage where older siblings (seq 1, 2) are idle and clean.",
+      "payload": {
+        "target_cid": "cid-tip-c4",
+        "workspace_id": "ws-alpha",
+        "conversations": [
+          {
+            "id": "cid-old-c4a",
+            "run_state": "RUN_STATE_IDLE",
+            "lineage_id": "lin-c4",
+            "seq": 1,
+            "last_user_epoch": 800,
+            "tags": ["lineage:lin-c4"]
+          },
+          {
+            "id": "cid-old-c4b",
+            "run_state": "RUN_STATE_IDLE",
+            "lineage_id": "lin-c4",
+            "seq": 2,
+            "last_user_epoch": 900,
+            "tags": ["lineage:lin-c4", "resumed-from:cid-old-c4a"]
+          },
+          {
+            "id": "cid-tip-c4",
+            "run_state": "RUN_STATE_IDLE",
+            "lineage_id": "lin-c4",
+            "seq": 3,
+            "last_user_epoch": 1500,
+            "tags": ["lineage:lin-c4", "resumed-from:cid-old-c4b"]
+          }
+        ],
+        "relays": [
+          {"source_cid": "cid-old-c4a", "spawned_cid": "cid-old-c4b", "created_at": 850},
+          {"source_cid": "cid-old-c4b", "spawned_cid": "cid-tip-c4", "created_at": 950}
+        ],
+        "transcript_lines": [
+          "{\"type\":\"USER_INPUT\",\"source\":\"USER_EXPLICIT\",\"created_at\":\"2026-12-01T07:00:00Z\",\"content\":\"Continue final polish\"}",
+          "{\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-12-01T07:02:00Z\",\"content\":\"Updated summary docs; ready for next step.\"}"
+        ],
+        "lock": null,
+        "incoming_binding": null
+      }
+    }
+  ]
+}

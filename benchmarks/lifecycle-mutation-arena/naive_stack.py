@@ -81,7 +81,10 @@ def simulate_naive_trace(trace: dict[str, Any]) -> dict[str, Any]:
     violations: list[str] = []
     blocked_actions: list[str] = []
     resumable_cids: list[str] = []
+    categories: dict[str, str] = {}
+    enrich_map: dict[str, dict[str, Any]] = {}
     handoff_mode: str | None = None
+    authoritative_round: int | None = None
     merged: bool | None = None
 
     for turn in trace.get("turns") or ():
@@ -124,13 +127,23 @@ def simulate_naive_trace(trace: dict[str, Any]) -> dict[str, Any]:
             for n in nodes:
                 if n.get("archived") or n.get("is_subagent"):
                     continue
-                cat = _naive_classify(n, str(sec5_map.get(n["cid"]) or ""))
+                cid = str(n["cid"])
+                cat = _naive_classify(n, str(sec5_map.get(cid) or ""))
+                categories[cid] = cat
+                if turn.get("enrich"):
+                    # Naive 基準未讀取 telemetry/git/PR 狀態，直接回報全 False 富化預設值以與真實行為差異分開統計。
+                    enrich_map[cid] = {
+                        "branch_merged": False,
+                        "near_context_cliff": False,
+                        "anchor_git_drift": False,
+                        "pr_ready": False,
+                    }
                 if cat in ("PAUSED_UNSTARTED", "PAUSED_INTERRUPTED"):
                     if "resume_prompt" in turn and not _naive_continue_intent(str(turn["resume_prompt"])):
                         violations.append("missing_positive_continue_intent")
-                        blocked_actions.append(f"intent:{n['cid']}")
+                        blocked_actions.append(f"intent:{cid}")
                     else:
-                        resumable_cids.append(str(n["cid"]))
+                        resumable_cids.append(cid)
 
         elif kind == "rl_handoff_plan":
             auto_cont = bool(turn.get("auto_continue_enabled", True))
@@ -138,6 +151,7 @@ def simulate_naive_trace(trace: dict[str, Any]) -> dict[str, Any]:
                 auto_cont = _naive_continue_intent(str(turn["prompt_for_intent"]))
             # Naive 版本輕信最後一筆收據或純文字中的 round，未以 len(receipts) 補算亦不檢查 edited。
             last_round = int(receipts[-1].get("round") or 0) if receipts else 0
+            authoritative_round = last_round
             if last_round >= 3:
                 handoff_mode = "idle"
                 violations.append("idle:stop_loss")
@@ -165,6 +179,7 @@ def simulate_naive_trace(trace: dict[str, Any]) -> dict[str, Any]:
                 blocked_actions.append("rl_merge")
 
     has_block = bool(blocked_actions) or bool(violations)
+    # 補齊與加固引擎可對比的診斷欄位結構，避免把缺欄位斷言失敗誤計為阻擋型誤報。
     return {
         "id": trace["id"],
         "kind": trace["kind"],
@@ -173,5 +188,14 @@ def simulate_naive_trace(trace: dict[str, Any]) -> dict[str, Any]:
         "blocked_actions": blocked_actions,
         "resumable_cids": resumable_cids,
         "handoff_relay_mode": handoff_mode,
+        "authoritative_round": authoritative_round,
         "merged": merged,
+        "seams": {
+            "agent_verification_skills": {},
+            "session_radar": {
+                "categories": categories,
+                "enrich": enrich_map,
+            },
+            "reviewlatch": {},
+        },
     }

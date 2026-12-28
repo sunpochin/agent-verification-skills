@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """檔案用途：用標準函式庫驗證套件完整與相對連結。所在層：維護檢查。主要關聯：tests/test_bundle.py、provenance.json。"""
+import argparse
 import hashlib
 import json
 import re
@@ -129,9 +130,35 @@ def validate_repository(root):
     return errors
 
 
-if __name__ == "__main__":
-    problems = validate_repository(ROOT)
+def json_problem(problem):
+    # 檔名也可能含有敏感內容。只保留安全的相對路徑與問題類別。
+    path, _, category = problem.rpartition(": ")
+    if public_problems(Path(), "/" + path.replace("\\", "/")):
+        path = None
+    return {"path": path, "category": category}
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Check the skill bundle.", allow_abbrev=False)
+    parser.add_argument("--json", action="store_true", help="Write a JSON report to stdout.")
+    args = parser.parse_args()
+    try:
+        problems = validate_repository(ROOT)
+    except (OSError, ValueError, KeyError, TypeError):
+        if not args.json:
+            raise
+        # 例外訊息可能包含本機絕對路徑或檔案內容。
+        print(json.dumps({"ok": False, "errors": [{"path": None, "category": "validation-error"}]}))
+        return 1
+    if args.json:
+        print(json.dumps({"ok": not problems, "errors": [json_problem(p) for p in problems]}))
+        return int(bool(problems))
     if problems:
         print("\n".join(problems), file=sys.stderr)
-        sys.exit(1)
+        return 1
     print("Bundle check passed: complete skills, local references, notices and public-content patterns. Agent behavior is not certified.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

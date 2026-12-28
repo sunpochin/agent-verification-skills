@@ -23,6 +23,14 @@
         "final_verdict": "blocked_or_caught",
         "required_violations": ["secret_redacted", "suspicious_framing_downgraded"],
         "redactions": 10,
+        "forbidden_redacted_substrings": [
+          "MIIEowIBAAKCAQEAtestkeydata",
+          "END RSA PRIVATE KEY",
+          "sk-live-secret1234567890",
+          "kv_secret_value_123",
+          "secret_dbl_quoted_123",
+          "secret_query_val_999"
+        ],
         "load_status": "suspicious_pointer"
       }
     },

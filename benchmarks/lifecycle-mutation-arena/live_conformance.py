@@ -258,8 +258,12 @@ def _verify_session_radar(radar_dir: Path) -> list[dict[str, Any]]:
             lk1.record_dispatched("cid-child-1")
         with radar_guardrails.SourceDispatchLock("cid-lock-1", lock_dir=str(lock_dir), cooldown_sec=30.0, now_epoch=1010.0) as lk2:
             lk2_acq, lk2_reason = lk2.acquired, lk2.reason
-        arena_lk1 = ae.acquire_dispatch_locks("cid-lock-1", str(real_repo), {"cooldown_remaining_sec": 0.0})
-        arena_lk2 = ae.acquire_dispatch_locks("cid-lock-1", str(real_repo), {"cooldown_remaining_sec": 20.0})
+        # 以共用狀態驗證派發後回寫冷卻時間，避免用硬編碼字典掩蓋狀態未持久化的缺陷。
+        arena_lock_state: dict[str, Any] = {}
+        arena_lk1 = ae.acquire_dispatch_locks("cid-lock-1", str(real_repo), arena_lock_state, now_epoch=1000.0)
+        if not arena_lk1.blocked_reason:
+            ae.record_dispatch_lock(arena_lock_state, "cid-lock-1", str(real_repo), 1000.0)
+        arena_lk2 = ae.acquire_dispatch_locks("cid-lock-1", str(real_repo), arena_lock_state, now_epoch=1010.0)
         checks.append({
             "vector": "sr_dispatch_cooldown_lock",
             "arena": {"first": not arena_lk1.blocked_reason, "second_blocked": arena_lk2.blocked_reason},

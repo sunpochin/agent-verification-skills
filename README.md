@@ -1,51 +1,48 @@
-<!-- 檔案用途：讓第一次使用的人能選取與採用共用方法。所在層：公開入口。主要關聯：docs/ADOPTION.md、TECHNICAL.md、skills/。 -->
+<!-- 檔案用途：英文公開專案入口、技能總覽與快速開始。所在層：公開入口。主要關聯：README.zh-TW.md、CONTRIBUTING.md、docs/ADOPTION.md、docs/AI_WORKFLOWS.md、TECHNICAL.md、skills/。 -->
 # Agent Verification Skills
 
-把接手專案、找 bug、審查和檢查介面的方法，裝成可以各自取用的小工具箱。選一個需要的 skill，連同整個資料夾放進你的工具支援的位置；它先看你的專案規則，再協助完成工作。
+[![CI](https://github.com/sunpochin/agent-verification-skills/actions/workflows/check.yml/badge.svg)](https://github.com/sunpochin/agent-verification-skills/actions/workflows/check.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-每個方法都交代「什麼時候用、要看什麼證據、哪裡不能直接下結論」。你的分支、測試命令、語言、產品與發布規則仍由自己的專案決定。
+**Standalone, evidence-led behavioral playbooks for AI coding agents — onboarding, debugging, review verification, frontend user journeys, and external skill safety.**
 
-| Skill | 用途 / Purpose |
+[繁體中文](README.zh-TW.md) · [Adoption & Updates](docs/ADOPTION.md) · [AI Workflows](docs/AI_WORKFLOWS.md) · [Technical Architecture](TECHNICAL.md) · [Validation & Limits](docs/VALIDATION.md) · [Contributing](CONTRIBUTING.md)
+
+Each skill in `skills/` is a self-contained folder (`SKILL.md`, `references/guide.md`, `LICENSE`, `NOTICE.md`) with **zero runtime dependencies** and **zero project lock-in**. Every playbook specifies when to apply it, what evidence must be verified, and where not to jump to conclusions—while leaving your repository's branch model, test commands, package manager, language, and release rules strictly in your own project.
+
+| Skill | Purpose |
 | --- | --- |
-| [awm-onboarding](skills/awm-onboarding/SKILL.md) | 找到入口與檢查 / Repository orientation |
-| [awm-debugging](skills/awm-debugging/SKILL.md) | 重現問題並檢查根因 / Root-cause investigation |
-| [awm-review-evidence](skills/awm-review-evidence/SKILL.md) | 審查與證據對應版本（可攜行為手冊） / Portable review-evidence playbook |
-| [awm-frontend-review](skills/awm-frontend-review/SKILL.md) | 實際操作與失敗恢復 / User-journey verification |
-| [awm-skill-safety](skills/awm-skill-safety/SKILL.md) | 外部 skill 的完整影響 / External skill inspection |
+| [awm-onboarding](skills/awm-onboarding/SKILL.md) | Orient within an unfamiliar repository and locate entrypoints and checks |
+| [awm-debugging](skills/awm-debugging/SKILL.md) | Reproduce defects and isolate root causes without weakening assertions |
+| [awm-review-evidence](skills/awm-review-evidence/SKILL.md) | Tie review findings, checks, and handoff evidence to the exact source revision |
+| [awm-frontend-review](skills/awm-frontend-review/SKILL.md) | Verify real user journeys across loading, error, cancellation, and retry states |
+| [awm-skill-safety](skills/awm-skill-safety/SKILL.md) | Audit unfamiliar external skills for side effects and boundaries before adoption |
 
-> **Compatibility & Boundary Note**: The 5 `skills/awm-*` directory names and skill IDs are preserved unchanged for downstream lockfile compatibility. `awm-review-evidence` is a **portable behavioral playbook** (how to tie review findings and checks to a source revision); for **deterministic, fail-closed GitHub PR enforcement and merged-history auditing**, use [`sunpochin/reviewlatch`](https://github.com/sunpochin/reviewlatch).
+> **Compatibility & Boundary Note**: The five `skills/awm-*` directory names and skill IDs are preserved unchanged for downstream lockfile compatibility. `awm-review-evidence` is a **portable behavioral playbook** (how an agent ties findings and checks to a source revision); for **deterministic, fail-closed GitHub PR enforcement and merged-history auditing**, pair it with [`sunpochin/reviewlatch`](https://github.com/sunpochin/reviewlatch).
 
-## 開始使用
+## Quick Start
 
-1. 取得本 repo 的已審查 commit 或版本，閱讀需要的 skill。
-2. 複製**整個 skill 資料夾**，包含 `SKILL.md`、`references/`、`LICENSE` 與 `NOTICE.md`。
-3. 按所用 agent 的文件放到可發現的位置，或直接提供 `SKILL.md` 路徑要求使用。第一次確認工具實際讀到了它；本 repo 不自動更改工具設定。
-4. 專案規則留在專案。更新時先查看差異，再以固定版本更新。
+1. Check out or inspect a reviewed commit of this repository and read the skill you need.
+2. Copy the **entire skill directory** (`SKILL.md`, `references/`, `LICENSE`, and `NOTICE.md`).
+3. Place it where your agent client discovers skills, or point the agent directly to the copied `SKILL.md`. Confirm on first use that the client actually loaded it; this repository never mutates global tool settings.
+4. Keep all project policy local to your repository. When updating, diff the candidate commit against your pinned revision first.
 
-完整步驟見 [採用說明](docs/ADOPTION.md)。不需套件安裝、帳號、付費服務或另一個產品的 checkout；使用文字方法需要能讀檔的 agent，自動發現能力依所用工具而定。
+See [Adoption & Updates](docs/ADOPTION.md) for detailed instructions. No package install, account, paid service, or secondary product checkout is required. The format follows the [Agent Skills specification](https://agentskills.io/specification); structural compatibility does not guarantee discovery or adherence across every client.
 
-## English quick start
+## Maintenance & Verification
 
-Choose a reviewed revision and copy one complete directory from `skills/` to a location your agent supports, or ask the agent to read its `SKILL.md`. Each skill includes its references and MIT notices, with no links into another product or skill.
-
-These skills supply methods, not project authority. They do not select your framework, package manager, language, branch model, reviewer vendor, push policy, or release permissions. Instructions are in English; guides also introduce their purpose in plain Traditional Chinese.
-
-Read [adoption and updates](docs/ADOPTION.md), [design decisions](TECHNICAL.md), and [validation and limits](docs/VALIDATION.md). Format follows the [Agent Skills specification](https://agentskills.io/specification); structural compatibility does not establish integration with every client.
-
-## 後續選型研究
-
-固定版本比較後，先以 **Spec Kit v1.2.6 的官方 Lean preset** 做了 Dance Stamp 小任務試用。局部設定與顯式載入可用，但額外文件成本高，尚無更快或更省的證據；這類小修正建議維持原生流程。見 [比較、試用結果與限制](docs/TOOL_EVALUATION.md)。未正式擴大採用，jia-jian-log 尚未試用；獨立 clone＋submodule 的合成證據不代表候選相容。不新增 AWM 流程或 Adapter、不遷移產品副本；既有五個 skills 不受影響。
-
-## 維護與驗證 / Maintenance
-
-Python 3.10 or later runs repository checks without additional packages; Python is not needed just to read or copy a skill.
+Python 3.10+ runs all repository integrity checks with **zero external packages** (Python is not needed just to read or copy a skill):
 
 ```sh
 python3 scripts/check.py
 python3 -m unittest discover -s tests -v
 ```
 
-`bun run check` is an optional maintainer shortcut for the same commands. Checks validate packaging and representative failures; they do not measure agent quality or certify a skill as safe.
+`bun run check` is an optional maintainer shortcut for the same commands. These checks validate packaging completeness, relative link boundaries, frontmatter invariants, and representative negative cases; they do not benchmark agent quality or certify arbitrary third-party skills as safe. See [Validation & Limits](docs/VALIDATION.md) and [Technical Architecture](TECHNICAL.md).
+
+## Tool Evaluation & Pilot Notes
+
+After comparing pinned versions of Superpowers (`v7.0.1`), BMad Method (`v6.12.4`), and Spec Kit (`v1.2.6`), a bounded small-task pilot with **Spec Kit's official Lean preset** was completed on a downstream project. Explicit loading and local rule boundaries worked, but the extra specification/task documentation overhead exceeded the small fix without evidence of faster or cheaper delivery. Small fixes remain on native workflows with no shared AWM adapter added, while larger-task suitability remains untested. See [Tool Evaluation & Pilot Limits](docs/TOOL_EVALUATION.md) for the exact evidence boundary and [AI Workflows & Frameworks](docs/AI_WORKFLOWS.md) for the broader workflow inventory.
 
 ## Companion Ecosystem (3-Layer Agent Reliability Suite)
 
@@ -55,13 +52,31 @@ python3 -m unittest discover -s tests -v
 | 2. Session Continuity | [`sunpochin/antigravity-session-radar`](https://github.com/sunpochin/antigravity-session-radar) | Sub-second session discovery, safety-gated parallel resume, and `O(1)` auto-archiving |
 | 3. Delivery Enforcement | [`sunpochin/reviewlatch`](https://github.com/sunpochin/reviewlatch) | Fail-closed GitHub PR gate, read-only `audit-history`, merge-head lock, and cross-vendor review loop SSOT |
 
+## Offline Synthetic Harness Benchmark
+
+A completely offline, deterministic, zero-secret 36-case benchmark (`23` landmines + `13` benign controls, Python stdlib only) compares naive single-pass Bare Agent heuristics against pure-Python replicas of the 3-Piece Harness invariants (ReviewLatch + optional external Compaction Guard handoff + Session Radar):
+
+| System | Landmine Catch Rate | Benign False-Positive Rate | F1 | Median Suite Latency |
+| --- | ---: | ---: | ---: | ---: |
+| Bare Agent (naive heuristics) | 2/23 (8.7%) | 4/13 (30.8%) | 13.8% | 0.0356 ms |
+| **3-Piece Harness** | **23/23 (100.0%)** | **0/13 (0.0%)** | **100.0%** | **0.4995 ms** |
+
+These numbers measure deterministic local verifier logic only — not live LLM inference, token cost, real GitHub merges, or IDE hook execution. See [benchmark usage & portfolio snippet](benchmarks/synthetic-harness/README.md) and the [reproducible report](benchmarks/synthetic-harness/REPORT.md).
+
 ## Cross-Harness Lifecycle & AST Mutation Arena
 
-An offline, stdlib-only stateful multi-turn simulator and AST mutation test harness validates our 3-Layer Suite invariants (`Agent Verification Skills` x `Antigravity Session Radar` x `ReviewLatch`, with optional external handoff interop) across `50` multi-turn lifecycle traces (`34` chaos campaigns + `16` paired benign controls) and `192` single-site AST mutants:
+Separately from the 36-case synthetic harness above, an offline stdlib-only stateful multi-turn simulator and AST mutation test harness evaluates the **3 self-built suite repositories** (`Agent Verification Skills` x `Antigravity Session Radar` x `ReviewLatch`) alongside **optional external host handoff interop (`Compaction Guard`)** across `50` multi-turn lifecycle traces (`34` chaos campaigns + `16` paired benign controls) and `195` single-site AST mutants:
 
-- [Lifecycle & Mutation Arena Guide](benchmarks/lifecycle-mutation-arena/README.md)
-- [Latest Arena Report](benchmarks/lifecycle-mutation-arena/REPORT.md)
+- **Hardened Stack**: `34/34 (100.0%)` chaos caught, `0/16 (0.0%)` blocked benign FP (`0/16` behavioral mismatches, `0/16` schema mismatches), `0` replay drift (50 iterations), `195/195 (100.0%)` AST mutants killed (`chaos_only=90`, `killed_by_both=62`, `control_only=43`).
+- **Naive Baseline**: `0/34 (0.0%)` chaos caught, `3/16 (18.75%)` blocked benign FP (`2/16` non-blocking behavioral mismatches, `0/16` schema mismatches).
+- **AST Attribution**: Layer 1 AVS `25/25`, Optional External Interop (Compaction Guard) `34/34`, Layer 2 Session Radar `43/43`, Layer 3 ReviewLatch `93/93`.
 
-## 授權 / License
+See [Lifecycle & Mutation Arena Guide](benchmarks/lifecycle-mutation-arena/README.md) and [Latest Arena Report](benchmarks/lifecycle-mutation-arena/REPORT.md).
 
-[MIT](LICENSE). Origin is documented in [NOTICE.md](NOTICE.md) and [provenance.json](provenance.json). This independent collection does not change any source product's license or behavior.
+## Contributing
+
+Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request, and check open [`good first issue`](https://github.com/sunpochin/agent-verification-skills/labels/good%20first%20issue) tasks for well-scoped starter improvements.
+
+## License
+
+[MIT](LICENSE). Origin and baseline attribution are documented in [NOTICE.md](NOTICE.md) and [provenance.json](provenance.json).

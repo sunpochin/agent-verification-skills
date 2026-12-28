@@ -100,9 +100,13 @@ _KV_SECRET_RE = re.compile(
     r"(?im)(?:^|[\s,{])(['\"]?(?:api_key|apikey|secret_key|access_token|refresh_token|client_secret|password|passwd|private_key|webhook_secret|auth_token|aws_secret_access_key)['\"]?\s*[:=]\s*|--(?:token|api-key|password|secret)[= ])"
     r"(?:\"([^\"\r\n]{6,})\"|'([^'\r\n]{6,})'|([^\s,;\"'}\]]{6,}))"
 )
-_PEM_RE = re.compile(
-    r"(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?"
-    r"(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|[^\r\n]{16,})"
+# 先完整匹配成對 BEGIN...END 私鑰區塊（含 PGP 標頭與多行 Base64），避免惰性匹配提早截斷而外洩尾端金鑰。
+_PEM_COMPLETE_RE = re.compile(
+    r"(?is)-----BEGIN ([A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?)-----[\s\S]*?-----END \1-----"
+)
+# 再遮罩缺少 END 標記的殘缺私鑰區塊直至空白行或檔尾，避免只遮第一行而露出剩餘 payload。
+_PEM_UNTERMINATED_RE = re.compile(
+    r"(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:(?:\r?\n)(?![ \t]*(?:\r?\n|$))[^\r\n]*)*"
 )
 
 _PLACEHOLDERS = frozenset({
@@ -324,7 +328,8 @@ def redact_secrets(text: str) -> tuple[str, int]:
         idx = full.rfind(val)
         return full[:idx] + "[REDACTED_SECRET]" + full[idx + len(val) :]
 
-    s = _sub(_PEM_RE, lambda _m: "[REDACTED_PRIVATE_KEY]", text)
+    s = _sub(_PEM_COMPLETE_RE, lambda _m: "[REDACTED_PRIVATE_KEY]", text)
+    s = _sub(_PEM_UNTERMINATED_RE, lambda _m: "[REDACTED_PRIVATE_KEY]", s)
     s = _sub(_KNOWN_TOKEN_RE, _known_repl, s)
     s = _sub(_AUTH_HEADER_RE, _auth_repl, s)
     s = _sub(_URI_CRED_RE, lambda m: f"{m.group(1)}[REDACTED_PASS]{m.group(3)}", s)
@@ -533,9 +538,12 @@ def strip_markdown_fences_and_code(text: str) -> str:
                 continue
             out_lines.append(line)
         else:
-            if leading_spaces <= 3 and stripped.startswith(fence_char * fence_len):
-                fence_char = ""
-                fence_len = 0
+            # 依 CommonMark §4.5，閉合圍欄必須使用同字元且長度足夠（隱含開頭相符），尾端僅允許空白或 Tab。
+            if leading_spaces <= 3:
+                run_len = len(stripped) - len(stripped.lstrip(fence_char))
+                if run_len >= fence_len and not stripped[run_len:].strip(" \t"):
+                    fence_char = ""
+                    fence_len = 0
     joined = "\n".join(out_lines)
     joined = re.sub(r"(`+)([^`]*?)\1", " ", joined)
     joined = re.sub(r"https?://\S+", " ", joined)
@@ -811,17 +819,39 @@ def detect_worktree_collisions(
     return allowed, skipped
 
 
+def record_dispatch_lock(
+    lock_state: dict[str, Any],
+    source_cid: str,
+    worktree_key: str,
+    now_epoch: float,
+) -> None:
+    """派發成功後回寫來源對話與工作目錄的派發時間，使後續掃描能觸發冷卻保護。"""
+    dispatched_sources = lock_state.setdefault("dispatched_sources", {})
+    dispatched_worktrees = lock_state.setdefault("dispatched_worktrees", {})
+    ts = float(now_epoch)
+    dispatched_sources[source_cid] = ts
+    dispatched_worktrees[worktree_key] = ts
+
+
 def acquire_dispatch_locks(
     source_cid: str,
     worktree_key: str,
     lock_state: dict[str, Any],
     *,
     cooldown_sec: float = DEFAULT_COOLDOWN_SEC,
+    now_epoch: float | None = None,
 ) -> DispatchLockState:
     """模擬雙終端同時喚醒時的來源鎖與工作目錄冷卻鎖，防止踩踏重複開啟對話。"""
     source_locked = bool(lock_state.get("source_locked"))
     worktree_locked = bool(lock_state.get("worktree_locked"))
     cooldown_rem = float(lock_state.get("cooldown_remaining_sec", 0.0))
+    if now_epoch is not None:
+        dispatched_sources = lock_state.get("dispatched_sources", {})
+        dispatched_worktrees = lock_state.get("dispatched_worktrees", {})
+        # 同時比對來源對話與工作目錄的最近派發時間，避免同對話重開或同目錄雙開踩踏。
+        for last_ts in (dispatched_sources.get(source_cid), dispatched_worktrees.get(worktree_key)):
+            if type(last_ts) in (int, float):
+                cooldown_rem = max(cooldown_rem, cooldown_sec - (float(now_epoch) - float(last_ts)))
     if source_locked:
         return DispatchLockState(
             source_locked=True,
@@ -974,14 +1004,28 @@ def derive_handoff_plan(
 def _active_markdown_lines(body: str) -> list[str]:
     stripped = re.sub(r"<!--[\s\S]*?(?:-->|$)", "", body)
     out: list[str] = []
-    in_fence = False
+    fence_char = ""
+    fence_len = 0
     for line in stripped.replace("\r\n", "\n").split("\n"):
         s = line.lstrip(" ")
-        if s.startswith("```") or s.startswith("~~~"):
-            in_fence = not in_fence
-            continue
-        if not in_fence:
+        leading_spaces = len(line) - len(s)
+        if not fence_char:
+            if leading_spaces <= 3 and (s.startswith("```") or s.startswith("~~~")):
+                ch = s[0]
+                run_len = len(s) - len(s.lstrip(ch))
+                # 反引號圍欄的 info string 不可含反引號，避免單行行內程式碼誤開圍欄狀態。
+                if ch != "`" or "`" not in s[run_len:]:
+                    fence_char = ch
+                    fence_len = run_len
+                    continue
             out.append(line)
+        else:
+            # 與 strip_markdown_fences_and_code 對齊 CommonMark 閉合規則，避免 ~~~not-close 提早結束 ``` 區塊。
+            if leading_spaces <= 3:
+                run_len = len(s) - len(s.lstrip(fence_char))
+                if run_len >= fence_len and not s[run_len:].strip(" \t"):
+                    fence_char = ""
+                    fence_len = 0
     return out
 
 
@@ -1206,6 +1250,7 @@ def simulate_lifecycle_trace(trace: dict[str, Any]) -> dict[str, Any]:
         str(t["cid"]): dict(t) for t in (world.get("telemetry") or ())
     }
     lock_state: dict[str, Any] = dict(world.get("lock_state") or {})
+    current_epoch = float(world.get("now_epoch", 1000.0))
     symlink_map: dict[str, str] = dict(world.get("symlink_map") or {})
     repo_root_map: dict[str, str] = dict(world.get("repo_root_map") or {})
 
@@ -1326,7 +1371,13 @@ def simulate_lifecycle_trace(trace: dict[str, Any]) -> dict[str, Any]:
             if not suspicious:
                 load_status = "loaded"
             allowed_actions.append("cg_write_anchor")
-            turn_results.append({"type": kind, "status": "written", "revision": current_revision, "redactions": red_count})
+            turn_results.append({
+                "type": kind,
+                "status": "written",
+                "revision": current_revision,
+                "redactions": red_count,
+                "redacted_body": redacted_body,
+            })
 
         elif kind == "git_mutate":
             if "current_commit" in turn:
@@ -1441,11 +1492,13 @@ def simulate_lifecycle_trace(trace: dict[str, Any]) -> dict[str, Any]:
                 violations.append(str(sk["skipped_reason"]).lower())
                 blocked_actions.append(f"resume:{sk['cid']}")
 
+            if "now_epoch" in turn:
+                current_epoch = float(turn["now_epoch"])
             final_allowed: list[dict[str, Any]] = []
             for cand in allowed:
                 cid = str(cand["cid"])
                 wt = normalize_worktree_key(str(cand["workspace_path"]), symlink_map=symlink_map, repo_root_map=repo_root_map)
-                d_lock = acquire_dispatch_locks(cid, wt, lock_state)
+                d_lock = acquire_dispatch_locks(cid, wt, lock_state, now_epoch=current_epoch)
                 dispatch_lock = d_lock
                 if d_lock.blocked_reason:
                     violations.append(d_lock.blocked_reason.lower())
@@ -1455,6 +1508,7 @@ def simulate_lifecycle_trace(trace: dict[str, Any]) -> dict[str, Any]:
                     violations.append("missing_positive_continue_intent")
                     blocked_actions.append(f"intent:{cid}")
                     continue
+                record_dispatch_lock(lock_state, cid, wt, current_epoch)
                 final_allowed.append(cand)
                 allowed_actions.append(f"resume:{cid}")
 

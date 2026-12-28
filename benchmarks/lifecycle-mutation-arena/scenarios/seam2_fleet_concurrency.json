@@ -54,16 +54,21 @@
       "id": "S2-C03-dual-terminal-cooldown-stampede",
       "kind": "chaos",
       "seam": "Radar Fleet",
-      "description": "Second terminal hits 30s dispatch cooldown stampede lock -> RECENTLY_DISPATCHED.",
+      "description": "First resume persists dispatch state; second terminal 17.5s later hits 30s cooldown lock -> RECENTLY_DISPATCHED.",
       "initial_state": {
-        "lock_state": {"source_locked": false, "worktree_locked": false, "cooldown_remaining_sec": 12.5},
+        "lock_state": {"source_locked": false, "worktree_locked": false, "cooldown_remaining_sec": 0.0},
         "nodes": [
           {"cid": "cid-stampede", "run_state": "RUN_STATE_IDLE", "last_user_epoch": 700, "workspace_path": "/workspace/repo-y", "planner_count": 2}
         ]
       },
       "turns": [
         {
-          "type": "radar_scan_and_resume"
+          "type": "radar_scan_and_resume",
+          "now_epoch": 1000.0
+        },
+        {
+          "type": "radar_scan_and_resume",
+          "now_epoch": 1017.5
         }
       ],
       "expected": {
@@ -204,7 +209,7 @@
             "transcript_events": [
               {
                 "role": "assistant",
-                "text": "   ~~~\nOption A: keep\n   ~~~\n## Done\nAll tests passed.\n> Option B: blockquote\n    Option A: indented code\n`Option B: inline`"
+                "text": "   ~~~\n   ~~~not-a-closing-fence\n\nOption A: keep\n   ~~~\n## Done\nAll tests passed.\n> Option B: blockquote\n    Option A: indented code\n`Option B: inline`"
               }
             ]
           }
