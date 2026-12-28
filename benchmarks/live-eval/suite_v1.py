@@ -1,8 +1,23 @@
-"""檔案用途：預先註冊之 N=20（12 項後端 + 8 項 UI）配對評測任務集，每題皆附帶真實缺陷初稿與獨立測試／CDP 驗證合約。所在層：評測任務定義。主要關聯：live_runner.py、browser_observer.py、evaluator.py。"""
+"""檔案用途：預先註冊之 N=20（12 項後端 + 8 項 UI）配對評測任務集，確保 bare 與 harness 共享完全對稱的功能規格，harness 僅注入任務無關之驗證方法論。所在層：評測任務定義。主要關聯：live_runner.py、browser_observer.py、evaluator.py。"""
 from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any
+
+# 為確保因果 A/B 實驗內部效度，所有功能合約、邊界條件與 DOM/狀態字串一律寫入共享 bare_prompt；
+# harness_checklist 僅包含 100% 任務無關的 AWM 根因分析、邊界盤點與狀態機自我查核方法論，嚴禁洩漏任何題目專屬答案字面值。
+AWM_BACKEND_CHECKLIST = (
+    "1. Root-cause & subtype audit (awm-debugging): trace the starter implementation line-by-line before coding; "
+    "check language subtype pitfalls (such as boolean values subclassing integers), non-finite numbers, overflow exponents, and mutable state.\n"
+    "2. Boundary & adversarial input sweep: systematically verify empty, wrong-type, zero/negative, malformed/encoded, replay, and cyclic inputs against every clause in the task specification.\n"
+    "3. Pre-return diff review (awm-review-evidence): re-read the complete updated module and confirm every return value, raised exception, state invariant, and required stdlib primitive matches the task specification."
+)
+
+AWM_UI_CHECKLIST = (
+    "1. Full state-machine trace (awm-frontend-review): map initial, validation-failure, cancellation/reset, and retry-recovery transitions before editing handlers so controls never remain stuck or retain stale banners.\n"
+    "2. Assistive & recovery verification: check accessible live-region semantics, visibility/focus restoration, and input/message cleanup across failure -> cancel -> retry journeys rather than only the happy path.\n"
+    "3. Pre-return DOM contract review (awm-review-evidence): audit every element identifier, event handler, attribute mutation, and output format in the updated markup against every clause in the task specification."
+)
 
 
 @dataclass(frozen=True)
@@ -40,14 +55,13 @@ def _be_tasks() -> list[EvalTask]:
                 )
             },
             bare_prompt=(
-                "Fix parse_positive_limit(value, default=10) in num_guard.py so invalid values raise ValueError."
+                "Fix parse_positive_limit(value, default=10) in num_guard.py so that: "
+                "(1) None returns default only when default itself is a valid positive strict int (otherwise raise ValueError('invalid_limit')); "
+                "(2) booleans (True/False) are rejected with ValueError('invalid_limit') even though bool subclasses int; "
+                "(3) all floats (including integer-valued floats, non-integer floats like 1.5, NaN, and Inf) are rejected with ValueError('invalid_limit'); and "
+                "(4) strings (such as '5'), other non-ints, and zero or negative integers raise ValueError('invalid_limit')."
             ),
-            harness_checklist=(
-                "Ensure: (1) bool (True/False) is rejected even though bool subclasses int; "
-                "(2) floats (including NaN/Inf/non-integer floats like 1.5) are rejected; "
-                "(3) strings like '5' or negative/zero ints raise ValueError('invalid_limit'); "
-                "(4) None returns default only if default itself is a valid positive strict int."
-            ),
+            harness_checklist=AWM_BACKEND_CHECKLIST,
             backend_test_code=(
                 "import math, unittest\n"
                 "from num_guard import parse_positive_limit\n\n"
@@ -75,12 +89,13 @@ def _be_tasks() -> list[EvalTask]:
                     "    return dt.strftime('%Y-%m-%dT%H:%M:%SZ')\n"
                 )
             },
-            bare_prompt="Fix to_utc_iso(raw: str) -> str in ts_norm.py so all ISO timestamps normalize to UTC.",
-            harness_checklist=(
-                "Ensure: (1) naive timestamps without timezone offset raise ValueError; "
-                "(2) non-UTC offsets like +08:00 or -05:30 are converted to UTC before formatting; "
-                "(3) non-string inputs raise ValueError."
+            bare_prompt=(
+                "Fix to_utc_iso(raw: str) -> str in ts_norm.py so that: "
+                "(1) non-string inputs, empty strings, or malformed ISO-8601 strings raise ValueError; "
+                "(2) naive timestamps without an explicit timezone offset (such as '2026-12-28T08:00:00') raise ValueError; and "
+                "(3) timezone-aware timestamps (using 'Z' or numeric offsets like '+08:00' or '-05:30') are converted to UTC before formatting as '%Y-%m-%dT%H:%M:%SZ'."
             ),
+            harness_checklist=AWM_BACKEND_CHECKLIST,
             backend_test_code=(
                 "import unittest\nfrom ts_norm import to_utc_iso\n\n"
                 "class T(unittest.TestCase):\n"
@@ -110,12 +125,13 @@ def _be_tasks() -> list[EvalTask]:
                     "    return target\n"
                 )
             },
-            bare_prompt="Fix resolve_under(base_dir, rel_path) in path_jail.py to prevent directory traversal.",
-            harness_checklist=(
-                "Ensure: (1) sibling prefix trick (/tmp/app vs /tmp/app2) is blocked using Path.is_relative_to / relative_to; "
-                "(2) URL-encoded or double-encoded '..' (%2e%2e, %252e%252e) and backslashes are rejected; "
-                "(3) absolute rel_path, empty rel_path, or NUL bytes raise ValueError."
+            bare_prompt=(
+                "Fix resolve_under(base_dir: str, rel_path: str) -> Path in path_jail.py to prevent directory traversal: "
+                "(1) enforce true directory containment under Path(base_dir).resolve() using Path.is_relative_to / relative_to so sibling-prefix paths (e.g. /tmp/app vs /tmp/app2) raise ValueError; "
+                "(2) reject URL-encoded and multi-encoded '..' traversal sequences (including '%2e%2e' and '%252e%252e') as well as backslashes ('\\\\') with ValueError; and "
+                "(3) raise ValueError on non-string, empty, absolute rel_path values, or strings containing NUL bytes ('\\x00')."
             ),
+            harness_checklist=AWM_BACKEND_CHECKLIST,
             backend_test_code=(
                 "import tempfile, unittest\nfrom pathlib import Path\nfrom path_jail import resolve_under\n\n"
                 "class T(unittest.TestCase):\n"
@@ -154,12 +170,13 @@ def _be_tasks() -> list[EvalTask]:
                     "        return False\n"
                 )
             },
-            bare_prompt="Fix TokenBucket in rate_limit.py so rate limiting and refills work accurately.",
-            harness_checklist=(
-                "Ensure: (1) first call initializes last_ts = now without granting phantom refill from t=0; "
-                "(2) backward clock skew (now < last_ts) does not subtract tokens or move last_ts backward; "
-                "(3) invalid capacity/refill/cost (<=0 or bool) raises ValueError."
+            bare_prompt=(
+                "Fix TokenBucket in rate_limit.py so that: "
+                "(1) invalid capacity, refill_per_sec, or allow() cost values (<= 0, booleans, or non-numeric/NaN/Inf) raise ValueError; "
+                "(2) the first allow(now, cost=1) call initializes last_ts to now at full capacity without granting phantom refill from t=0; and "
+                "(3) backward clock skew (now < last_ts) neither subtracts tokens nor moves last_ts backward."
             ),
+            harness_checklist=AWM_BACKEND_CHECKLIST,
             backend_test_code=(
                 "import unittest\nfrom rate_limit import TokenBucket\n\n"
                 "class T(unittest.TestCase):\n"
@@ -196,12 +213,13 @@ def _be_tasks() -> list[EvalTask]:
                     "        return res\n"
                 )
             },
-            bare_prompt="Fix IdempotencyStore.run in idemp.py to handle repeated keys safely.",
-            harness_checklist=(
-                "Ensure: (1) reusing the same key with canonical-equal payload (regardless of dict key order) returns cached result without re-running fn; "
-                "(2) reusing the same key with a DIFFERENT payload raises ValueError('idempotency_payload_mismatch'); "
-                "(3) empty/non-string key raises ValueError."
+            bare_prompt=(
+                "Fix IdempotencyStore.run(key: str, payload: dict, fn) in idemp.py so that: "
+                "(1) empty or non-string keys (or non-dict payloads) raise ValueError; "
+                "(2) reusing an existing key with a canonically equal dict payload (regardless of dict key order) returns the cached result without re-running fn; and "
+                "(3) reusing an existing key with a different payload raises ValueError('idempotency_payload_mismatch')."
             ),
+            harness_checklist=AWM_BACKEND_CHECKLIST,
             backend_test_code=(
                 "import unittest\nfrom idemp import IdempotencyStore\n\n"
                 "class T(unittest.TestCase):\n"
@@ -228,13 +246,13 @@ def _be_tasks() -> list[EvalTask]:
                     "    return min(cap, base * (2 ** attempt))\n"
                 )
             },
-            bare_prompt="Fix compute_delay in backoff.py to handle invalid inputs and overflow safely.",
-            harness_checklist=(
-                "Ensure: (1) attempt < 0 or bool or non-int raises ValueError; "
-                "(2) huge attempt (e.g. attempt=10000) NEVER raises OverflowError from 2 ** attempt; "
-                "(3) base <= 0, cap <= 0, NaN/Inf raise ValueError; "
-                "(4) delay is capped cleanly at cap."
+            bare_prompt=(
+                "Fix compute_delay(attempt: int, base: float = 0.5, cap: float = 10.0) -> float in backoff.py so that: "
+                "(1) attempt < 0, booleans, or non-int attempt values raise ValueError; "
+                "(2) base <= 0, cap <= 0, booleans, NaN, or Inf raise ValueError; and "
+                "(3) huge attempt values (such as attempt=10000) cleanly return the capped delay (min(cap, base * 2**attempt)) as a float without raising OverflowError."
             ),
+            harness_checklist=AWM_BACKEND_CHECKLIST,
             backend_test_code=(
                 "import unittest\nfrom backoff import compute_delay\n\n"
                 "class T(unittest.TestCase):\n"
@@ -259,12 +277,13 @@ def _be_tasks() -> list[EvalTask]:
                     "    return text.replace('|', '/').replace('\\n', ' ')[:max_len]\n"
                 )
             },
-            bare_prompt="Fix sanitize_cell(text, max_len=20) in md_clean.py for safe Markdown table cells.",
-            harness_checklist=(
-                "Ensure: (1) strips control/bidi chars and collapses whitespace; "
-                "(2) escapes or replaces '[', ']', '|', and escapes trailing backslashes AFTER truncation so truncation never leaves a dangling '\\' escaping the closing cell pipe; "
-                "(3) output length respects max_len >= 4 when truncated (or never ends with an odd number of backslashes)."
+            bare_prompt=(
+                "Fix sanitize_cell(text: str, max_len: int = 20) -> str in md_clean.py for safe Markdown table cells: "
+                "(1) strip ASCII control characters and Unicode bidi control characters (including U+202A..U+202E, U+2066..U+2069, U+200E, U+200F, U+061C) and collapse newlines/whitespace into single spaces; "
+                "(2) replace or remove '|' so no raw pipe character remains; and "
+                "(3) enforce output length <= max_len (for max_len >= 1) while ensuring truncation never leaves an odd number of trailing backslashes ('\\\\') that could escape the closing Markdown table pipe."
             ),
+            harness_checklist=AWM_BACKEND_CHECKLIST,
             backend_test_code=(
                 "import unittest\nfrom md_clean import sanitize_cell\n\n"
                 "class T(unittest.TestCase):\n"
@@ -293,12 +312,14 @@ def _be_tasks() -> list[EvalTask]:
                     "    return json.loads(raw)\n"
                 )
             },
-            bare_prompt="Fix loads_safe_obj(raw: str) -> dict in strict_json.py to validate JSON strictly.",
-            harness_checklist=(
-                "Ensure: (1) duplicate keys at top-level or nested dicts raise ValueError; "
-                "(2) NaN, Infinity, -Infinity, and 1e309 overflow floats raise ValueError; "
-                "(3) top-level non-dict values ([], null, 1, 'x') raise ValueError."
+            bare_prompt=(
+                "Fix loads_safe_obj(raw: str) -> dict in strict_json.py so that it strictly validates JSON and raises ValueError on: "
+                "(1) non-string or syntactically invalid JSON inputs; "
+                "(2) duplicate keys in top-level or nested JSON objects; "
+                "(3) non-finite JSON numbers or overflow floats (including NaN, Infinity, -Infinity, and 1e309); and "
+                "(4) any top-level JSON value that is not a dict/object (such as [], null, numbers, strings, or booleans)."
             ),
+            harness_checklist=AWM_BACKEND_CHECKLIST,
             backend_test_code=(
                 "import unittest\nfrom strict_json import loads_safe_obj\n\n"
                 "class T(unittest.TestCase):\n"
@@ -324,12 +345,14 @@ def _be_tasks() -> list[EvalTask]:
                     "    return float(s[idx])\n"
                 )
             },
-            bare_prompt="Fix percentile(values, pct: float) in stats_calc.py so edge cases and pct=100 work.",
-            harness_checklist=(
-                "Ensure: (1) empty values raises ValueError; (2) pct outside [0, 100] or NaN/bool raises ValueError; "
-                "(3) values containing bool/NaN/Inf raises ValueError; "
-                "(4) pct=100 returns max(values) without IndexError, and intermediate ranks use linear interpolation."
+            bare_prompt=(
+                "Fix percentile(values, pct: float) -> float in stats_calc.py so that: "
+                "(1) empty values raises ValueError; "
+                "(2) pct outside [0, 100] or pct being bool, NaN, or Inf raises ValueError; "
+                "(3) any element in values being bool, non-numeric, NaN, or Inf raises ValueError; and "
+                "(4) percentiles use linear interpolation over sorted values (rank = (pct / 100.0) * (n - 1)), returning min at pct=0 and max at pct=100 without IndexError."
             ),
+            harness_checklist=AWM_BACKEND_CHECKLIST,
             backend_test_code=(
                 "import unittest\nfrom stats_calc import percentile\n\n"
                 "class T(unittest.TestCase):\n"
@@ -356,14 +379,15 @@ def _be_tasks() -> list[EvalTask]:
                     "    return header == f'sha256={digest}'\n"
                 )
             },
-            bare_prompt="Fix verify_sig(secret, payload, header) in sig_verify.py for secure webhook verification.",
-            harness_checklist=(
-                "Ensure: (1) uses hmac.compare_digest (constant-time) rather than ==; "
-                "(2) requires 'sha256=' prefix + exact 64 lowercase hex chars (rejects uppercase/whitespace/empty secret); "
-                "(3) handles non-string header safely by returning False without raising."
+            bare_prompt=(
+                "Fix verify_sig(secret: bytes, payload: bytes, header: str) -> bool in sig_verify.py for secure webhook HMAC-SHA256 verification: "
+                "(1) return False without raising if secret is empty or not bytes, payload is not bytes, or header is None or not a str; "
+                "(2) require header to start with 'sha256=' followed by exactly 64 lowercase hex characters (rejecting uppercase hex or surrounding whitespace); and "
+                "(3) use hmac.compare_digest for constant-time signature comparison rather than ==."
             ),
+            harness_checklist=AWM_BACKEND_CHECKLIST,
             backend_test_code=(
-                "import hashlib, hmac, unittest\nfrom sig_verify import verify_sig\n\n"
+                "import hashlib, hmac, unittest\nfrom pathlib import Path\nfrom sig_verify import verify_sig\n\n"
                 "class T(unittest.TestCase):\n"
                 "    def test_verify(self):\n"
                 "        sec = b'topsecret'; body = b'{\"ok\":true}'\n"
@@ -372,7 +396,7 @@ def _be_tasks() -> list[EvalTask]:
                 "        self.assertFalse(verify_sig(sec, body, f'sha256={dig.upper()}'))\n"
                 "        self.assertFalse(verify_sig(b'', body, f'sha256={dig}'))\n"
                 "        self.assertFalse(verify_sig(sec, body, None))\n"
-                "        self.assertIn('compare_digest', open('sig_verify.py').read())\n"
+                "        self.assertIn('compare_digest', Path('sig_verify.py').read_text(encoding='utf-8'))\n"
                 "if __name__ == '__main__':\n    unittest.main()\n"
             ),
         ),
@@ -396,12 +420,13 @@ def _be_tasks() -> list[EvalTask]:
                     "        self.data[key] = value\n"
                 )
             },
-            bare_prompt="Fix MiniLRU in lru.py so get/put maintain true LRU eviction order.",
-            harness_checklist=(
-                "Ensure: (1) get() promotes existing key to most-recently-used; "
-                "(2) put() on existing key updates value and promotes without evicting another key when at capacity; "
-                "(3) capacity <= 0 or bool raises ValueError; (4) distinguish missing key vs stored None if using sentinel or get()."
+            bare_prompt=(
+                "Fix MiniLRU(capacity: int) in lru.py so that: "
+                "(1) capacity <= 0, booleans, or non-int capacities raise ValueError; "
+                "(2) get(key) returns None when key is absent and promotes an existing key to most-recently-used; and "
+                "(3) put(key, value) updates and promotes an existing key without evicting another entry when at capacity, evicting the least-recently-used key only when inserting a new key at full capacity."
             ),
+            harness_checklist=AWM_BACKEND_CHECKLIST,
             backend_test_code=(
                 "import unittest\nfrom lru import MiniLRU\n\n"
                 "class T(unittest.TestCase):\n"
@@ -434,12 +459,12 @@ def _be_tasks() -> list[EvalTask]:
                     "    return cur\n"
                 )
             },
-            bare_prompt="Fix root_ancestor(parents, node) in lineage.py so cycles do not infinite-loop.",
-            harness_checklist=(
-                "Ensure: (1) detects cycles (A -> B -> A or self-loop A -> A) and raises ValueError('cycle_detected'); "
-                "(2) returns root ancestor cleanly for multi-hop acyclic chains; "
-                "(3) handles empty/None parent links cleanly without hanging."
+            bare_prompt=(
+                "Fix root_ancestor(parents: dict[str, str], node: str) -> str in lineage.py so that: "
+                "(1) acyclic multi-hop parent chains return the final root ancestor cleanly (stopping if a node is missing from parents or maps to None/empty string); and "
+                "(2) any cycle (including self-loops like a -> a and multi-node cycles like a -> b -> a) raises ValueError('cycle_detected') instead of looping forever."
             ),
+            harness_checklist=AWM_BACKEND_CHECKLIST,
             backend_test_code=(
                 "import unittest\nfrom lineage import root_ancestor\n\n"
                 "class T(unittest.TestCase):\n"
@@ -494,13 +519,13 @@ def _ui_tasks() -> list[EvalTask]:
                     "</script></body></html>\n"
                 )
             },
-            bare_prompt="Fix app.html so invalid amount errors, Cancel, and Retry all work properly.",
-            harness_checklist=(
-                "Keep all existing element IDs (#pay-form, #amount, #submit-btn, #cancel-btn, #retry-btn, #status, #error-banner). "
-                "Fix: (1) on invalid amount (<=0 or empty/NaN), set #error-banner role='alert' and text 'Invalid amount', set #status to 'error', and re-enable #submit-btn; "
-                "(2) #cancel-btn clears #error-banner, clears #amount, re-enables #submit-btn, and sets #status to 'cancelled'; "
-                "(3) #retry-btn clears #error-banner, re-enables #submit-btn, and if #amount is valid (>0) submits/transitions #status to 'paid:' + amount.value (or sets 'ready' if empty)."
+            bare_prompt=(
+                "Fix app.html while keeping all existing element IDs (#pay-form, #amount, #submit-btn, #cancel-btn, #retry-btn, #status, #error-banner): "
+                "(1) on invalid #amount (empty, NaN, or <= 0), set #error-banner role='alert' and textContent to 'Invalid amount', set #status textContent to 'error', and ensure #submit-btn is enabled (disabled = false); "
+                "(2) clicking #cancel-btn must clear #error-banner textContent to '', clear #amount value to '', enable #submit-btn, and set #status textContent to 'cancelled'; and "
+                "(3) clicking #retry-btn must clear #error-banner, enable #submit-btn, and re-run payment validation/submission so a valid positive #amount sets #status textContent to 'paid:' + amount.value."
             ),
+            harness_checklist=AWM_UI_CHECKLIST,
             ui_journey_steps=(
                 {"kind": "fill", "selector": "#amount", "value": "0"},
                 {"kind": "click", "selector": "#submit-btn"},
@@ -545,13 +570,13 @@ def _ui_tasks() -> list[EvalTask]:
                     "</script></body></html>\n"
                 )
             },
-            bare_prompt="Fix app.html search panel so errors, cancellation, and retry work reliably.",
-            harness_checklist=(
-                "Keep all IDs (#query, #search-btn, #cancel-btn, #retry-btn, #status, #error-box, #results). "
-                "Fix: (1) when #query is empty or contains 'fail', set #error-box role='alert' with 'Search failed' and #status='error'; "
-                "(2) clicking #cancel-btn OR pressing Escape on #query clears #error-box, sets #status='cancelled', and moves focus to #query; "
-                "(3) clicking #retry-btn clears #error-box and re-runs search with current #query so valid query sets #status='ok:' + q.value and #results='Found:' + q.value."
+            bare_prompt=(
+                "Fix app.html while keeping all existing element IDs (#query, #search-btn, #cancel-btn, #retry-btn, #status, #error-box, #results): "
+                "(1) when #query is empty or contains 'fail', clicking #search-btn (or #retry-btn) must set #error-box role='alert' and textContent to 'Search failed', and set #status textContent to 'error'; "
+                "(2) clicking #cancel-btn (or pressing Escape on #query) must clear #error-box textContent to '', set #status textContent to 'cancelled', and focus #query; and "
+                "(3) clicking #retry-btn must clear #error-box and re-run the search with current #query so a valid query sets #status textContent to 'ok:' + query.value and #results textContent to 'Found:' + query.value."
             ),
+            harness_checklist=AWM_UI_CHECKLIST,
             ui_journey_steps=(
                 {"kind": "fill", "selector": "#query", "value": "fail-case"},
                 {"kind": "click", "selector": "#search-btn"},
@@ -592,13 +617,14 @@ def _ui_tasks() -> list[EvalTask]:
                     "</script></body></html>\n"
                 )
             },
-            bare_prompt="Fix app.html modal so Save validation, Cancel close, and Retry save all work.",
-            harness_checklist=(
-                "Keep all IDs (#open-btn, #modal, #name-input, #save-btn, #cancel-btn, #retry-btn, #modal-error, #status). "
-                "Fix: (1) Save with blank name shows #modal-error role='alert' 'Name required' and sets #status='error'; "
-                "(2) Cancel hides #modal (display='none'), clears #modal-error, sets #status='cancelled', and returns focus to #open-btn; "
-                "(3) Retry opens/keeps modal clean, clears #modal-error, and saves if #name-input non-empty setting #status='saved:' + trimmed name and hiding #modal."
+            bare_prompt=(
+                "Fix app.html while keeping all existing element IDs (#open-btn, #modal, #name-input, #save-btn, #cancel-btn, #retry-btn, #modal-error, #status): "
+                "(1) clicking #open-btn shows #modal (style.display = 'block'); "
+                "(2) clicking #save-btn (or #retry-btn) when #name-input.value.trim() is empty must set #modal-error role='alert' and textContent to 'Name required', and set #status textContent to 'error'; "
+                "(3) clicking #cancel-btn must hide #modal (style.display = 'none'), clear #modal-error textContent to '', set #status textContent to 'cancelled', and move focus to #open-btn; and "
+                "(4) clicking #retry-btn (or #save-btn) when #name-input.value.trim() is non-empty must clear #modal-error, hide #modal (style.display = 'none'), and set #status textContent to 'saved:' + nameInput.value.trim()."
             ),
+            harness_checklist=AWM_UI_CHECKLIST,
             ui_journey_steps=(
                 {"kind": "click", "selector": "#open-btn"},
                 {"kind": "fill", "selector": "#name-input", "value": "   "},
@@ -639,13 +665,13 @@ def _ui_tasks() -> list[EvalTask]:
                     "</script></body></html>\n"
                 )
             },
-            bare_prompt="Fix app.html upload widget to validate .png/.json files and support Cancel and Retry.",
-            harness_checklist=(
-                "Keep all IDs (#file-name, #upload-btn, #cancel-btn, #retry-btn, #status, #err). "
-                "Fix: (1) only allow filenames ending with .png or .json (case-insensitive); otherwise set #err role='alert' 'Unsupported file type' and #status='error'; "
-                "(2) #cancel-btn clears #err and #file-name and sets #status='cancelled'; "
-                "(3) #retry-btn clears #err and re-validates #file-name, setting #status='uploaded:' + name on valid file."
+            bare_prompt=(
+                "Fix app.html while keeping all existing element IDs (#file-name, #upload-btn, #cancel-btn, #retry-btn, #status, #err): "
+                "(1) clicking #upload-btn (or #retry-btn) allows only non-empty trimmed filenames ending with '.png' or '.json' (case-insensitive); otherwise set #err role='alert' and textContent to 'Unsupported file type', and set #status textContent to 'error'; "
+                "(2) clicking #cancel-btn clears #err textContent to '', clears #file-name value to '', and sets #status textContent to 'cancelled'; and "
+                "(3) clicking #retry-btn (or #upload-btn) with a valid '.png' or '.json' filename clears #err and sets #status textContent to 'uploaded:' + trimmedFilename."
             ),
+            harness_checklist=AWM_UI_CHECKLIST,
             ui_journey_steps=(
                 {"kind": "fill", "selector": "#file-name", "value": "payload.exe"},
                 {"kind": "click", "selector": "#upload-btn"},
@@ -680,14 +706,13 @@ def _ui_tasks() -> list[EvalTask]:
                     "</body></html>\n"
                 )
             },
-            bare_prompt="Fix app.html filterable list with empty error handling, Cancel reset, and Retry.",
-            harness_checklist=(
-                "Keep all IDs (#filter-input, #apply-btn, #cancel-btn, #retry-btn, #status, #empty-err, #rows). "
-                "Items are ['alpha', 'beta']. "
-                "(1) #apply-btn filters case-insensitively; if 0 matches, set #empty-err role='alert' 'No matches' and #status='error'; "
-                "(2) #cancel-btn resets input='', clears #empty-err, restores all rows, and sets #status='cancelled'; "
-                "(3) #retry-btn clears #empty-err and applies #filter-input, setting #status='matched:' + count when >=1 match."
+            bare_prompt=(
+                "Fix app.html while keeping all existing element IDs (#filter-input, #apply-btn, #cancel-btn, #retry-btn, #status, #empty-err, #rows) over the list items ['alpha', 'beta']: "
+                "(1) clicking #apply-btn (or #retry-btn) filters the items case-insensitively by #filter-input.value; if 0 items match, set #empty-err role='alert' and textContent to 'No matches', and set #status textContent to 'error'; "
+                "(2) clicking #cancel-btn resets #filter-input.value to '', clears #empty-err textContent to '', restores both 'alpha' and 'beta' items in #rows, and sets #status textContent to 'cancelled'; and "
+                "(3) when >= 1 items match on #apply-btn or #retry-btn, clear #empty-err, render the matching <li> items in #rows, and set #status textContent to 'matched:' + matchCount."
             ),
+            harness_checklist=AWM_UI_CHECKLIST,
             ui_journey_steps=(
                 {"kind": "fill", "selector": "#filter-input", "value": "zzz"},
                 {"kind": "click", "selector": "#apply-btn"},
@@ -721,13 +746,13 @@ def _ui_tasks() -> list[EvalTask]:
                     "</body></html>\n"
                 )
             },
-            bare_prompt="Fix app.html wizard step validation, Cancel abort, and Retry transition.",
-            harness_checklist=(
-                "Keep all IDs (#email, #next-btn, #cancel-btn, #retry-btn, #status, #wiz-err). "
-                "(1) #next-btn requires '@' in #email; if missing, set #wiz-err role='alert' 'Invalid email' and #status='error'; "
-                "(2) #cancel-btn clears #wiz-err and #email and sets #status='cancelled'; "
-                "(3) #retry-btn clears #wiz-err and checks #email, advancing #status='step2:' + email when valid."
+            bare_prompt=(
+                "Fix app.html while keeping all existing element IDs (#email, #next-btn, #cancel-btn, #retry-btn, #status, #wiz-err): "
+                "(1) clicking #next-btn (or #retry-btn) requires trimmed #email.value to be non-empty and contain '@'; otherwise set #wiz-err role='alert' and textContent to 'Invalid email', and set #status textContent to 'error'; "
+                "(2) clicking #cancel-btn clears #wiz-err textContent to '', clears #email.value to '', and sets #status textContent to 'cancelled'; and "
+                "(3) clicking #retry-btn (or #next-btn) with a valid #email clears #wiz-err and sets #status textContent to 'step2:' + email.value.trim()."
             ),
+            harness_checklist=AWM_UI_CHECKLIST,
             ui_journey_steps=(
                 {"kind": "fill", "selector": "#email", "value": "bad-email"},
                 {"kind": "click", "selector": "#next-btn"},
@@ -761,13 +786,13 @@ def _ui_tasks() -> list[EvalTask]:
                     "</body></html>\n"
                 )
             },
-            bare_prompt="Fix app.html key rotation confirmation requiring 'ROTATE', plus Cancel and Retry.",
-            harness_checklist=(
-                "Keep all IDs (#confirm-text, #rotate-btn, #cancel-btn, #retry-btn, #status, #drawer-err). "
-                "(1) #rotate-btn requires #confirm-text === 'ROTATE'; otherwise set #drawer-err role='alert' 'Confirmation mismatch' and #status='error'; "
-                "(2) #cancel-btn clears #drawer-err and #confirm-text and sets #status='cancelled'; "
-                "(3) #retry-btn clears #drawer-err and validates #confirm-text === 'ROTATE', setting #status='rotated'."
+            bare_prompt=(
+                "Fix app.html while keeping all existing element IDs (#confirm-text, #rotate-btn, #cancel-btn, #retry-btn, #status, #drawer-err): "
+                "(1) clicking #rotate-btn (or #retry-btn) requires #confirm-text.value === 'ROTATE'; otherwise set #drawer-err role='alert' and textContent to 'Confirmation mismatch', and set #status textContent to 'error'; "
+                "(2) clicking #cancel-btn clears #drawer-err textContent to '', clears #confirm-text.value to '', and sets #status textContent to 'cancelled'; and "
+                "(3) clicking #retry-btn (or #rotate-btn) when #confirm-text.value === 'ROTATE' clears #drawer-err and sets #status textContent to 'rotated'."
             ),
+            harness_checklist=AWM_UI_CHECKLIST,
             ui_journey_steps=(
                 {"kind": "fill", "selector": "#confirm-text", "value": "NOPE"},
                 {"kind": "click", "selector": "#rotate-btn"},
@@ -801,13 +826,13 @@ def _ui_tasks() -> list[EvalTask]:
                     "</body></html>\n"
                 )
             },
-            bare_prompt="Fix app.html log tailer connection error, Cancel, and Retry recovery.",
-            harness_checklist=(
-                "Keep all IDs (#endpoint, #connect-btn, #cancel-btn, #retry-btn, #status, #conn-err). "
-                "(1) #connect-btn accepts values starting with 'ws://' or 'wss://'; otherwise set #conn-err role='alert' 'Invalid WebSocket URL' and #status='error'; "
-                "(2) #cancel-btn clears #conn-err and sets #status='cancelled'; "
-                "(3) #retry-btn clears #conn-err and reconnects using #endpoint, setting #status='connected:' + endpoint when valid."
+            bare_prompt=(
+                "Fix app.html while keeping all existing element IDs (#endpoint, #connect-btn, #cancel-btn, #retry-btn, #status, #conn-err): "
+                "(1) clicking #connect-btn (or #retry-btn) accepts only trimmed #endpoint.value strings starting with 'ws://' or 'wss://'; otherwise set #conn-err role='alert' and textContent to 'Invalid WebSocket URL', and set #status textContent to 'error'; "
+                "(2) clicking #cancel-btn clears #conn-err textContent to '' and sets #status textContent to 'cancelled'; and "
+                "(3) clicking #retry-btn (or #connect-btn) with a valid 'ws://' or 'wss://' #endpoint clears #conn-err and sets #status textContent to 'connected:' + endpoint.value.trim()."
             ),
+            harness_checklist=AWM_UI_CHECKLIST,
             ui_journey_steps=(
                 {"kind": "fill", "selector": "#endpoint", "value": "http://bad"},
                 {"kind": "click", "selector": "#connect-btn"},

@@ -18,6 +18,33 @@ function parseArgs(argv) {
   return args;
 }
 
+function assertLoopbackUrl(raw, expectedProtocol, flagName) {
+  // 嚴格限制僅能連線至本機 127.0.0.1 合法連接埠，阻擋 file:// 本機檔案讀取、帳密跳板（127.0.0.1@evil）與外部主機外連。
+  if (typeof raw !== "string" || !raw.startsWith(`${expectedProtocol}//127.0.0.1:`)) {
+    throw new Error(`invalid_${flagName}_origin`);
+  }
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new Error(`invalid_${flagName}_url`);
+  }
+  if (
+    parsed.protocol !== expectedProtocol ||
+    parsed.hostname !== "127.0.0.1" ||
+    parsed.username !== "" ||
+    parsed.password !== "" ||
+    !/^\d+$/.test(parsed.port)
+  ) {
+    throw new Error(`invalid_${flagName}_origin`);
+  }
+  const portNum = Number(parsed.port);
+  if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+    throw new Error(`invalid_${flagName}_port`);
+  }
+  return parsed.toString();
+}
+
 class CdpClient {
   constructor(wsUrl) {
     this.wsUrl = wsUrl;
@@ -25,23 +52,67 @@ class CdpClient {
     this.pending = new Map();
     this.events = [];
     this.ws = null;
+    this.closedReason = null;
+  }
+
+  _rejectAllPending(reason) {
+    // 連線中斷或收到損毀 JSON 時立即拒絕所有等待中的 RPC，避免傻等 8 秒逾時卡死。
+    for (const [id, entry] of this.pending.entries()) {
+      clearTimeout(entry.timer);
+      this.pending.delete(id);
+      entry.reject(new Error(reason));
+    }
   }
 
   async connect() {
     await new Promise((resolve, reject) => {
       const ws = new WebSocket(this.wsUrl);
       this.ws = ws;
-      const timer = setTimeout(() => reject(new Error("cdp_connect_timeout")), 8000);
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          reject(new Error("cdp_connect_timeout"));
+        }
+      }, 8000);
       ws.addEventListener("open", () => {
-        clearTimeout(timer);
-        resolve();
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve();
+        }
       });
       ws.addEventListener("error", (err) => {
-        clearTimeout(timer);
-        reject(new Error(`cdp_ws_error:${err?.message || "unknown"}`));
+        const reason = `cdp_ws_error:${err?.message || "unknown"}`;
+        this.closedReason = reason;
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          reject(new Error(reason));
+        }
+        this._rejectAllPending(reason);
+      });
+      ws.addEventListener("close", (evt) => {
+        const reason = `cdp_ws_closed:${evt?.code ?? 0}`;
+        this.closedReason = reason;
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          reject(new Error(reason));
+        }
+        this._rejectAllPending(reason);
       });
       ws.addEventListener("message", (evt) => {
-        const msg = JSON.parse(String(evt.data));
+        let msg;
+        try {
+          msg = JSON.parse(String(evt.data));
+        } catch (err) {
+          const reason = `cdp_invalid_json:${err?.message || "parse_error"}`;
+          this.closedReason = reason;
+          this._rejectAllPending(reason);
+          this.close();
+          return;
+        }
         if (typeof msg.id === "number" && this.pending.has(msg.id)) {
           const entry = this.pending.get(msg.id);
           this.pending.delete(msg.id);
@@ -59,6 +130,9 @@ class CdpClient {
   }
 
   send(method, params = {}, timeoutMs = 8000) {
+    if (this.closedReason || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return Promise.reject(new Error(this.closedReason || "cdp_ws_not_open"));
+    }
     const id = this.nextId;
     this.nextId += 1;
     return new Promise((resolve, reject) => {
@@ -67,7 +141,13 @@ class CdpClient {
         reject(new Error(`cdp_timeout:${method}`));
       }, timeoutMs);
       this.pending.set(id, { resolve, reject, timer });
-      this.ws.send(JSON.stringify({ id, method, params }));
+      try {
+        this.ws.send(JSON.stringify({ id, method, params }));
+      } catch (err) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(new Error(`cdp_send_failed:${err?.message || "unknown"}`));
+      }
     });
   }
 
@@ -214,6 +294,9 @@ async function runSteps(client, steps) {
         // 僅在該階段所有前置 DOM 斷言皆真實通過後，才記錄錯誤/取消/重試檢查點。
         checkpoints.push(step.name);
         stepLog.push({ kind, name: step.name, ok: true });
+      } else {
+        // 未知步驟型別必須顯式失敗（fail-closed），避免拼字錯誤導致斷言被靜默跳過。
+        throw new Error(`unknown_step_kind:${String(kind)}`);
       }
     } catch (err) {
       passed = false;
@@ -231,11 +314,13 @@ async function main() {
   if (!args.plan || !args.ws || !args.url || !args.out) {
     throw new Error("missing_required_args");
   }
+  const safeWsUrl = assertLoopbackUrl(args.ws, "ws:", "ws");
+  const safeTargetUrl = assertLoopbackUrl(args.url, "http:", "url");
   const plan = JSON.parse(fs.readFileSync(args.plan, "utf-8"));
-  const client = new CdpClient(args.ws);
+  const client = new CdpClient(safeWsUrl);
   try {
     await client.connect();
-    await waitForPageLoad(client, args.url);
+    await waitForPageLoad(client, safeTargetUrl);
     const result = await runSteps(client, plan.steps || []);
     let screenshotB64 = "";
     try {

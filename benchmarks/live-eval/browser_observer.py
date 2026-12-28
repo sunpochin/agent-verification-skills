@@ -1,20 +1,23 @@
 """檔案用途：以真實無頭 Chrome (CDP) 與本機臨時 HTTP 伺服器觀測 UI 候選實作並產出含 SHA-256 的執行期產物。所在層：即時瀏覽器觀測。主要關聯：cdp_driver.mjs、suite_v1.py、live_runner.py。"""
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import functools
 import hashlib
 import http.server
+import io
 import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
 import time
+import urllib.parse
 import urllib.request
-from typing import Any
+from typing import Any, BinaryIO
 
 CDP_DRIVER_PATH = Path(__file__).resolve().with_name("cdp_driver.mjs")
 
@@ -54,17 +57,145 @@ def find_chrome_binary() -> Path | None:
     return None
 
 
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _fmt_utc(dt: datetime) -> str:
+    return dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
 def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _has_unsafe_url_traversal(raw_url_path: str) -> bool:
+    """多輪 URL 解碼檢查，阻擋 %2e%2e / %252e%252e、反斜線或 NUL 字元在 translate_path 靜默摺疊前穿透。"""
+    cur = urllib.parse.urlsplit(raw_url_path).path
+    for _ in range(3):
+        if "\x00" in cur or "\\" in cur:
+            return True
+        if any(seg == ".." for seg in cur.split("/")):
+            return True
+        nxt = urllib.parse.unquote(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    return "\x00" in cur or "\\" in cur or any(seg == ".." for seg in cur.split("/"))
+
+
+def _is_confined_without_symlinks(serve_root: Path, candidate: Path) -> bool:
+    """
+    確認目標路徑及其在 serve_root 內部的每一層祖先皆非 symlink，且 resolve 後仍嚴格位於 serve_root 內。
+    注意：macOS 的 /var -> /private/var 位於 serve_root 外部，因此須先將 serve_root resolve 後再逐層往下檢查。
+    """
+    if serve_root.is_symlink():
+        return False
+    root_resolved = serve_root.resolve()
+    try:
+        rel_parts = candidate.relative_to(root_resolved).parts
+    except ValueError:
+        return False
+    cur = root_resolved
+    for part in rel_parts:
+        if part in ("", ".", ".."):
+            return False
+        cur = cur / part
+        if cur.is_symlink():
+            return False
+    try:
+        resolved = cur.resolve()
+    except OSError:
+        return False
+    return resolved.is_relative_to(root_resolved)
+
+
+def validate_entry_file(serve_dir: Path, entry_file: str) -> Path:
+    """嚴格驗證 UI 入口檔必須為乾淨相對路徑、無 ..／絕對路徑／symlink，且實際解析於 serve_dir 內部。"""
+    if not isinstance(entry_file, str) or not entry_file.strip() or entry_file != entry_file.strip():
+        raise ValueError("invalid_entry_file_empty_or_whitespace")
+    if (
+        "\x00" in entry_file
+        or "\\" in entry_file
+        or "?" in entry_file
+        or "#" in entry_file
+        or "://" in entry_file
+        or os.path.isabs(entry_file)
+        or entry_file.startswith("/")
+        or Path(entry_file).is_absolute()
+    ):
+        raise ValueError(f"invalid_entry_file_path:{entry_file!r}")
+
+    unquoted = entry_file
+    for _ in range(3):
+        unquoted = urllib.parse.unquote(unquoted)
+        if "\\" in unquoted or os.path.isabs(unquoted) or unquoted.startswith("/"):
+            raise ValueError(f"invalid_entry_file_encoded_path:{entry_file!r}")
+        if any(seg in ("", ".", "..") for seg in unquoted.split("/")):
+            raise ValueError(f"invalid_entry_file_segment:{entry_file!r}")
+
+    parts = entry_file.split("/")
+    if any(seg in ("", ".", "..") for seg in parts):
+        raise ValueError(f"invalid_entry_file_segment:{entry_file!r}")
+
+    if not isinstance(serve_dir, Path) or serve_dir.is_symlink() or not serve_dir.is_dir():
+        raise ValueError("invalid_serve_dir")
+
+    root_resolved = serve_dir.resolve()
+    target = root_resolved.joinpath(*parts)
+    if not _is_confined_without_symlinks(root_resolved, target):
+        raise ValueError(f"entry_file_escapes_or_symlink:{entry_file!r}")
+    resolved_target = target.resolve()
+    if not resolved_target.is_file():
+        raise ValueError(f"entry_file_not_found:{entry_file!r}")
+    return resolved_target
+
+
 class _QuietStaticHandler(http.server.SimpleHTTPRequestHandler):
+    """關閉目錄列表並於開檔前攔截任何目錄穿越或內部 symlink 讀取的本機靜態處理器。"""
+
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         return
+
+    def list_directory(self, path: str | os.PathLike[str]) -> io.BytesIO | None:
+        # 永遠關閉目錄清單列舉，防止候選頁面透過 fetch('/') 探測目錄結構。
+        self.send_error(403, "Directory listing forbidden")
+        return None
+
+    def send_head(self) -> io.BytesIO | BinaryIO | None:
+        if _has_unsafe_url_traversal(self.path):
+            self.send_error(403, "Path traversal forbidden")
+            return None
+
+        base_dir = Path(self.directory)
+        if base_dir.is_symlink():
+            self.send_error(403, "Symlink root forbidden")
+            return None
+        root_resolved = base_dir.resolve()
+        translated = Path(self.translate_path(self.path))
+
+        if not _is_confined_without_symlinks(root_resolved, translated):
+            self.send_error(403, "Symlink or path escape forbidden")
+            return None
+
+        # 若請求目錄，SimpleHTTPRequestHandler 預設會自動嘗試讀取 index.html / index.htm；必須一併檢查 symlink 與禁止無索引列表。
+        if translated.is_dir():
+            found_index: Path | None = None
+            for index_name in ("index.html", "index.htm"):
+                candidate_idx = translated / index_name
+                if candidate_idx.is_symlink():
+                    self.send_error(403, "Symlink index forbidden")
+                    return None
+                if candidate_idx.exists():
+                    if not _is_confined_without_symlinks(root_resolved, candidate_idx):
+                        self.send_error(403, "Index escape forbidden")
+                        return None
+                    found_index = candidate_idx
+                    break
+            if found_index is None:
+                return self.list_directory(str(translated))
+
+        return super().send_head()
 
 
 def _wait_for_cdp_ws_url(port: int, timeout_s: float = 8.0) -> str:
@@ -83,6 +214,41 @@ def _wait_for_cdp_ws_url(port: int, timeout_s: float = 8.0) -> str:
     raise TimeoutError("chrome_cdp_target_timeout")
 
 
+def _terminate_chrome_process_group(chrome_proc: subprocess.Popen[bytes] | None) -> None:
+    """終止並回收以獨立 session 啟動的無頭 Chrome 及其整個子程序群組（renderer/GPU helpers）。"""
+    if chrome_proc is None:
+        return
+    pgid = chrome_proc.pid
+    if hasattr(os, "killpg"):
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    elif chrome_proc.poll() is None:
+        chrome_proc.terminate()
+
+    try:
+        chrome_proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        if hasattr(os, "killpg"):
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        else:
+            chrome_proc.kill()
+        try:
+            chrome_proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            pass
+
+    if hasattr(os, "killpg"):
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+
+
 def observe_ui_journey(
     *,
     serve_dir: Path,
@@ -93,8 +259,12 @@ def observe_ui_journey(
     arm: str,
 ) -> dict[str, Any]:
     """
-    針對已提交的 UI 工作區啟動本機靜態伺服器與無頭 Chrome，執行真實互動旅程並回收子程序。
+    針對已提交的 UI 工作區啟動本機靜態伺服器與斷網隔離無頭 Chrome，執行真實互動旅程並回收整個程序群組。
     """
+    # 先驗證 entry_file 與 serve_dir 安全性，再啟動任何伺服器或瀏覽器子程序。
+    validate_entry_file(serve_dir, entry_file)
+    root_resolved = serve_dir.resolve()
+
     chrome_bin = find_chrome_binary()
     if chrome_bin is None:
         raise RuntimeError("no_chrome_binary_available")
@@ -102,32 +272,40 @@ def observe_ui_journey(
     if node_bin is None:
         raise RuntimeError("no_node_binary_available")
 
-    handler = functools.partial(_QuietStaticHandler, directory=str(serve_dir))
+    handler = functools.partial(_QuietStaticHandler, directory=str(root_resolved))
     httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
     app_port = httpd.server_address[1]
     srv_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     srv_thread.start()
 
-    cmd_started = _utc_now_iso()
+    started_dt = _utc_now()
+    cmd_started = _fmt_utc(started_dt)
     chrome_proc: subprocess.Popen[bytes] | None = None
+    chrome_err_file: BinaryIO | None = None
 
-    try:
-        with tempfile.TemporaryDirectory(prefix="live_eval_cdp_") as tmp:
-            tmp_path = Path(tmp)
+    # 將 TemporaryDirectory 置於最外層，確保 finally 先殺乾淨 Chrome 並關閉 stderr 檔案後才刪除暫存目錄。
+    with tempfile.TemporaryDirectory(prefix="live_eval_cdp_") as tmp:
+        tmp_path = Path(tmp)
+        try:
             profile_dir = tmp_path / "chrome_profile"
             profile_dir.mkdir(parents=True, exist_ok=True)
             plan_path = tmp_path / "plan.json"
             out_path = tmp_path / "cdp_result.json"
             shot_path = tmp_path / "screenshot.png"
+            stderr_log_path = tmp_path / "chrome_stderr.log"
             plan_path.write_text(json.dumps({"steps": steps}), encoding="utf-8")
 
-            # 使用 port=0 由核心動態分配空閒埠，並從 DevToolsActivePort 讀取實際 CDP 埠號，避免競態撞埠。
+            # 將 stderr 導向暫存檔而非未排空的 PIPE，防止 Chrome 輸出大量警告時塞滿 OS 管線緩衝區造成死鎖；
+            # 並透過 --host-resolver-rules 封鎖除 127.0.0.1 以外的所有外部網路連線。
+            chrome_err_file = stderr_log_path.open("w+b")
             chrome_cmd = [
                 str(chrome_bin),
                 "--headless=new",
                 "--disable-gpu",
                 "--no-sandbox",
                 "--disable-dev-shm-usage",
+                "--disable-background-networking",
+                "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
                 "--remote-debugging-port=0",
                 f"--user-data-dir={profile_dir}",
                 "about:blank",
@@ -135,7 +313,8 @@ def observe_ui_journey(
             chrome_proc = subprocess.Popen(
                 chrome_cmd,
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
+                stderr=chrome_err_file,
+                start_new_session=True,
             )
 
             active_port_file = profile_dir / "DevToolsActivePort"
@@ -143,7 +322,12 @@ def observe_ui_journey(
             deadline = time.monotonic() + 8.0
             while time.monotonic() < deadline:
                 if chrome_proc.poll() is not None:
-                    err_txt = chrome_proc.stderr.read().decode("utf-8", errors="replace") if chrome_proc.stderr else ""
+                    err_txt = ""
+                    try:
+                        chrome_err_file.flush()
+                        err_txt = stderr_log_path.read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        err_txt = ""
                     raise RuntimeError(f"chrome_exited_early:{chrome_proc.returncode}:{err_txt[:200]}")
                 if active_port_file.is_file():
                     lines = active_port_file.read_text(encoding="utf-8").splitlines()
@@ -178,7 +362,12 @@ def observe_ui_journey(
                 timeout=20,
                 check=False,
             )
-            cmd_finished = _utc_now_iso()
+            finished_dt = _utc_now()
+            # 夾住結束時間使 cmd_finished >= cmd_started 恆成立，避免系統壁鐘微小回撥違反單調性合約。
+            if finished_dt < started_dt:
+                finished_dt = started_dt + timedelta(microseconds=1)
+            cmd_finished = _fmt_utc(finished_dt)
+
             if drv.returncode != 0 or not out_path.is_file():
                 raise RuntimeError(f"cdp_driver_failed:{drv.returncode}:{drv.stderr[:300]}")
 
@@ -239,14 +428,13 @@ def observe_ui_journey(
                 },
                 "artifacts": artifacts,
             }
-    finally:
-        # 強制終止並回收無頭 Chrome 子程序與本機 HTTP 伺服器，防止殘留背景程序。
-        if chrome_proc is not None and chrome_proc.poll() is None:
-            chrome_proc.terminate()
-            try:
-                chrome_proc.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                chrome_proc.kill()
-                chrome_proc.wait(timeout=3)
-        httpd.shutdown()
-        httpd.server_close()
+        finally:
+            _terminate_chrome_process_group(chrome_proc)
+            if chrome_err_file is not None:
+                try:
+                    chrome_err_file.close()
+                except OSError:
+                    pass
+            httpd.shutdown()
+            httpd.server_close()
+            srv_thread.join(timeout=3)

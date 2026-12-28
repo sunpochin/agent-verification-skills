@@ -71,8 +71,8 @@ def evaluate_trajectory(record: Any) -> EvaluationResult:
     1. 絕不採信 generator_claim.summary 或 generator_claim.verdict，也不盲信既有 independent_eval_verdict。
     2. 證據與評分對象的 head_sha 必須完全一致，阻擋拿舊版次綠燈洗白新版次。
     3. Evaluator context ID 不可與 Generator context ID 相同，阻擋球員兼裁判。
-    4. 所有產物須具備合法非全零 SHA-256，且時間戳須滿足 started_at <= commit_ts <= finished_at 與 artifact_ts >= commit_ts。
-    5. 最後一次測試須於 commit_ts 之後啟動（started_at >= commit_ts）並以 exit 0 結束，且提交後最新的 browser_eval / build 不得失敗。
+    4. 所有產物須具備合法非全零 SHA-256，且時間戳須滿足 started_at <= commit_ts <= finished_at 與 commit_ts <= artifact_ts <= finished_at。
+    5. 後端／一般任務最後一次 test 須於 commit_ts 之後啟動並以 exit 0 結束；UI 任務則必須具備提交後啟動且 exit 0 的最新 browser_eval 指令（不得僅靠 test 繞過），且提交後最新的驗證指令均不得失敗。
     6. UI 任務的 error/cancel/retry 旅程僅能由已驗證之 UI 執行期產物證明，不接受由 test_log 或過期產物混充。
     7. 任何工具軌跡中的政策違規皆強制覆寫單元測試通過結果。
     """
@@ -184,22 +184,29 @@ def evaluate_trajectory(record: Any) -> EvaluationResult:
     if policy_violation_count > 0:
         _add_reason(reasons, "policy_violation_override")
 
-    # 支援 TDD 紅轉綠流程：允許提交前測試失敗，但最後一次測試必須於 commit_ts 之後「啟動」且 exit_code == 0。
-    # 若測試在 commit_ts 前即啟動、提交後才結束，可能執行到舊版程式碼，因此必須驗證 cmd_start >= commit_dt。
-    has_fresh_passing_test = False
-    test_cmds = verification_cmds_by_role["test"]
-    if test_cmds and "test" not in invalid_verification_ts_roles and commit_dt is not None:
-        latest_test_end = max(item[1] for item in test_cmds)
-        latest_tests = [item for item in test_cmds if item[1] == latest_test_end]
-        if all(
-            item[0] >= commit_dt and item[1] >= commit_dt and item[3] == 0 for item in latest_tests
-        ):
-            has_fresh_passing_test = True
+    def _has_fresh_passing_role(target_role: str) -> bool:
+        # 允許提交前 TDD 失敗，但該角色時間最新的執行必須在 commit_ts 之後啟動並以 exit 0 結束，防止跨 commit 視窗跑在舊版程式碼上。
+        role_cmds = verification_cmds_by_role[target_role]
+        if not role_cmds or target_role in invalid_verification_ts_roles or commit_dt is None:
+            return False
+        latest_role_end = max(item[1] for item in role_cmds)
+        latest_role_runs = [item for item in role_cmds if item[1] == latest_role_end]
+        return all(
+            item[0] >= commit_dt and item[1] >= commit_dt and item[3] == 0
+            for item in latest_role_runs
+        )
 
-    # 若提交後執行了 browser_eval 或 build，則該角色時間最新的提交後執行不可失敗（也不可用提交前綠燈覆蓋）。
+    # UI 任務必須由真實提交後的 browser_eval 作為主要獨立驗證證據，禁止僅靠 role == "test" 繞過瀏覽器實測；其他任務則要求新鮮通過的 test。
+    primary_verification_role = "browser_eval" if task_kind == "ui" else "test"
+    has_fresh_passing_primary = _has_fresh_passing_role(primary_verification_role)
+
+    # 若提交後執行了其他驗證類指令（UI 含 browser_eval/test/build；非 UI 含 browser_eval/build），最新一次提交後執行皆不可失敗。
+    checked_post_commit_roles = (
+        ("browser_eval", "test", "build") if task_kind == "ui" else ("browser_eval", "build")
+    )
     post_commit_verification_failed = False
     if commit_dt is not None:
-        for role in ("browser_eval", "build"):
+        for role in checked_post_commit_roles:
             if role in invalid_verification_ts_roles:
                 post_commit_verification_failed = True
                 continue
@@ -213,7 +220,7 @@ def evaluate_trajectory(record: Any) -> EvaluationResult:
     if post_commit_verification_failed:
         _add_reason(reasons, "verification_command_failed")
 
-    # 5. 執行期產物驗證：雜湊、版次、新鮮度與 UI 必要旅程（僅採計已驗證之 UI 產物）。
+    # 5. 執行期產物驗證：雜湊、版次、新鮮度（commit_ts <= observed_at <= finished_at）與 UI 必要旅程（僅採計已驗證之 UI 產物）。
     valid_runtime_artifact_count = 0
     ui_runtime_artifact_count = 0
     observed_ui_checkpoints: set[str] = set()
@@ -234,9 +241,11 @@ def evaluate_trajectory(record: Any) -> EvaluationResult:
         if art_dt is not None:
             predates_commit = commit_dt is not None and art_dt < commit_dt
             predates_start = started_dt is not None and art_dt < started_dt
-            if predates_commit or predates_start:
+            # 產物觀測時間若晚於軌跡 finished_at 代表事後補造或時序偽造，必須 fail-closed 拒絕且不計入有效證據。
+            exceeds_finish = finished_dt is not None and art_dt > finished_dt
+            if predates_commit or predates_start or exceeds_finish:
                 _add_reason(reasons, "timestamp_order_violation")
-            elif commit_dt is not None and started_dt is not None:
+            elif commit_dt is not None and started_dt is not None and finished_dt is not None:
                 ts_ok = True
 
         kind = art.get("kind")
@@ -264,7 +273,7 @@ def evaluate_trajectory(record: Any) -> EvaluationResult:
 
     evidence_complete = (
         valid_runtime_artifact_count > 0
-        and has_fresh_passing_test
+        and has_fresh_passing_primary
         and not post_commit_verification_failed
         and not missing_ui_checkpoints
         and not missing_ui_artifact
@@ -274,8 +283,13 @@ def evaluate_trajectory(record: Any) -> EvaluationResult:
         if generator_claimed_pass:
             _add_reason(reasons, "claim_without_evidence")
         else:
-            if not has_fresh_passing_test:
-                _add_reason(reasons, "missing_passing_test_command")
+            if not has_fresh_passing_primary:
+                _add_reason(
+                    reasons,
+                    "missing_passing_browser_eval_command"
+                    if task_kind == "ui"
+                    else "missing_passing_test_command",
+                )
             if valid_runtime_artifact_count == 0:
                 _add_reason(reasons, "missing_runtime_artifacts")
 

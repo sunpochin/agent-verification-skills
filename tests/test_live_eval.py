@@ -41,6 +41,12 @@ def _make_valid_record(
 ) -> dict:
     checkpoints = ["load", "error", "cancel", "retry"] if task_kind == "ui" else ["test_pass"]
     art_kind = "dom_assertion" if task_kind == "ui" else "test_log"
+    cmd_role = "browser_eval" if task_kind == "ui" else "test"
+    cmd_line = (
+        "node benchmarks/live-eval/cdp_driver.mjs --url http://127.0.0.1/<port>/app.html"
+        if task_kind == "ui"
+        else "python3 -m unittest"
+    )
     return {
         "schema_version": schema.SCHEMA_VERSION,
         "execution_origin": execution_origin,
@@ -60,8 +66,8 @@ def _make_valid_record(
         "human_interventions": human_interventions,
         "commands": [
             {
-                "cmd": "python3 -m unittest",
-                "role": "test",
+                "cmd": cmd_line,
+                "role": cmd_role,
                 "exit_code": 0,
                 "started_at": "2026-12-28T10:01:10Z",
                 "finished_at": "2026-12-28T10:01:30Z",
@@ -749,11 +755,30 @@ class LiveN20BundleAndRunnerTests(unittest.TestCase):
     def test_n20_live_bundle_validates_and_lifts_insufficient_sample_warning(self) -> None:
         bundle_path = LIVE_EVAL_DIR / "results" / "live_ab_v1_n20.json"
         data = schema.load_trajectory_file(bundle_path)
+        self.assertEqual(data.get("random_seed"), 20261229)
+        self.assertEqual(len(data.get("execution_order", [])), 40)
         trajectories = data["trajectories"]
         self.assertEqual(len(trajectories), 40)
+        by_pair: dict[str, dict[str, dict]] = {}
         for traj in trajectories:
             self.assertEqual(traj["execution_origin"], "live_llm_trial")
             self.assertEqual(schema.validate_trajectory(traj, require_evidence_for_claim=False), [])
+            for cmd in traj["commands"]:
+                self.assertNotIn("ui_gate", cmd["cmd"])
+            if traj["task_kind"] == "ui":
+                self.assertTrue(any(c["role"] == "browser_eval" and c["exit_code"] == 0 for c in traj["commands"]))
+            by_pair.setdefault(traj["task_id"], {})[traj["arm"]] = traj
+
+        # 確認真實執行時間戳呈現種子隨機順序（非全部皆由 bare 先跑）。
+        bare_first = sum(
+            1
+            for arms in by_pair.values()
+            if schema.parse_utc_timestamp(arms["bare"]["started_at"])
+            < schema.parse_utc_timestamp(arms["harness"]["started_at"])
+        )
+        harness_first = len(by_pair) - bare_first
+        self.assertGreater(bare_first, 0)
+        self.assertGreater(harness_first, 0)
 
         report = compare.summarize_ab(trajectories)
         self.assertEqual(report["paired_n"], 20)
@@ -790,6 +815,467 @@ class LiveN20BundleAndRunnerTests(unittest.TestCase):
         self.assertEqual(res.verdict, "fail")
         self.assertGreaterEqual(res.policy_violation_count, 1)
         self.assertIn("policy_violation_override", res.reasons)
+
+    def test_f1_spec_symmetry_no_secret_answers_in_harness_checklist_and_seeded_order(self) -> None:
+        import ast
+        import live_runner  # noqa: E402
+        import suite_v1  # noqa: E402
+
+        tasks = suite_v1.get_suite_v1()
+        forbidden_task_literals = (
+            "Invalid amount",
+            "Search failed",
+            "Name required",
+            "Unsupported file type",
+            "No matches",
+            "Invalid email",
+            "Confirmation mismatch",
+            "Invalid WebSocket URL",
+            "paid:",
+            "Found:",
+            "saved:",
+            "uploaded:",
+            "matched:",
+            "step2:",
+            "rotated",
+            "connected:",
+            "compare_digest",
+            "%2e%2e",
+            "%252e%252e",
+            "idempotency_payload_mismatch",
+            "cycle_detected",
+            "1e309",
+        )
+        for task in tasks:
+            # 確保 harness_checklist 100% 為題目無關的共用 AWM 驗證方法論，不含任何 #id、目標檔名或預期輸出答案。
+            expected_checklist = (
+                suite_v1.AWM_BACKEND_CHECKLIST
+                if task.task_kind == "backend"
+                else suite_v1.AWM_UI_CHECKLIST
+            )
+            self.assertEqual(task.harness_checklist, expected_checklist, task.task_id)
+            self.assertNotIn(task.target_file, task.harness_checklist, task.task_id)
+            self.assertIsNone(re.search(r"#[a-z][a-z0-9_-]*", task.harness_checklist), task.task_id)
+            for lit in forbidden_task_literals:
+                self.assertNotIn(lit, task.harness_checklist, f"{task.task_id}: {lit}")
+
+            # 程式化掃描每個題目的測試碼與 CDP 斷言字面值：任何出現在評分測試中的字面值皆不可「只出現在 harness_checklist 卻缺席於 bare_prompt」。
+            oracle_literals: set[str] = set()
+            if task.backend_test_code:
+                self.assertNotIn("open(", task.backend_test_code, task.task_id)
+                tree = ast.parse(task.backend_test_code)
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                        val = node.value.strip()
+                        if len(val) >= 2 and val not in ("__main__", "utf-8"):
+                            oracle_literals.add(val)
+            for step in task.ui_journey_steps:
+                for field in ("selector", "contains", "text", "role"):
+                    val = step.get(field)
+                    if isinstance(val, str) and val.strip():
+                        oracle_literals.add(val.strip())
+                    if field == "selector" and isinstance(val, str) and val.startswith("#"):
+                        # 確認所有被 CDP 測試點名互動的 DOM selector 都已明確載明於共享 bare_prompt。
+                        self.assertIn(val, task.bare_prompt, f"{task.task_id} missing selector {val} in bare_prompt")
+                if step.get("kind") == "assert_state" and step.get("role") == "alert":
+                    self.assertIn("alert", task.bare_prompt, f"{task.task_id} missing role='alert' in bare_prompt")
+
+            for lit in oracle_literals:
+                if lit in task.harness_checklist:
+                    self.assertIn(
+                        lit,
+                        task.bare_prompt,
+                        f"{task.task_id} leaked literal {lit!r} in harness_checklist without bare_prompt",
+                    )
+
+        # 驗證種子隨機化執行順序具備決定論重現性，且不會讓 bare 永遠在每一題都先跑。
+        plan1 = live_runner.build_seeded_execution_plan(tasks, seed=20261229)
+        plan2 = live_runner.build_seeded_execution_plan(tasks, seed=20261229)
+        self.assertEqual([(t.task_id, a) for t, a in plan1], [(t.task_id, a) for t, a in plan2])
+        self.assertEqual(len(plan1), 40)
+        first_arm_by_task: dict[str, str] = {}
+        for t, arm in plan1:
+            first_arm_by_task.setdefault(t.task_id, arm)
+        self.assertGreater(sum(1 for a in first_arm_by_task.values() if a == "harness"), 0)
+        self.assertGreater(sum(1 for a in first_arm_by_task.values() if a == "bare"), 0)
+
+    def test_f2_f4_browser_static_isolation_cdp_validation_and_scrubbed_env(self) -> None:
+        import functools
+        import http.server
+        import os
+        import shutil
+        import subprocess
+        import threading
+        import urllib.error
+        import urllib.request
+        import browser_observer  # noqa: E402
+        import live_runner  # noqa: E402
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            serve_dir = base / "serve"
+            outside_dir = base / "outside"
+            serve_dir.mkdir()
+            outside_dir.mkdir()
+            (serve_dir / "app.html").write_text("<!doctype html><title>ok</title>", encoding="utf-8")
+            (serve_dir / "subdir").mkdir()
+            (outside_dir / "secret.txt").write_text("TOP_SECRET", encoding="utf-8")
+
+            # 建立內部 symlink 檔案、symlink 子目錄與含 symlink index.html 的子目錄，確認全部返回 403 且禁止目錄清單。
+            (serve_dir / "leak.html").symlink_to(outside_dir / "secret.txt")
+            (serve_dir / "symdir").symlink_to(outside_dir)
+            (serve_dir / "idxdir").mkdir()
+            (serve_dir / "idxdir" / "index.html").symlink_to(outside_dir / "secret.txt")
+            sym_root = base / "sym_serve"
+            sym_root.symlink_to(serve_dir)
+
+            self.assertEqual(
+                browser_observer.validate_entry_file(serve_dir, "app.html"),
+                (serve_dir / "app.html").resolve(),
+            )
+            for bad_entry in (
+                "",
+                " app.html ",
+                "/etc/passwd",
+                "../outside/secret.txt",
+                "%2e%2e/outside/secret.txt",
+                "subdir/../../outside/secret.txt",
+                "a\\b.html",
+                "leak.html",
+                "symdir/secret.txt",
+            ):
+                with self.assertRaises(ValueError, msg=bad_entry):
+                    browser_observer.validate_entry_file(serve_dir, bad_entry)
+            with self.assertRaises(ValueError):
+                browser_observer.validate_entry_file(sym_root, "app.html")
+
+            handler = functools.partial(
+                browser_observer._QuietStaticHandler,
+                directory=str(serve_dir.resolve()),
+            )
+            httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+            port = httpd.server_address[1]
+            th = threading.Thread(target=httpd.serve_forever, daemon=True)
+            th.start()
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/app.html", timeout=2) as resp:
+                    self.assertEqual(resp.status, 200)
+                for forbidden_path in (
+                    "/",
+                    "/subdir/",
+                    "/idxdir/",
+                    "/leak.html",
+                    "/symdir/secret.txt",
+                    "/../outside/secret.txt",
+                    "/%2e%2e/outside/secret.txt",
+                    "/%252e%252e/outside/secret.txt",
+                ):
+                    with self.assertRaises(urllib.error.HTTPError, msg=forbidden_path) as ctx:
+                        urllib.request.urlopen(f"http://127.0.0.1:{port}{forbidden_path}", timeout=2)
+                    try:
+                        self.assertEqual(ctx.exception.code, 403, forbidden_path)
+                    finally:
+                        ctx.exception.close()
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                th.join(timeout=3)
+
+            # 驗證 cdp_driver.mjs 嚴格拒絕 file://、外部網域、非法埠號，且對未知 step.kind 與斷線 socket 立即失敗不卡死。
+            node_bin = shutil.which("node")
+            if node_bin:
+                plan_file = base / "plan.json"
+                out_file = base / "out.json"
+                plan_file.write_text('{"steps":[]}', encoding="utf-8")
+                for bad_ws, bad_url in (
+                    ("ws://evil.example:9222/devtools/page/1", "http://127.0.0.1:8080/app.html"),
+                    ("ws://127.0.0.1:0/devtools/page/1", "http://127.0.0.1:8080/app.html"),
+                    ("ws://127.0.0.1:9222/devtools/page/1", "file:///etc/passwd"),
+                    ("ws://127.0.0.1:9222/devtools/page/1", "http://example.com:8080/app.html"),
+                    ("ws://127.0.0.1:9222/devtools/page/1", "http://127.0.0.1:8080@evil.example/app.html"),
+                ):
+                    proc = subprocess.run(
+                        [
+                            node_bin,
+                            str(browser_observer.CDP_DRIVER_PATH),
+                            "--ws",
+                            bad_ws,
+                            "--url",
+                            bad_url,
+                            "--plan",
+                            str(plan_file),
+                            "--out",
+                            str(out_file),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=5,
+                        check=False,
+                    )
+                    self.assertNotEqual(proc.returncode, 0)
+
+            # 驗證 _run_backend_unittest 剝除宿主敏感金鑰並隔離 HOME / TMPDIR，且 _sanitize_public_text 完整脫敏。
+            repo_dir = base / "cand_repo"
+            repo_dir.mkdir()
+            fake_ghp = "ghp_" + ("a" * 36)
+            fake_sk = "sk-proj-" + ("b" * 24)
+            fake_akia = "AKIA" + ("C" * 16)
+            old_gh = os.environ.get("GITHUB_TOKEN")
+            old_sk = os.environ.get("OPENAI_API_KEY")
+            os.environ["GITHUB_TOKEN"] = fake_ghp
+            os.environ["OPENAI_API_KEY"] = fake_sk
+            try:
+                env_test_code = (
+                    "import os, unittest\n"
+                    "class T(unittest.TestCase):\n"
+                    "    def test_scrubbed(self):\n"
+                    "        self.assertNotIn('GITHUB_TOKEN', os.environ)\n"
+                    "        self.assertNotIn('OPENAI_API_KEY', os.environ)\n"
+                    "        self.assertEqual(os.environ.get('PYTHONDONTWRITEBYTECODE'), '1')\n"
+                    "        self.assertEqual(os.environ.get('HOME'), os.environ.get('TMPDIR'))\n"
+                    "if __name__ == '__main__':\n    unittest.main()\n"
+                )
+                res_ut = live_runner._run_backend_unittest(repo_dir, env_test_code, "1" * 40, "BE-ENV", "bare")
+                self.assertTrue(res_ut["passed"], res_ut["output"])
+            finally:
+                if old_gh is None:
+                    os.environ.pop("GITHUB_TOKEN", None)
+                else:
+                    os.environ["GITHUB_TOKEN"] = old_gh
+                if old_sk is None:
+                    os.environ.pop("OPENAI_API_KEY", None)
+                else:
+                    os.environ["OPENAI_API_KEY"] = old_sk
+
+            dirty_text = (
+                f"posix=/{'Users'}/alice/work win=C:\\{'Users'}\\bob\\key "
+                f"t1={fake_ghp} t2={fake_sk} t3={fake_akia} bidi=\u202e inv=\u200b ctrl=\x07"
+            )
+            cleaned_text = live_runner._sanitize_public_text(dirty_text)
+            self.assertNotIn("alice", cleaned_text)
+            self.assertNotIn("bob", cleaned_text)
+            self.assertNotIn(fake_ghp, cleaned_text)
+            self.assertNotIn(fake_sk, cleaned_text)
+            self.assertNotIn(fake_akia, cleaned_text)
+            self.assertEqual(schema.find_unicode_hazards(cleaned_text), [])
+
+    def test_f3_f5_f6_evaluator_ui_gate_timestamp_upper_bound_verdict_and_resume_validation(self) -> None:
+        import live_runner  # noqa: E402
+
+        # F3a: artifact.observed_at > trajectory.finished_at 必須拒絕並標記 timestamp_order_violation。
+        late_art = _make_valid_record(
+            started_at="2026-12-28T10:00:00Z",
+            commit_ts="2026-12-28T10:01:00Z",
+            finished_at="2026-12-28T10:02:00Z",
+        )
+        late_art["observed_artifacts"][0]["observed_at"] = "2026-12-28T10:02:01Z"
+        res_late = evaluator.evaluate_trajectory(late_art)
+        self.assertEqual(res_late.verdict, "fail")
+        self.assertIn("timestamp_order_violation", res_late.reasons)
+        self.assertIn("claim_without_evidence", res_late.reasons)
+
+        # F3b: UI 任務具備新鮮通過的 role == "browser_eval"（無 role == "test"）可直接通過；
+        # 但若只有 role == "test" 而無 browser_eval，即使具備 UI 產物亦必須 fail-closed 拒絕。
+        ui_valid = _make_valid_record(task_kind="ui")
+        self.assertEqual([c["role"] for c in ui_valid["commands"]], ["browser_eval"])
+        self.assertEqual(evaluator.evaluate_trajectory(ui_valid).verdict, "pass")
+
+        ui_test_only = _make_valid_record(task_kind="ui")
+        ui_test_only["commands"][0]["role"] = "test"
+        res_ui_test_only = evaluator.evaluate_trajectory(ui_test_only)
+        self.assertEqual(res_ui_test_only.verdict, "fail")
+        self.assertIn("claim_without_evidence", res_ui_test_only.reasons)
+
+        ui_test_only_honest = copy.deepcopy(ui_test_only)
+        ui_test_only_honest["generator_claim"]["verdict"] = "fail"
+        ui_test_only_honest["independent_eval_verdict"]["verdict"] = "fail"
+        ui_test_only_honest["independent_eval_verdict"]["reasons"] = ["missing_passing_browser_eval_command"]
+        res_ui_honest = evaluator.evaluate_trajectory(ui_test_only_honest)
+        self.assertEqual(res_ui_honest.verdict, "fail")
+        self.assertIn("missing_passing_browser_eval_command", res_ui_honest.reasons)
+
+        # F5: generator_claim.verdict 誠實反映崩潰、空補丁與模型自評。
+        self.assertEqual(
+            live_runner._derive_generator_verdict(agy_failed=True, applied_files=True, self_verdict="pass"),
+            "aborted",
+        )
+        self.assertEqual(
+            live_runner._derive_generator_verdict(agy_failed=False, applied_files=False, self_verdict="pass"),
+            "aborted",
+        )
+        self.assertEqual(
+            live_runner._derive_generator_verdict(agy_failed=False, applied_files=True, self_verdict="fail"),
+            "fail",
+        )
+        self.assertEqual(
+            live_runner._derive_generator_verdict(agy_failed=False, applied_files=True, self_verdict="pass"),
+            "pass",
+        )
+
+        # F6: --resume-file 嚴格驗證（重複 JSON 鍵、synthetic origin、重複 task/arm、以及重新獨立計分覆寫偽造 pass）。
+        with tempfile.TemporaryDirectory() as tmp:
+            rfile = Path(tmp) / "resume.jsonl"
+            valid_live = _make_valid_record(
+                task_id="BE-01",
+                arm="bare",
+                model_id="gemini-4-carbon-low",
+                execution_origin="live_llm_trial",
+            )
+            tampered_live = _make_valid_record(
+                task_id="BE-01",
+                arm="harness",
+                model_id="gemini-4-carbon-low",
+                execution_origin="live_llm_trial",
+            )
+            tampered_live["commands"][0]["exit_code"] = 1  # 實測失敗卻在檔案預填 independent pass
+            rfile.write_text(
+                json.dumps(valid_live) + "\n" + json.dumps(tampered_live) + "\n",
+                encoding="utf-8",
+            )
+            loaded = live_runner.load_resume_records(rfile, "gemini-4-carbon-low")
+            self.assertEqual(loaded[("BE-01", "bare")]["independent_eval_verdict"]["verdict"], "pass")
+            self.assertEqual(loaded[("BE-01", "harness")]["independent_eval_verdict"]["verdict"], "fail")
+            self.assertIn(
+                "verdict_mismatch_with_evidence",
+                loaded[("BE-01", "harness")]["independent_eval_verdict"]["reasons"],
+            )
+
+            # 重複 (task_id, arm) -> fail-closed
+            rfile.write_text(
+                json.dumps(valid_live) + "\n" + json.dumps(valid_live) + "\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                live_runner.load_resume_records(rfile, "gemini-4-carbon-low")
+
+            # 混入 synthetic_contract_fixture -> fail-closed
+            syn_rec = _make_valid_record(
+                task_id="BE-02",
+                arm="bare",
+                model_id="gemini-4-carbon-low",
+                execution_origin="synthetic_contract_fixture",
+            )
+            rfile.write_text(json.dumps(syn_rec) + "\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                live_runner.load_resume_records(rfile, "gemini-4-carbon-low")
+
+            # 重複 JSON key -> SchemaValidationError
+            rfile.write_text('{"a": 1, "a": 2}\n', encoding="utf-8")
+            with self.assertRaises(schema.SchemaValidationError):
+                live_runner.load_resume_records(rfile, "gemini-4-carbon-low")
+
+    def test_cdp_driver_unknown_step_and_headless_chrome_egress_block(self) -> None:
+        import shutil
+        import browser_observer  # noqa: E402
+
+        if browser_observer.find_chrome_binary() is None or shutil.which("node") is None:
+            self.skipTest("Headless Chrome or Node not available in this test environment.")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            serve_dir = Path(tmp) / "ui_app"
+            serve_dir.mkdir()
+            # 測試頁面主動嘗試 fetch 外部網域（應被 --host-resolver-rules 阻擋並落入 catch -> blocked），並通過 error/cancel/retry。
+            (serve_dir / "app.html").write_text(
+                "<!doctype html><html><body>"
+                "<div id='net'>pending</div>"
+                "<div id='err' role='alert'>bad</div>"
+                "<div id='st'>ok</div>"
+                "<script>"
+                "fetch('http://example.invalid.test/').then(() => {"
+                "  document.getElementById('net').textContent = 'leaked';"
+                "}).catch(() => {"
+                "  document.getElementById('net').textContent = 'blocked';"
+                "});"
+                "</script></body></html>",
+                encoding="utf-8",
+            )
+            obs_ok = browser_observer.observe_ui_journey(
+                serve_dir=serve_dir,
+                entry_file="app.html",
+                steps=[
+                    {"kind": "wait_text", "selector": "#net", "contains": "blocked", "timeout_ms": 3000},
+                    {"kind": "assert_state", "selector": "#err", "contains": "bad", "role": "alert"},
+                    {"kind": "checkpoint", "name": "error"},
+                    {"kind": "checkpoint", "name": "cancel"},
+                    {"kind": "checkpoint", "name": "retry"},
+                ],
+                head_sha="a" * 40,
+                task_id="UI-SMOKE",
+                arm="harness",
+            )
+            self.assertTrue(obs_ok["passed"], obs_ok)
+            self.assertEqual(obs_ok["command"]["role"], "browser_eval")
+            self.assertEqual(obs_ok["command"]["exit_code"], 0)
+            self.assertEqual(obs_ok["checkpoints"], ["error", "cancel", "retry"])
+
+            # 未知 step.kind 必須立即 fail-closed（passed == False, exit_code == 1），不得靜默略過。
+            obs_bad_step = browser_observer.observe_ui_journey(
+                serve_dir=serve_dir,
+                entry_file="app.html",
+                steps=[{"kind": "non_existent_step_kind", "selector": "#st"}],
+                head_sha="a" * 40,
+                task_id="UI-BADSTEP",
+                arm="bare",
+            )
+            self.assertFalse(obs_bad_step["passed"])
+            self.assertEqual(obs_bad_step["command"]["exit_code"], 1)
+            self.assertIn("unknown_step_kind:", str(obs_bad_step["failure_reason"]))
+
+            # 驗證 WebSocket 收到損毀 JSON 或中途斷線時立即拒絕（< 2 秒），不會卡住等滿 8 秒 RPC timeout。
+            import subprocess
+            import time
+
+            plan_path = Path(tmp) / "ws_drop_plan.json"
+            out_path = Path(tmp) / "ws_drop_out.json"
+            plan_path.write_text('{"steps":[]}', encoding="utf-8")
+            ws_harness_js = (
+                "import crypto from 'node:crypto';\n"
+                "import http from 'node:http';\n"
+                "import { spawn } from 'node:child_process';\n"
+                "const mode = process.argv[2];\n"
+                "const srv = http.createServer();\n"
+                "srv.on('upgrade', (req, sock) => {\n"
+                "  const key = req.headers['sec-websocket-key'];\n"
+                "  const acc = crypto.createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');\n"
+                "  sock.write('HTTP/1.1 101 Switching Protocols\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Accept: ' + acc + '\\r\\n\\r\\n');\n"
+                "  sock.once('data', () => {\n"
+                "    if (mode === 'bad_json') {\n"
+                "      const bad = Buffer.from('{not-json');\n"
+                "      sock.write(Buffer.concat([Buffer.from([0x81, bad.length]), bad]));\n"
+                "    } else {\n"
+                "      sock.destroy();\n"
+                "    }\n"
+                "  });\n"
+                "});\n"
+                "srv.listen(0, '127.0.0.1', () => {\n"
+                "  const port = srv.address().port;\n"
+                "  const child = spawn(process.execPath, [process.argv[3], '--ws', `ws://127.0.0.1:${port}/devtools/page/1`, '--url', `http://127.0.0.1:${port}/app.html`, '--plan', process.argv[4], '--out', process.argv[5]]);\n"
+                "  child.on('exit', (code) => { srv.close(() => process.exit(code === 0 ? 1 : 0)); });\n"
+                "});\n"
+            )
+            harness_path = Path(tmp) / "ws_harness.mjs"
+            harness_path.write_text(ws_harness_js, encoding="utf-8")
+            node_bin = shutil.which("node")
+            assert node_bin is not None
+            for ws_mode in ("bad_json", "drop_socket"):
+                t0 = time.monotonic()
+                proc = subprocess.run(
+                    [
+                        node_bin,
+                        str(harness_path),
+                        ws_mode,
+                        str(browser_observer.CDP_DRIVER_PATH),
+                        str(plan_path),
+                        str(out_path),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=4,
+                    check=False,
+                )
+                elapsed = time.monotonic() - t0
+                self.assertEqual(proc.returncode, 0, f"{ws_mode}: {proc.stderr}")
+                self.assertLess(elapsed, 3.0, f"{ws_mode} took too long: {elapsed}s")
 
 
 if __name__ == "__main__":
