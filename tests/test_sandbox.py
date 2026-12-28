@@ -844,8 +844,8 @@ class LiveKernelSandboxTests(unittest.TestCase):
         self.assertTrue(probes["deny_nested_readonly_and_ancestor_rename"]["passed"])
 
     @unittest.skipUnless(
-        detect_landlock_abi() is not None,
-        "Linux Landlock live kernel probes require Linux kernel with Landlock enabled",
+        (detect_landlock_abi() or 0) >= 4,
+        "Linux Landlock live kernel probes require Linux kernel with Landlock ABI >= 4",
     )
     def test_live_linux_landlock_kernel_enforcement(self):
         report = run_live_probes(runtime="landlock")
@@ -1081,6 +1081,93 @@ class CodeRabbitSandboxHardeningTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(proc.returncode, 1)
+
+    def test_classifier_find_exec_delegation_and_versioned_inline_runners(self):
+        # find -exec / -execdir 委派 sh -c 或包裝命令須與直接執行一樣被阻擋
+        for find_cmd in (
+            "find . -exec sh -c 'rm -rf \"$1\"' _ {} +",
+            "find . -execdir env sh -c 'rm -rf \"$1\"' _ {} +",
+            "find . -exec sudo rm -rf {} ;",
+        ):
+            with self.subTest(find_cmd=find_cmd):
+                self.assertFalse(classify_command(find_cmd).allowed)
+
+        # 正常的唯讀 find -exec 仍應放行
+        self.assertTrue(classify_command("find . -name '*.py' -exec echo {} ;").allowed)
+
+        # 含版本號 Python 與多形式 inline code 旗標須正確攔截
+        for inline_cmd in (
+            "python3.11 -c \"import shutil; shutil.rmtree('x')\"",
+            "python3 -Bc \"import shutil; shutil.rmtree('x')\"",
+            "node -p \"require('fs').rmSync('x',{recursive:true})\"",
+            "node --eval=\"require('fs').rmSync('x',{recursive:true})\"",
+        ):
+            with self.subTest(inline_cmd=inline_cmd):
+                self.assertFalse(classify_command(inline_cmd).allowed)
+
+    def test_live_probe_rejects_signal_enoent_abi_v3_and_zero_executed(self):
+        from unittest import mock
+        from tools.sandbox import live_probe
+
+        # 1. bwrap 缺少 /bin/cat (returncode=127) 或訊號終止不可誤判為通過
+        def fake_bwrap_run(cmd, **kwargs):
+            cmd_str = " ".join(cmd)
+            if "BWRAP_READY" in cmd_str:
+                return subprocess.CompletedProcess(cmd, 0, stdout="BWRAP_READY\n", stderr="")
+            if "/bin/cat" in cmd_str:
+                return subprocess.CompletedProcess(cmd, 127, stdout="", stderr="/bin/cat: not found")
+            if "SYNTHETIC_SECRET_TOKEN" in cmd_str:
+                return subprocess.CompletedProcess(cmd, 0, stdout="CLEAN\n", stderr="")
+            if "rw_ok.txt" in cmd_str:
+                return subprocess.CompletedProcess(cmd, 0, stdout="written\n", stderr="")
+            return subprocess.CompletedProcess(cmd, -9, stdout="", stderr="")
+
+        with (
+            tempfile.TemporaryDirectory() as td,
+            mock.patch.object(live_probe.sys, "platform", "linux"),
+            mock.patch.object(live_probe.shutil, "which", return_value="/usr/bin/bwrap"),
+            mock.patch.object(
+                live_probe,
+                "load_policy",
+                side_effect=lambda cfg, check_symlinks=True: load_policy(cfg, check_symlinks=False),
+            ),
+            mock.patch.object(live_probe.subprocess, "run", side_effect=fake_bwrap_run),
+        ):
+            bwrap_rep = live_probe._run_bwrap_probes(base_dir=str(Path(td).resolve()))
+            self.assertFalse(bwrap_rep["ok"])
+
+        # 2. Landlock ABI v3 (< 4) 須回傳結構化 environment_blocked（不可拋出未捕獲 ValueError）
+        with mock.patch.object(live_probe, "detect_landlock_abi", return_value=3):
+            ll_v3 = live_probe._run_landlock_probes()
+            self.assertEqual(ll_v3["status"], "environment_blocked")
+            self.assertFalse(ll_v3["ok"])
+
+        # 3. 即使在 Landlock 收到 SIGKILL (-9) 也不可誤判為通過
+        with (
+            mock.patch.object(live_probe, "detect_landlock_abi", return_value=6),
+            mock.patch.object(
+                live_probe,
+                "run_under_landlock",
+                side_effect=[
+                    subprocess.CompletedProcess(["py"], 0, stdout="written\n", stderr=""),
+                    subprocess.CompletedProcess(["py"], -9, stdout="", stderr=""),
+                    subprocess.CompletedProcess(["py"], -9, stdout="", stderr=""),
+                    subprocess.CompletedProcess(["py"], -9, stdout="", stderr=""),
+                ],
+            ),
+        ):
+            ll_sig = live_probe._run_landlock_probes()
+            self.assertFalse(ll_sig["ok"])
+
+        # 4. runtime="all" 若所有執行期都略過 (executed_runtimes=0)，整體 ok 必須為 False
+        with (
+            mock.patch.object(live_probe, "_run_seatbelt_probes", return_value={"runtime": "seatbelt", "status": "skipped", "ok": True, "probes": []}),
+            mock.patch.object(live_probe, "_run_bwrap_probes", return_value={"runtime": "bwrap", "status": "skipped", "ok": True, "probes": []}),
+            mock.patch.object(live_probe, "_run_landlock_probes", return_value={"runtime": "landlock", "status": "skipped", "ok": True, "probes": []}),
+        ):
+            all_skip = live_probe.run_live_probes(runtime="all")
+            self.assertEqual(all_skip["executed_runtimes"], 0)
+            self.assertFalse(all_skip["ok"])
 
 
 if __name__ == "__main__":

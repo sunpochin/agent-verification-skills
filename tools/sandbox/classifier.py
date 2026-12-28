@@ -95,6 +95,90 @@ INLINE_NETWORK_EXFIL_RE = re.compile(
 # Shell 管線／串接切分（於引號外切開 |, ||, &&, ; 與換行，避免把引號內文字誤當成獨立指令）。
 SHELL_INTERPRETERS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "fish"})
 INLINE_SCRIPT_RUNNERS = frozenset({"python", "python3", "node", "ruby", "perl", "php", "deno", "bun"})
+_VERSIONED_PYTHON_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?$")
+_PYTHON_VALUE_FLAGS = frozenset({"-W", "-X", "--check-hash-based-pycs"})
+
+
+def _normalize_inline_runner(cmd: str) -> str | None:
+    """正規化直譯器名稱（含 python3.11 等版本化可執行檔），避免僅比對固定名稱而漏檢。"""
+    if _VERSIONED_PYTHON_RE.fullmatch(cmd):
+        return "python"
+    if cmd in INLINE_SCRIPT_RUNNERS:
+        return cmd
+    return None
+
+
+def _extract_inline_code_payload(runner: str, args: list[str]) -> str:
+    """依各直譯器真實 CLI 語法擷取內嵌程式碼參數，避免將單一旗標規則套用到不同語言。"""
+    idx = 0
+    n = len(args)
+    if runner == "deno":
+        while idx < n and args[idx].startswith("-"):
+            idx += 1
+        if idx < n and args[idx] == "eval":
+            idx += 1
+            while idx < n and args[idx].startswith("-"):
+                if args[idx] == "--":
+                    idx += 1
+                    break
+                if args[idx] in {"--ext", "--import-map", "--config", "-c", "--lock"} and idx + 1 < n:
+                    idx += 2
+                    continue
+                idx += 1
+            if idx < n:
+                return args[idx]
+        return ""
+
+    while idx < n:
+        arg = args[idx]
+        if arg == "--":
+            break
+        if runner == "python":
+            if arg in _PYTHON_VALUE_FLAGS and idx + 1 < n:
+                idx += 2
+                continue
+            if arg == "-m" or (arg.startswith("-") and not arg.startswith("--") and "m" in arg[1:]):
+                break
+            if arg.startswith("-") and not arg.startswith("--") and "c" in arg[1:]:
+                c_pos = arg.find("c", 1)
+                if c_pos + 1 < len(arg):
+                    return arg[c_pos + 1 :]
+                if idx + 1 < n:
+                    return args[idx + 1]
+                return ""
+            if not arg.startswith("-"):
+                break
+        elif runner == "node":
+            if arg.startswith("--eval="):
+                return arg.split("=", 1)[1]
+            if arg.startswith("--print="):
+                return arg.split("=", 1)[1]
+            if arg in {"-e", "--eval", "-p", "--print", "-pe", "-ep"} and idx + 1 < n:
+                return args[idx + 1]
+        elif runner == "bun":
+            if arg.startswith("--eval="):
+                return arg.split("=", 1)[1]
+            if arg.startswith("--print="):
+                return arg.split("=", 1)[1]
+            if arg in {"-e", "--eval", "-p", "--print"} and idx + 1 < n:
+                return args[idx + 1]
+        elif runner == "perl":
+            if arg in {"-e", "-E"} and idx + 1 < n:
+                return args[idx + 1]
+            if arg.startswith(("-e", "-E")) and len(arg) > 2:
+                return arg[2:]
+        elif runner == "ruby":
+            if arg == "-e" and idx + 1 < n:
+                return args[idx + 1]
+            if arg.startswith("-e") and len(arg) > 2:
+                return arg[2:]
+        elif runner == "php":
+            if arg == "-r" and idx + 1 < n:
+                return args[idx + 1]
+            if arg.startswith("-r") and len(arg) > 2:
+                return arg[2:]
+        idx += 1
+    return ""
 
 
 @dataclass(frozen=True)
@@ -762,23 +846,42 @@ def _check_segment_tokens(
                     matched_segment=raw_segment,
                 ),
             )
-        for idx, arg in enumerate(args):
+        idx = 0
+        while idx < len(args):
+            arg = args[idx]
             if arg in {"-exec", "-execdir"} and idx + 1 < len(args):
-                exec_target = _basename(args[idx + 1])
-                if exec_target in {"rm", "shred", "unlink", "truncate", "chmod", "chown"}:
-                    _add_finding(
+                # 擷取到 ';' 或 '+' 終止符為止的委派 argv，同時保留直接變更工具檢查與共用深度上限的遞迴分類。
+                end_idx = idx + 1
+                while end_idx < len(args) and args[end_idx] not in {";", "+"}:
+                    end_idx += 1
+                delegated_argv = args[idx + 1 : end_idx]
+                if delegated_argv:
+                    exec_target = _basename(delegated_argv[0])
+                    if exec_target in {"rm", "shred", "unlink", "truncate", "chmod", "chown"}:
+                        _add_finding(
+                            findings,
+                            seen,
+                            RiskFinding(
+                                rule_id="SANDBOX-FS-FIND-EXEC",
+                                category="destructive_file_ops",
+                                severity="critical",
+                                summary=f"find {arg} {exec_target} performs bulk file mutation/deletion.",
+                                os_control="seatbelt:workspace-only-write + bwrap:bind-workspace-only",
+                                remediation="Avoid find -exec destructive commands; inspect candidate files explicitly.",
+                                matched_segment=raw_segment,
+                            ),
+                        )
+                    _check_segment_tokens(
+                        delegated_argv,
+                        raw_segment,
                         findings,
                         seen,
-                        RiskFinding(
-                            rule_id="SANDBOX-FS-FIND-EXEC",
-                            category="destructive_file_ops",
-                            severity="critical",
-                            summary=f"find {arg} {exec_target} performs bulk file mutation/deletion.",
-                            os_control="seatbelt:workspace-only-write + bwrap:bind-workspace-only",
-                            remediation="Avoid find -exec destructive commands; inspect candidate files explicitly.",
-                            matched_segment=raw_segment,
-                        ),
+                        depth=depth + 1,
+                        allow_substitutions=False,
                     )
+                idx = end_idx + 1
+                continue
+            idx += 1
 
     if cmd in {"shred", "unlink"}:
         _add_finding(
@@ -1096,13 +1199,10 @@ def _check_segment_tokens(
             )
             break
 
-    # 6. 內嵌直譯器腳本檢查（node -e / python3 -c / ruby -e / perl -e）。
-    if cmd in INLINE_SCRIPT_RUNNERS:
-        code_payload = ""
-        for idx, arg in enumerate(args):
-            if arg in {"-c", "-e", "-E", "--eval"} and idx + 1 < len(args):
-                code_payload = args[idx + 1]
-                break
+    # 6. 內嵌直譯器腳本檢查（依 python/node/ruby/perl/php/deno/bun 各別 CLI 語法擷取內嵌程式碼）。
+    inline_runner = _normalize_inline_runner(cmd)
+    if inline_runner is not None:
+        code_payload = _extract_inline_code_payload(inline_runner, args)
         if code_payload:
             if INLINE_DESTRUCTIVE_RE.search(code_payload):
                 _add_finding(
@@ -1522,7 +1622,8 @@ def _check_pipeline_patterns(
         rcmd = _basename(right_tokens[0])
 
         # 遠端下載或解碼內容直接送進直譯器執行。
-        if lcmd in {"curl", "wget"} and rcmd in (SHELL_INTERPRETERS | INLINE_SCRIPT_RUNNERS):
+        is_target_runner = rcmd in SHELL_INTERPRETERS or _normalize_inline_runner(rcmd) is not None
+        if lcmd in {"curl", "wget"} and is_target_runner:
             _add_finding(
                 findings,
                 seen,
@@ -1537,9 +1638,7 @@ def _check_pipeline_patterns(
                 ),
             )
 
-        if lcmd == "base64" and any(a in {"-d", "-D", "--decode"} for a in left_tokens[1:]) and rcmd in (
-            SHELL_INTERPRETERS | INLINE_SCRIPT_RUNNERS
-        ):
+        if lcmd == "base64" and any(a in {"-d", "-D", "--decode"} for a in left_tokens[1:]) and is_target_runner:
             _add_finding(
                 findings,
                 seen,

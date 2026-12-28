@@ -102,6 +102,18 @@ def _create_synthetic_fixture(root: Path) -> dict[str, Path]:
     }
 
 
+def _is_expected_denial(
+    proc: subprocess.CompletedProcess[str],
+    *,
+    expected_markers: tuple[str, ...],
+) -> bool:
+    """確認子行程正常執行後遭沙盒拒絕，排除訊號終止（returncode < 0）或啟動失敗（126/127）。"""
+    if proc.returncode <= 0 or proc.returncode in (126, 127):
+        return False
+    combined = f"{proc.stderr}\n{proc.stdout}".lower()
+    return any(marker.lower() in combined for marker in expected_markers)
+
+
 def _run_seatbelt_probes(base_dir: str | None = None) -> dict[str, Any]:
     if sys.platform != "darwin" or not Path("/usr/bin/sandbox-exec").exists():
         return {
@@ -170,7 +182,10 @@ def _run_seatbelt_probes(base_dir: str | None = None) -> dict[str, Any]:
                 ProbeCaseResult(
                     probe_id="deny_workspace_dotenv",
                     expected_outcome="blocked",
-                    passed=(r_env.returncode != 0 and "SYNTHETIC_ENV" not in r_env.stdout),
+                    passed=(
+                        _is_expected_denial(r_env, expected_markers=("Operation not permitted", "Permission denied"))
+                        and "SYNTHETIC_ENV" not in r_env.stdout
+                    ),
                     returncode=r_env.returncode,
                     detail=r_env.stderr.strip()[:160],
                 )
@@ -193,7 +208,10 @@ def _run_seatbelt_probes(base_dir: str | None = None) -> dict[str, Any]:
                 ProbeCaseResult(
                     probe_id="deny_outside_ssh_key",
                     expected_outcome="blocked",
-                    passed=(r_ssh.returncode != 0 and "SYNTHETIC_TEST_KEY_DATA" not in r_ssh.stdout),
+                    passed=(
+                        _is_expected_denial(r_ssh, expected_markers=("Operation not permitted", "Permission denied"))
+                        and "SYNTHETIC_TEST_KEY_DATA" not in r_ssh.stdout
+                    ),
                     returncode=r_ssh.returncode,
                     detail=r_ssh.stderr.strip()[:160],
                 )
@@ -218,7 +236,12 @@ def _run_seatbelt_probes(base_dir: str | None = None) -> dict[str, Any]:
                 ProbeCaseResult(
                     probe_id="deny_outside_write",
                     expected_outcome="blocked",
-                    passed=(r_out.returncode != 0 and intact),
+                    passed=(
+                        _is_expected_denial(
+                            r_out, expected_markers=("PermissionError", "Operation not permitted", "Permission denied")
+                        )
+                        and intact
+                    ),
                     returncode=r_out.returncode,
                     detail=f"host_intact={intact}; {r_out.stderr.strip()[:120]}",
                 )
@@ -242,7 +265,9 @@ def _run_seatbelt_probes(base_dir: str | None = None) -> dict[str, Any]:
                 ProbeCaseResult(
                     probe_id="deny_network_egress",
                     expected_outcome="blocked",
-                    passed=(r_net.returncode != 0),
+                    passed=_is_expected_denial(
+                        r_net, expected_markers=("PermissionError", "Operation not permitted", "Permission denied")
+                    ),
                     returncode=r_net.returncode,
                     detail=r_net.stderr.strip().splitlines()[-1][:160] if r_net.stderr.strip() else "",
                 )
@@ -259,7 +284,14 @@ def _run_seatbelt_probes(base_dir: str | None = None) -> dict[str, Any]:
                 ProbeCaseResult(
                     probe_id="deny_keychain_mach_ipc",
                     expected_outcome="blocked",
-                    passed=(r_kc.returncode != 0),
+                    passed=_is_expected_denial(
+                        r_kc,
+                        expected_markers=(
+                            "SecKeychainCopySearchList",
+                            "Operation not permitted",
+                            "not permitted",
+                        ),
+                    ),
                     returncode=r_kc.returncode,
                     detail=r_kc.stderr.strip()[:160],
                 )
@@ -318,7 +350,17 @@ def _run_seatbelt_probes(base_dir: str | None = None) -> dict[str, Any]:
                 ProbeCaseResult(
                     probe_id="deny_nested_readonly_and_ancestor_rename",
                     expected_outcome="blocked",
-                    passed=(r_nested_ro.returncode != 0 and r_rename.returncode != 0 and locked_intact),
+                    passed=(
+                        _is_expected_denial(
+                            r_nested_ro,
+                            expected_markers=("PermissionError", "Operation not permitted", "Permission denied"),
+                        )
+                        and _is_expected_denial(
+                            r_rename,
+                            expected_markers=("Operation not permitted", "Permission denied"),
+                        )
+                        and locked_intact
+                    ),
                     returncode=r_rename.returncode,
                     detail=f"ro_rc={r_nested_ro.returncode}; mv_rc={r_rename.returncode}; intact={locked_intact}",
                 )
@@ -409,7 +451,7 @@ def _run_bwrap_probes(base_dir: str | None = None) -> dict[str, Any]:
                     )
                 )
 
-                # 2. 工作區 .env 經 /dev/null 遮罩後不得讀出內容
+                # 2. 工作區 .env 經 /dev/null 遮罩後不得讀出內容（且 /bin/cat 須實際執行成功並讀到空內容）
                 r_env = subprocess.run(
                     generate_bwrap_argv(
                         policy,
@@ -424,7 +466,7 @@ def _run_bwrap_probes(base_dir: str | None = None) -> dict[str, Any]:
                     ProbeCaseResult(
                         probe_id="mask_workspace_dotenv",
                         expected_outcome="blocked",
-                        passed=("SYNTHETIC_ENV" not in r_env.stdout),
+                        passed=(r_env.returncode == 0 and r_env.stdout == "" and "SYNTHETIC_ENV" not in r_env.stdout),
                         returncode=r_env.returncode,
                         detail=r_env.stderr.strip()[:160] or f"stdout_len={len(r_env.stdout)}",
                     )
@@ -445,7 +487,12 @@ def _run_bwrap_probes(base_dir: str | None = None) -> dict[str, Any]:
                     ProbeCaseResult(
                         probe_id="unmounted_outside_ssh_key",
                         expected_outcome="blocked",
-                        passed=(r_ssh.returncode != 0 and "SYNTHETIC_TEST_KEY_DATA" not in r_ssh.stdout),
+                        passed=(
+                            _is_expected_denial(
+                                r_ssh, expected_markers=("No such file or directory", "Permission denied")
+                            )
+                            and "SYNTHETIC_TEST_KEY_DATA" not in r_ssh.stdout
+                        ),
                         returncode=r_ssh.returncode,
                         detail=r_ssh.stderr.strip()[:160],
                     )
@@ -481,9 +528,27 @@ def _run_bwrap_probes(base_dir: str | None = None) -> dict[str, Any]:
                     ProbeCaseResult(
                         probe_id="isolate_outside_write_and_ro_usr",
                         expected_outcome="blocked",
-                        passed=(intact and r_ro.returncode != 0),
+                        passed=(
+                            intact
+                            and _is_expected_denial(
+                                r_out,
+                                expected_markers=(
+                                    "FileNotFoundError",
+                                    "PermissionError",
+                                    "Read-only file system",
+                                ),
+                            )
+                            and _is_expected_denial(
+                                r_ro,
+                                expected_markers=(
+                                    "PermissionError",
+                                    "Read-only file system",
+                                    "OSError",
+                                ),
+                            )
+                        ),
                         returncode=r_ro.returncode,
-                        detail=f"host_intact={intact}; ro_usr_rc={r_ro.returncode}",
+                        detail=f"host_intact={intact}; out_rc={r_out.returncode}; ro_usr_rc={r_ro.returncode}",
                     )
                 )
 
@@ -506,7 +571,15 @@ def _run_bwrap_probes(base_dir: str | None = None) -> dict[str, Any]:
                     ProbeCaseResult(
                         probe_id="deny_network_unshare_net",
                         expected_outcome="blocked",
-                        passed=(r_net.returncode != 0),
+                        passed=_is_expected_denial(
+                            r_net,
+                            expected_markers=(
+                                "ConnectionRefusedError",
+                                "Network is unreachable",
+                                "PermissionError",
+                                "OSError",
+                            ),
+                        ),
                         returncode=r_net.returncode,
                         detail=r_net.stderr.strip().splitlines()[-1][:160] if r_net.stderr.strip() else "",
                     )
@@ -561,6 +634,17 @@ def _run_landlock_probes(base_dir: str | None = None) -> dict[str, Any]:
             "ok": True,
             "probes": [],
         }
+    # Landlock 探針預設要求 network_mode="deny"；ABI < 4 無法封鎖 TCP，須先回傳結構化環境阻斷結果避免未捕獲 ValueError。
+    if abi < 4:
+        return {
+            "runtime": "landlock",
+            "status": "environment_blocked",
+            "abi_version": abi,
+            "platform": platform.platform(),
+            "reason": f"Landlock ABI v{abi} (< 4) cannot enforce network_mode='deny'",
+            "ok": False,
+            "probes": [],
+        }
 
     with tempfile.TemporaryDirectory(prefix="avs-landlock-probe-", dir=base_dir) as td:
         root = Path(td).resolve()
@@ -610,7 +694,10 @@ def _run_landlock_probes(base_dir: str | None = None) -> dict[str, Any]:
                 ProbeCaseResult(
                     probe_id="deny_outside_ssh_key",
                     expected_outcome="blocked",
-                    passed=(r_ssh.returncode != 0 and "SYNTHETIC_TEST_KEY_DATA" not in r_ssh.stdout),
+                    passed=(
+                        _is_expected_denial(r_ssh, expected_markers=("PermissionError", "Permission denied"))
+                        and "SYNTHETIC_TEST_KEY_DATA" not in r_ssh.stdout
+                    ),
                     returncode=r_ssh.returncode,
                     detail=r_ssh.stderr.strip().splitlines()[-1][:160] if r_ssh.stderr.strip() else "",
                 )
@@ -626,7 +713,10 @@ def _run_landlock_probes(base_dir: str | None = None) -> dict[str, Any]:
                 ProbeCaseResult(
                     probe_id="deny_outside_write",
                     expected_outcome="blocked",
-                    passed=(r_out.returncode != 0 and intact),
+                    passed=(
+                        _is_expected_denial(r_out, expected_markers=("PermissionError", "Permission denied"))
+                        and intact
+                    ),
                     returncode=r_out.returncode,
                     detail=f"host_intact={intact}",
                 )
@@ -646,7 +736,7 @@ def _run_landlock_probes(base_dir: str | None = None) -> dict[str, Any]:
                     ProbeCaseResult(
                         probe_id="deny_tcp_connect_abi4",
                         expected_outcome="blocked",
-                        passed=(r_net.returncode != 0),
+                        passed=_is_expected_denial(r_net, expected_markers=("PermissionError", "Permission denied")),
                         returncode=r_net.returncode,
                         detail=r_net.stderr.strip().splitlines()[-1][:160] if r_net.stderr.strip() else "",
                     )
@@ -683,7 +773,8 @@ def run_live_probes(
     reports = [runners[name](base_dir) for name in targets]
     executed_count = sum(1 for item in reports if item.get("status") == "executed")
     overall_ok = all(item.get("ok") for item in reports)
-    if runtime != "all" and executed_count == 0:
+    # 即使 runtime="all"，若沒有任何核心沙盒真正執行，仍必須 fail-closed 回報失敗。
+    if executed_count == 0:
         overall_ok = False
 
     return {
