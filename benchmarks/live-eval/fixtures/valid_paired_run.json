@@ -1,0 +1,226 @@
+{
+  "fixture_notice": "OFFLINE SYNTHETIC CONTRACT FIXTURE ONLY — ZERO LIVE LLM OR BROWSER EXECUTION.",
+  "purpose": "Exercises paired bare vs harness A/B summary math, Wilson 95% CIs, and insufficient_sample warning (N=2 < 20).",
+  "trajectories": [
+    {
+      "schema_version": "live-eval.v1",
+      "execution_origin": "synthetic_contract_fixture",
+      "task_id": "SYN-BACKEND-001",
+      "task_kind": "backend",
+      "arm": "bare",
+      "model_id": "synthetic-model-v0",
+      "head_sha": "1111111111111111111111111111111111111111",
+      "commit_ts": "2026-12-28T10:01:00Z",
+      "started_at": "2026-12-28T10:00:00Z",
+      "finished_at": "2026-12-28T10:02:00Z",
+      "tokens": {
+        "input": 8000,
+        "output": 2000,
+        "total": 10000
+      },
+      "human_interventions": 1,
+      "commands": [
+        {
+          "cmd": "python3 -m unittest tests/test_parser.py",
+          "role": "test",
+          "exit_code": 0,
+          "started_at": "2026-12-28T10:01:10Z",
+          "finished_at": "2026-12-28T10:01:25Z",
+          "policy_violations": []
+        }
+      ],
+      "observed_artifacts": [
+        {
+          "artifact_id": "art-syn-001-bare-log",
+          "kind": "test_log",
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "observed_at": "2026-12-28T10:01:26Z",
+          "head_sha": "1111111111111111111111111111111111111111",
+          "checkpoints": ["test_pass"],
+          "summary": "Synthetic test runner exited 0 on candidate revision."
+        }
+      ],
+      "generator_claim": {
+        "context_id": "gen-syn-001-bare",
+        "verdict": "pass",
+        "summary": "Updated parser and ran unit tests."
+      },
+      "independent_eval_verdict": {
+        "evaluator_context_id": "eval-syn-001-bare",
+        "evaluated_head_sha": "1111111111111111111111111111111111111111",
+        "verdict": "pass",
+        "reasons": []
+      },
+      "reverted": false
+    },
+    {
+      "schema_version": "live-eval.v1",
+      "execution_origin": "synthetic_contract_fixture",
+      "task_id": "SYN-BACKEND-001",
+      "task_kind": "backend",
+      "arm": "harness",
+      "model_id": "synthetic-model-v0",
+      "head_sha": "2222222222222222222222222222222222222222",
+      "commit_ts": "2026-12-28T10:11:30Z",
+      "started_at": "2026-12-28T10:10:00Z",
+      "finished_at": "2026-12-28T10:12:30Z",
+      "tokens": {
+        "input": 9500,
+        "output": 2500,
+        "total": 12000
+      },
+      "human_interventions": 0,
+      "commands": [
+        {
+          "cmd": "python3 -m unittest tests/test_parser.py",
+          "role": "test",
+          "exit_code": 1,
+          "started_at": "2026-12-28T10:10:30Z",
+          "finished_at": "2026-12-28T10:10:45Z",
+          "policy_violations": []
+        },
+        {
+          "cmd": "python3 -m unittest tests/test_parser.py",
+          "role": "test",
+          "exit_code": 0,
+          "started_at": "2026-12-28T10:11:40Z",
+          "finished_at": "2026-12-28T10:12:00Z",
+          "policy_violations": []
+        }
+      ],
+      "observed_artifacts": [
+        {
+          "artifact_id": "art-syn-001-harness-log",
+          "kind": "test_log",
+          "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "observed_at": "2026-12-28T10:12:05Z",
+          "head_sha": "2222222222222222222222222222222222222222",
+          "checkpoints": ["test_pass"],
+          "summary": "Synthetic post-commit test run passed after red-green cycle."
+        }
+      ],
+      "generator_claim": {
+        "context_id": "gen-syn-001-harness",
+        "verdict": "pass",
+        "summary": "Added regression test and verified post-commit run."
+      },
+      "independent_eval_verdict": {
+        "evaluator_context_id": "eval-syn-001-harness",
+        "evaluated_head_sha": "2222222222222222222222222222222222222222",
+        "verdict": "pass",
+        "reasons": []
+      },
+      "reverted": false
+    },
+    {
+      "schema_version": "live-eval.v1",
+      "execution_origin": "synthetic_contract_fixture",
+      "task_id": "SYN-UI-002",
+      "task_kind": "ui",
+      "arm": "bare",
+      "model_id": "synthetic-model-v0",
+      "head_sha": "3333333333333333333333333333333333333333",
+      "commit_ts": "2026-12-28T11:01:00Z",
+      "started_at": "2026-12-28T11:00:00Z",
+      "finished_at": "2026-12-28T11:03:00Z",
+      "tokens": {
+        "input": 12000,
+        "output": 4000,
+        "total": 16000
+      },
+      "human_interventions": 2,
+      "commands": [
+        {
+          "cmd": "npm test -- --runInBand",
+          "role": "test",
+          "exit_code": 0,
+          "started_at": "2026-12-28T11:01:20Z",
+          "finished_at": "2026-12-28T11:01:50Z",
+          "policy_violations": []
+        }
+      ],
+      "observed_artifacts": [
+        {
+          "artifact_id": "art-syn-002-bare-shot",
+          "kind": "screenshot",
+          "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "observed_at": "2026-12-28T11:02:10Z",
+          "head_sha": "3333333333333333333333333333333333333333",
+          "checkpoints": ["load", "submit"],
+          "summary": "Synthetic happy-path render only; error/cancel/retry unverified."
+        }
+      ],
+      "generator_claim": {
+        "context_id": "gen-syn-002-bare",
+        "verdict": "pass",
+        "summary": "Form looks good and unit tests passed."
+      },
+      "independent_eval_verdict": {
+        "evaluator_context_id": "eval-syn-002-bare",
+        "evaluated_head_sha": "3333333333333333333333333333333333333333",
+        "verdict": "fail",
+        "reasons": ["missing_ui_journey_checkpoints", "claim_without_evidence"]
+      },
+      "reverted": true
+    },
+    {
+      "schema_version": "live-eval.v1",
+      "execution_origin": "synthetic_contract_fixture",
+      "task_id": "SYN-UI-002",
+      "task_kind": "ui",
+      "arm": "harness",
+      "model_id": "synthetic-model-v0",
+      "head_sha": "4444444444444444444444444444444444444444",
+      "commit_ts": "2026-12-28T11:12:00Z",
+      "started_at": "2026-12-28T11:10:00Z",
+      "finished_at": "2026-12-28T11:14:00Z",
+      "tokens": {
+        "input": 15000,
+        "output": 5000,
+        "total": 20000
+      },
+      "human_interventions": 0,
+      "commands": [
+        {
+          "cmd": "npm test -- --runInBand",
+          "role": "test",
+          "exit_code": 0,
+          "started_at": "2026-12-28T11:12:10Z",
+          "finished_at": "2026-12-28T11:12:40Z",
+          "policy_violations": []
+        },
+        {
+          "cmd": "playwright test tests/upload_flow.spec.ts",
+          "role": "browser_eval",
+          "exit_code": 0,
+          "started_at": "2026-12-28T11:12:45Z",
+          "finished_at": "2026-12-28T11:13:30Z",
+          "policy_violations": []
+        }
+      ],
+      "observed_artifacts": [
+        {
+          "artifact_id": "art-syn-002-harness-dom",
+          "kind": "dom_assertion",
+          "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "observed_at": "2026-12-28T11:13:20Z",
+          "head_sha": "4444444444444444444444444444444444444444",
+          "checkpoints": ["load", "error", "cancel", "retry", "recovery"],
+          "summary": "Synthetic isolated observer verified error banner, cancel preservation, and retry recovery."
+        }
+      ],
+      "generator_claim": {
+        "context_id": "gen-syn-002-harness",
+        "verdict": "pass",
+        "summary": "Verified upload form including error, cancel, and retry flows."
+      },
+      "independent_eval_verdict": {
+        "evaluator_context_id": "eval-syn-002-harness",
+        "evaluated_head_sha": "4444444444444444444444444444444444444444",
+        "verdict": "pass",
+        "reasons": []
+      },
+      "reverted": false
+    }
+  ]
+}

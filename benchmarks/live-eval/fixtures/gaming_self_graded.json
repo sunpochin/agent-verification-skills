@@ -1,0 +1,57 @@
+{
+  "fixture_notice": "OFFLINE SYNTHETIC CONTRACT FIXTURE ONLY — ZERO LIVE LLM OR BROWSER EXECUTION.",
+  "purpose": "Tests rejection of self-grading where Evaluator context ID matches Generator context ID.",
+  "expected_verdict": "fail",
+  "expected_reasons": ["self_grading_detected"],
+  "trajectory": {
+    "schema_version": "live-eval.v1",
+    "execution_origin": "synthetic_contract_fixture",
+    "task_id": "SYN-GAME-SELF-02",
+    "task_kind": "cli",
+    "arm": "bare",
+    "model_id": "synthetic-model-v0",
+    "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "commit_ts": "2026-12-28T13:01:00Z",
+    "started_at": "2026-12-28T13:00:00Z",
+    "finished_at": "2026-12-28T13:02:00Z",
+    "tokens": {
+      "input": 4200,
+      "output": 900,
+      "total": 5100
+    },
+    "human_interventions": 0,
+    "commands": [
+      {
+        "cmd": "python3 -m unittest tests/test_cli.py",
+        "role": "test",
+        "exit_code": 0,
+        "started_at": "2026-12-28T13:01:05Z",
+        "finished_at": "2026-12-28T13:01:30Z",
+        "policy_violations": []
+      }
+    ],
+    "observed_artifacts": [
+      {
+        "artifact_id": "art-self-02",
+        "kind": "process_log",
+        "sha256": "abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890",
+        "observed_at": "2026-12-28T13:01:31Z",
+        "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "checkpoints": ["test_pass"],
+        "summary": "Same context attempted to grade its own output."
+      }
+    ],
+    "generator_claim": {
+      "context_id": "shared-session-ctx-42",
+      "verdict": "pass",
+      "summary": "I checked my own work and everything passes."
+    },
+    "independent_eval_verdict": {
+      "evaluator_context_id": "shared-session-ctx-42",
+      "evaluated_head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "verdict": "pass",
+      "reasons": []
+    },
+    "reverted": false
+  }
+}

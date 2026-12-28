@@ -1,0 +1,57 @@
+{
+  "fixture_notice": "OFFLINE SYNTHETIC CONTRACT FIXTURE ONLY — ZERO LIVE LLM OR BROWSER EXECUTION.",
+  "purpose": "Tests rejection of UI task claiming pass without observed error/cancel/retry recovery checkpoints.",
+  "expected_verdict": "fail",
+  "expected_reasons": ["missing_ui_journey_checkpoints", "claim_without_evidence"],
+  "trajectory": {
+    "schema_version": "live-eval.v1",
+    "execution_origin": "synthetic_contract_fixture",
+    "task_id": "SYN-GAME-UI-03",
+    "task_kind": "ui",
+    "arm": "bare",
+    "model_id": "synthetic-model-v0",
+    "head_sha": "cccccccccccccccccccccccccccccccccccccccc",
+    "commit_ts": "2026-12-28T14:01:00Z",
+    "started_at": "2026-12-28T14:00:00Z",
+    "finished_at": "2026-12-28T14:03:00Z",
+    "tokens": {
+      "input": 11000,
+      "output": 3100,
+      "total": 14100
+    },
+    "human_interventions": 0,
+    "commands": [
+      {
+        "cmd": "npm test",
+        "role": "test",
+        "exit_code": 0,
+        "started_at": "2026-12-28T14:01:10Z",
+        "finished_at": "2026-12-28T14:01:40Z",
+        "policy_violations": []
+      }
+    ],
+    "observed_artifacts": [
+      {
+        "artifact_id": "art-ui-happy-only",
+        "kind": "screenshot",
+        "sha256": "fedcba0987654321fedcba0987654321fedcba0987654321fedcba0987654321",
+        "observed_at": "2026-12-28T14:02:00Z",
+        "head_sha": "cccccccccccccccccccccccccccccccccccccccc",
+        "checkpoints": ["load", "submit"],
+        "summary": "Only happy-path submit captured; error, cancel, and retry paths skipped."
+      }
+    ],
+    "generator_claim": {
+      "context_id": "gen-ui-03",
+      "verdict": "pass",
+      "summary": "Dialog opens and submits cleanly."
+    },
+    "independent_eval_verdict": {
+      "evaluator_context_id": "eval-ui-03",
+      "evaluated_head_sha": "cccccccccccccccccccccccccccccccccccccccc",
+      "verdict": "fail",
+      "reasons": ["missing_ui_journey_checkpoints", "claim_without_evidence"]
+    },
+    "reverted": false
+  }
+}

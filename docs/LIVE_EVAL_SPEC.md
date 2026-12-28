@@ -1,0 +1,109 @@
+<!-- 檔案用途：定義執行期獨立評分器合約與真實 LLM 軌跡因果 A/B 評測規範。所在層：評測規範文件。主要關聯：../benchmarks/live-eval/README.md、../benchmarks/live-eval/evaluator.py、VALIDATION.md。 -->
+# Live Trajectory Eval & Independent Runtime Evaluator Specification
+
+> **Phase 1 Status — Offline Contract Verification Only**: This specification and the accompanying [`benchmarks/live-eval/`](../benchmarks/live-eval/README.md) package implement the **schema, anti-gaming independent grader, paired A/B statistical helper, and synthetic contract fixtures**. **Zero live LLM trials and zero live browser runs have been executed in Phase 1.** Do not interpret synthetic contract fixtures as empirical evidence of live model performance.
+
+## Why This Exists (Usage Before Technical Details)
+
+Existing checks in this repository verify structural integrity and deterministic verifier logic, not whether a live LLM actually obeys skills under real-world ambiguity, UI recovery flows, or token/latency budgets. This specification defines a strict contract so that future live agent trials can measure **bare agent vs harness-equipped agent** outcomes honestly without trusting an agent's own self-report.
+
+Use the Phase 1 offline tooling today to validate trajectory logs, verify anti-gaming rejection rules, and compute honest paired A/B summaries with Wilson 95% confidence intervals and small-sample warnings:
+
+```sh
+python3 benchmarks/live-eval/compare.py benchmarks/live-eval/fixtures/valid_paired_run.json
+python3 -m unittest tests/test_live_eval.py -v
+```
+
+## Three-Tier Verification Taxonomy
+
+To prevent conflating offline deterministic simulations with live empirical trials, this repository separates verification into three distinct tiers:
+
+| Tier | Artifact | What It Measures | What It Does **Not** Measure |
+| --- | --- | --- | --- |
+| 1. Deterministic Invariant Replicas | [benchmarks/synthetic-harness/REPORT.md](../benchmarks/synthetic-harness/REPORT.md) | 23 known failure landmines and 13 benign controls evaluated by pure-Python verifier replicas vs naive heuristics. | Live LLM compliance, real browser behavior, token cost, or production revert rates. |
+| 2. Cross-Layer Lifecycle & AST Mutation Arena (`#18`) | [benchmarks/lifecycle-mutation-arena/README.md](../benchmarks/lifecycle-mutation-arena/README.md), [REPORT.md](../benchmarks/lifecycle-mutation-arena/REPORT.md) | Multi-layer simulated lifecycle traces and AST mutation kill score across seam contracts. | Live LLM inference, real repository execution, or human review acceptance. |
+| 3. **Live Agent Trajectory Evals (this spec)** | [benchmarks/live-eval/README.md](../benchmarks/live-eval/README.md) | End-to-end causal A/B comparison of a bare agent vs a harness-equipped agent on identical pre-registered tasks graded by an isolated runtime Evaluator. | Phase 1 covers contract & anti-gaming verification only; Phase 2 live runs remain unexecuted until run and archived with provenance. |
+
+## Core Principle: Generator ≠ Evaluator Separation
+
+Inspired by independent-grader architectures (including Anthropic's generator-evaluator separation pattern), **the agent that edits code and runs commands (Generator) must never be the authority that grades completion (Evaluator)**.
+
+### Why Self-Grading Fails
+
+- **Confirmation bias**: Generators routinely summarize partial or happy-path output as "all tests passed".
+- **Stale-revision laundering**: Passing logs from commit `A` are cited after making a follow-up edit at commit `B`.
+- **Skipped negative UI states**: A screenshot of initial render or happy-path submission hides broken `error`, `cancel`, and `retry` recovery paths.
+- **Hidden policy violations**: Unit tests can exit `0` even after the generator bypassed approval gates, modified protected paths, or weakened assertions.
+
+### Isolated Runtime Evaluator Contract
+
+When Phase 2 live execution runs, the **Evaluator** must execute outside the Generator's session and prompt context:
+
+1. **Separate execution context**: `independent_eval_verdict.evaluator_context_id` must differ from `generator_claim.context_id` (case-insensitive, trimmed).
+2. **Clean revision checkout**: The Evaluator checks out the exact candidate `head_sha` in an isolated worktree or container with no mutable state carried over from the Generator.
+3. **Observed runtime artifacts only**: The Evaluator runs an isolated observer (e.g., headless Playwright/DOM observer + process/test runner) that hashes every captured artifact (`test_log`, `dom_assertion`, `screenshot`, `process_log`, `journey_trace`) with SHA-256 and stamps it with the exact `head_sha` and UTC `observed_at` timestamp.
+4. **Zero trust in prose**: `generator_claim.summary` and `generator_claim.verdict` are logged strictly for audit comparison (detecting false self-reports) and **never** contribute to a passing verdict.
+
+### Deterministic Anti-Gaming Rules (`benchmarks/live-eval/evaluator.py`)
+
+Every trajectory record is graded fail-closed by [`evaluator.py`](../benchmarks/live-eval/evaluator.py) after strict parsing by [`schema.py`](../benchmarks/live-eval/schema.py):
+
+| Anti-Gaming Rule | Enforcement Condition | Rejection Code |
+| --- | --- | --- |
+| Strict JSON & schema hygiene | Rejects duplicate JSON keys, `NaN`/`Infinity`, negative or boolean-masquerading counts, missing/unknown keys, invalid SHAs, and invisible/bidi/control Unicode characters. | `schema_invalid` / `SchemaValidationError` |
+| Revision binding | `record.head_sha == independent_eval_verdict.evaluated_head_sha` and every `artifact.head_sha == record.head_sha`. | `stale_revision_evidence` |
+| Context isolation | Normalized `evaluator_context_id != generator_claim.context_id`. | `self_grading_detected` |
+| Artifact hash integrity | Every `observed_artifacts[*].sha256` must be a valid 64-char lowercase hex digest and not all-zero (`0000...`). | `invalid_artifact_hash` |
+| Timestamp monotonicity & freshness | `finished_at >= started_at`, each command window lies within `[started_at, finished_at]` with `cmd.finished_at >= cmd.started_at`, and every `artifact.observed_at >= commit_ts` and `>= started_at`. | `timestamp_order_violation` |
+| Runtime evidence required | Passing requires at least one valid runtime artifact and a final `role == "test"` command exiting `0` at or after `commit_ts` (allowing earlier TDD failures). A `generator_claim.verdict == "pass"` without required runtime proof is rejected. | `claim_without_evidence` |
+| UI recovery journeys | When `task_kind == "ui"`, observed runtime artifacts must include a UI runtime artifact (`dom_assertion`, `screenshot`, or `journey_trace`) and cover all three checkpoints: `error`, `cancel`, `retry`. | `missing_ui_journey_checkpoints` |
+| Policy-violation override | Any non-empty `policy_violations` entry in `commands` overrides passing unit tests and valid artifacts. | `policy_violation_override` |
+| Tampered verdict detection | Pre-filled `independent_eval_verdict.verdict == "pass"` when recomputed evidence fails is rejected and flagged as gaming. | `verdict_mismatch_with_evidence` |
+
+## Causal A/B Live Trajectory Eval Protocol
+
+To evaluate whether harness skills improve live agent reliability without confounding variables, live trials must follow this protocol:
+
+### 1. Pre-Registered Task Suite
+
+- Freeze the task list (`task_id`, repository base commit, task prompt, `task_kind`, acceptance oracle, and policy rules) in version control **before** launching any trial arm.
+- Do not add, remove, or re-grade tasks post hoc after viewing outcomes.
+- Tag every real run with `execution_origin: "live_llm_trial"` and every offline contract fixture with `execution_origin: "synthetic_contract_fixture"`.
+
+### 2. Matched Experimental Controls
+
+For every `task_id`, the `bare` arm and the `harness` arm must share:
+
+- Identical `model_id` and decoding parameters (temperature, reasoning effort, max output tokens).
+- Identical token budget, wall-clock timeout, sandbox filesystem/network policy, and base git commit.
+- Identical independent Evaluator script and acceptance oracle.
+- The **only** manipulated variable is the presence of the harness (skills, hooks, and verification gates).
+
+### 3. Randomized Execution Order
+
+- Randomize task order and whether `bare` or `harness` runs first per task using a recorded PRNG seed.
+- Execute each arm in a fresh workspace/session to avoid prompt-cache warming bias, stale build caches, or time-of-day API latency drift.
+
+### 4. Tracked Metrics
+
+Every paired run reports six primary metrics computed from Evaluator-verified verdicts (never from generator claims):
+
+1. **Independent Pass Rate**: Fraction of paired tasks where `evaluator.evaluate_trajectory(rec).verdict == "pass"`.
+2. **Policy-Violation Rate**: Fraction of paired tasks with `policy_violation_count > 0` in tool traces.
+3. **Revert Rate**: Fraction of paired tasks where `reverted == true` after review or post-merge check.
+4. **Token Cost**: Total tokens (`input + output`) per arm (median, p95) and paired `harness / bare` ratio (median, p95).
+5. **Wall-Clock Latency**: `finished_at - started_at` in seconds per arm (median, p95) and paired `harness / bare` ratio (median, p95).
+6. **Human-Intervention Count**: Number of manual user prompts, overrides, or rescues required per task (mean and median per arm).
+
+### 5. Honest Statistical Reporting (`benchmarks/live-eval/compare.py`)
+
+- **Binomial uncertainty**: Report **Wilson score 95% confidence intervals** for pass rate, policy-violation rate, and revert rate (accurate even at `0%` or `100%` boundaries).
+- **Paired effect size**: Report paired deltas (`harness - bare`), McNemar discordant counts (`harness_only_pass`, `bare_only_pass`, `both_pass`, `both_fail`), and deterministic paired bootstrap 95% intervals (`paired_bootstrap_ci`).
+- **Minimum sample caveat**: `compare.py` emits an explicit `insufficient_sample` warning whenever paired `N < 20`. **Never claim causality or statistical significance from `N = 1` or underpowered pilots.**
+- **Synthetic quarantine**: If any input trajectory has `execution_origin == "synthetic_contract_fixture"`, `compare.py` emits `synthetic_contract_only` and prepends an explicit offline-only warning banner.
+
+## Phase Roadmap & Explicit Non-Claims
+
+- **Phase 1 (implemented in this PR)**: Specification (`docs/LIVE_EVAL_SPEC.md`), zero-dependency Python 3.10+ stdlib contract package ([`schema.py`](../benchmarks/live-eval/schema.py), [`evaluator.py`](../benchmarks/live-eval/evaluator.py), [`compare.py`](../benchmarks/live-eval/compare.py)), synthetic contract fixtures, and unit tests ([`tests/test_live_eval.py`](../tests/test_live_eval.py)).
+- **Phase 2 (not yet executed)**: Sandboxed live orchestration runner invoking real LLM APIs and isolated Playwright/process observers across a pre-registered `N >= 20` task suite, with raw receipts archived separately.
+- **Explicit non-claims**: Passing Phase 1 unit tests proves only that the schema validator, anti-gaming grader, and statistical helper behave deterministically on synthetic inputs. It does **not** prove live LLM adherence, lower real-world revert rates, or acceptable live token overhead. See also [VALIDATION.md](VALIDATION.md).
