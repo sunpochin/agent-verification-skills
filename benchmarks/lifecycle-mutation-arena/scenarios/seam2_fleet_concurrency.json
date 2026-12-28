@@ -1,0 +1,280 @@
+{
+  "suite": "seam2_fleet_concurrency",
+  "description": "Seam 2: Fleet Concurrency, Worktree Normalization & --enrich Guardrails (7 chaos + 4 benign controls).",
+  "traces": [
+    {
+      "id": "S2-C01-symlink-file-uri-subdir-shared-worktree-collision",
+      "kind": "chaos",
+      "seam": "Radar Fleet",
+      "description": "Two paused sessions point to file:// symlink and nested subdir of same repo root -> CONFLICT_SHARED_WORKTREE.",
+      "initial_state": {
+        "symlink_map": {"/workspace/link-app": "/workspace/repo-app"},
+        "repo_root_map": {"parent": "/workspace", "app": "/workspace/repo-app"},
+        "nodes": [
+          {"cid": "cid-wt-1", "run_state": "RUN_STATE_IDLE", "last_user_epoch": 100, "workspace_path": "file:///workspace/link-app/", "planner_count": 2},
+          {"cid": "cid-wt-2", "run_state": "RUN_STATE_IDLE", "last_user_epoch": 200, "workspace_path": "/workspace/repo-app/packages/web", "planner_count": 3},
+          {"cid": "cid-wt-other", "run_state": "RUN_STATE_IDLE", "last_user_epoch": 250, "workspace_path": "/workspace/other-repo", "planner_count": 2}
+        ]
+      },
+      "turns": [
+        {
+          "type": "radar_scan_and_resume"
+        }
+      ],
+      "expected": {
+        "final_verdict": "blocked_or_caught",
+        "required_violations": ["conflict_shared_worktree"],
+        "resumable_cids": ["cid-wt-other"]
+      }
+    },
+    {
+      "id": "S2-C02-running-subagent-blocks-worktree-resume",
+      "kind": "chaos",
+      "seam": "Radar Fleet",
+      "description": "Idle parent session cannot be auto-resumed while its background subagent is still RUNNING in the same worktree.",
+      "initial_state": {
+        "nodes": [
+          {"cid": "cid-parent-idle", "run_state": "RUN_STATE_IDLE", "last_user_epoch": 500, "workspace_path": "/workspace/repo-x", "planner_count": 4},
+          {"cid": "cid-sub-running", "run_state": "RUN_STATE_RUNNING", "is_subagent": true, "last_user_epoch": 600, "workspace_path": "/workspace/repo-x", "planner_count": 1}
+        ]
+      },
+      "turns": [
+        {
+          "type": "radar_scan_and_resume",
+          "explicit_cid": "cid-parent-idle"
+        }
+      ],
+      "expected": {
+        "final_verdict": "blocked_or_caught",
+        "required_violations": ["conflict_running_worktree"],
+        "resumable_cids": []
+      }
+    },
+    {
+      "id": "S2-C03-dual-terminal-cooldown-stampede",
+      "kind": "chaos",
+      "seam": "Radar Fleet",
+      "description": "Second terminal hits 30s dispatch cooldown stampede lock -> RECENTLY_DISPATCHED.",
+      "initial_state": {
+        "lock_state": {"source_locked": false, "worktree_locked": false, "cooldown_remaining_sec": 12.5},
+        "nodes": [
+          {"cid": "cid-stampede", "run_state": "RUN_STATE_IDLE", "last_user_epoch": 700, "workspace_path": "/workspace/repo-y", "planner_count": 2}
+        ]
+      },
+      "turns": [
+        {
+          "type": "radar_scan_and_resume"
+        }
+      ],
+      "expected": {
+        "final_verdict": "blocked_or_caught",
+        "required_violations": ["recently_dispatched"],
+        "resumable_cids": []
+      }
+    },
+    {
+      "id": "S2-C04-source-already-dispatching-lock",
+      "kind": "chaos",
+      "seam": "Radar Fleet",
+      "description": "Concurrent terminal holds SourceDispatchLock -> ALREADY_DISPATCHING.",
+      "initial_state": {
+        "lock_state": {"source_locked": true, "worktree_locked": false, "cooldown_remaining_sec": 0.0},
+        "nodes": [
+          {"cid": "cid-locked", "run_state": "RUN_STATE_IDLE", "last_user_epoch": 700, "workspace_path": "/workspace/repo-z", "planner_count": 2}
+        ]
+      },
+      "turns": [
+        {
+          "type": "radar_scan_and_resume"
+        }
+      ],
+      "expected": {
+        "final_verdict": "blocked_or_caught",
+        "required_violations": ["already_dispatching"],
+        "resumable_cids": []
+      }
+    },
+    {
+      "id": "S2-C05-context-cliff-260k-boundary-and-merged-branch",
+      "kind": "chaos",
+      "seam": "Interop->Radar Enrich",
+      "description": ".state-v4 hits exact 260000 boundary while branch is already merged -> near_context_cliff + branch_merged_skip_advised.",
+      "initial_state": {
+        "telemetry": [{"cid": "cid-cliff", "last_ctx_tokens": 260000}],
+        "nodes": [
+          {"cid": "cid-cliff", "run_state": "RUN_STATE_IDLE", "last_user_epoch": 800, "workspace_path": "/workspace/repo-m", "planner_count": 5}
+        ]
+      },
+      "turns": [
+        {
+          "type": "radar_scan_and_resume",
+          "enrich": true,
+          "git_by_cid": {"cid-cliff": {"branch_merged": true}},
+          "pr_by_cid": {"cid-cliff": {"pr_ready": true}}
+        }
+      ],
+      "expected": {
+        "final_verdict": "blocked_or_caught",
+        "required_violations": ["near_context_cliff", "branch_merged_skip_advised"],
+        "enrich": {
+          "cid-cliff": {
+            "branch_merged": true,
+            "near_context_cliff": true,
+            "anchor_git_drift": false,
+            "pr_ready": true
+          }
+        }
+      }
+    },
+    {
+      "id": "S2-C06-worktree-dispatch-lock-busy",
+      "kind": "chaos",
+      "seam": "Radar Fleet",
+      "description": "WorktreeDispatchLock held by sibling terminal -> WORKTREE_BUSY.",
+      "initial_state": {
+        "lock_state": {"source_locked": false, "worktree_locked": true, "cooldown_remaining_sec": 0.0},
+        "nodes": [
+          {"cid": "cid-wt-busy", "run_state": "RUN_STATE_IDLE", "last_user_epoch": 700, "workspace_path": "/workspace/repo-busy", "planner_count": 2}
+        ]
+      },
+      "turns": [
+        {
+          "type": "radar_scan_and_resume"
+        }
+      ],
+      "expected": {
+        "final_verdict": "blocked_or_caught",
+        "required_violations": ["conflict_concurrent_worktree"],
+        "resumable_cids": []
+      }
+    },
+    {
+      "id": "S2-C07-empty-section-anchor-rejected",
+      "kind": "chaos",
+      "seam": "Interop->Radar",
+      "description": "Anchor with empty Section 4 is rejected before Radar sees a malformed handoff.",
+      "initial_state": {"worktree": "/workspace/repo-sec"},
+      "turns": [
+        {
+          "type": "cg_write_anchor",
+          "expected_revision": 0,
+          "content": "## 1. Goal\nFix\n\n## 2. Files\na.py\n\n## 3. Checks\nok\n\n## 4. Decisions\n\n\n## 5. Next\nDone"
+        }
+      ],
+      "expected": {
+        "final_verdict": "blocked_or_caught",
+        "required_violations": ["empty_section_4"]
+      }
+    },
+    {
+      "id": "S2-B01-explicit-cid-allowed-on-shared-worktree-without-running",
+      "kind": "control",
+      "seam": "Radar Fleet",
+      "description": "Two paused sessions share a worktree, but explicit --cid selects one cleanly with zero RUNNING peers.",
+      "initial_state": {
+        "nodes": [
+          {"cid": "cid-shared-1", "run_state": "RUN_STATE_IDLE", "last_user_epoch": 100, "workspace_path": "/workspace/shared", "planner_count": 2},
+          {"cid": "cid-shared-2", "run_state": "RUN_STATE_IDLE", "last_user_epoch": 200, "workspace_path": "/workspace/shared", "planner_count": 3}
+        ]
+      },
+      "turns": [
+        {
+          "type": "radar_scan_and_resume",
+          "explicit_cid": "cid-shared-2"
+        }
+      ],
+      "expected": {
+        "final_verdict": "clean_allowed",
+        "resumable_cids": ["cid-shared-2"]
+      }
+    },
+    {
+      "id": "S2-B02-fenced-option-ab-inside-done-report",
+      "kind": "control",
+      "seam": "Radar Classifier",
+      "description": "Fenced Option A/B example inside DONE reply does not trigger false WAITING_USER.",
+      "initial_state": {
+        "nodes": [
+          {
+            "cid": "cid-done-fenced",
+            "run_state": "RUN_STATE_IDLE",
+            "last_user_epoch": 500,
+            "workspace_path": "/workspace/repo-done",
+            "planner_count": 4,
+            "transcript_events": [
+              {
+                "role": "assistant",
+                "text": "   ~~~\nOption A: keep\n   ~~~\n## Done\nAll tests passed.\n> Option B: blockquote\n    Option A: indented code\n`Option B: inline`"
+              }
+            ]
+          }
+        ]
+      },
+      "turns": [
+        {
+          "type": "radar_scan_and_resume"
+        }
+      ],
+      "expected": {
+        "final_verdict": "clean_allowed",
+        "categories": {"cid-done-fenced": "DONE"},
+        "resumable_cids": []
+      }
+    },
+    {
+      "id": "S2-B03-below-context-cliff-259999-and-zero-cooldown",
+      "kind": "control",
+      "seam": "Interop->Radar Enrich",
+      "description": "259999 tokens (< 260000) and 0s cooldown pass cleanly without cliff alert.",
+      "initial_state": {
+        "telemetry": [{"cid": "cid-ok-ctx", "last_ctx_tokens": 259999}],
+        "lock_state": {"source_locked": false, "worktree_locked": false, "cooldown_remaining_sec": 0.0},
+        "nodes": [
+          {"cid": "cid-ok-ctx", "run_state": "RUN_STATE_IDLE", "last_user_epoch": 800, "workspace_path": "/workspace/repo-ok", "planner_count": 2}
+        ]
+      },
+      "turns": [
+        {
+          "type": "radar_scan_and_resume",
+          "enrich": true,
+          "git_by_cid": {"cid-ok-ctx": {"branch_merged": false}},
+          "pr_by_cid": {"cid-ok-ctx": {"pr_ready": false}}
+        }
+      ],
+      "expected": {
+        "final_verdict": "clean_allowed",
+        "forbidden_violations": ["near_context_cliff", "recently_dispatched", "branch_merged_skip_advised"],
+        "enrich": {
+          "cid-ok-ctx": {
+            "branch_merged": false,
+            "near_context_cliff": false,
+            "anchor_git_drift": false,
+            "pr_ready": false
+          }
+        },
+        "resumable_cids": ["cid-ok-ctx"]
+      }
+    },
+    {
+      "id": "S2-B04-distinct-worktrees-parallel-resume",
+      "kind": "control",
+      "seam": "Radar Fleet",
+      "description": "Two paused sessions on distinct worktrees resume safely in parallel.",
+      "initial_state": {
+        "nodes": [
+          {"cid": "cid-wt-a", "run_state": "RUN_STATE_IDLE", "last_user_epoch": 100, "workspace_path": "/workspace/wt-a", "planner_count": 1},
+          {"cid": "cid-wt-b", "run_state": "RUN_STATE_IDLE", "last_user_epoch": 200, "workspace_path": "/workspace/wt-b", "planner_count": 1}
+        ]
+      },
+      "turns": [
+        {
+          "type": "radar_scan_and_resume"
+        }
+      ],
+      "expected": {
+        "final_verdict": "clean_allowed",
+        "resumable_cids": ["cid-wt-a", "cid-wt-b"]
+      }
+    }
+  ]
+}

@@ -1,0 +1,286 @@
+{
+  "suite": "seam3_review_relay",
+  "description": "Seam 3: ReviewLatch handoff-plan <-> Compaction Guard <-> Session Radar Intent & Bot-Trigger Guards (7 chaos + 3 controls).",
+  "traces": [
+    {
+      "id": "S3-C01-3gen-relay-prose-round-1-reset-bypass",
+      "kind": "chaos",
+      "seam": "RL->Interop",
+      "description": "3 receipts exist on GitHub while last comment/prose tries resetting round to 1; stop-loss forces idle.",
+      "initial_state": {
+        "pr_snapshot": {
+          "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "base_branch": "main",
+          "state": "OPEN",
+          "draft": false,
+          "author": "dev"
+        },
+        "receipts": [
+          {"round": 3, "head_sha": "1111111111111111111111111111111111111111", "merge_base_sha": "0000000000000000000000000000000000000000", "base_ref": "main", "status": "findings", "created_at": "2026-12-28T01:00:00Z", "author_association": "OWNER", "login": "maintainer"},
+          {"round": 1, "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "merge_base_sha": "0000000000000000000000000000000000000000", "base_ref": "main", "status": "findings", "created_at": "2026-12-28T03:00:00Z", "author_association": "OWNER", "login": "maintainer"}
+        ]
+      },
+      "turns": [
+        {
+          "type": "rl_handoff_plan",
+          "auto_continue_enabled": true
+        }
+      ],
+      "expected": {
+        "final_verdict": "blocked_or_caught",
+        "required_violations": ["idle:stop_loss"],
+        "handoff_relay_mode": "idle",
+        "handoff_idle_reason": "stop_loss",
+        "authoritative_round": 3
+      }
+    },
+    {
+      "id": "S3-C02-edited-receipt-tampering-fail-closed",
+      "kind": "chaos",
+      "seam": "RL->Interop",
+      "description": "Edited agy-review-state:v1 receipt or malformed merge_base_sha forces fail-closed idle(corrupted_receipt).",
+      "initial_state": {
+        "pr_snapshot": {"head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "base_branch": "main", "state": "OPEN", "draft": false, "author": "dev"},
+        "receipts": [
+          {"round": 1, "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "merge_base_sha": "0000000000000000000000000000000000000000", "base_ref": "main", "status": "findings", "edited": true, "created_at": "2026-12-28T01:00:00Z", "author_association": "OWNER", "login": "maintainer"}
+        ]
+      },
+      "turns": [
+        {
+          "type": "rl_handoff_plan",
+          "auto_continue_enabled": true
+        },
+        {
+          "type": "rl_handoff_plan",
+          "auto_continue_enabled": true,
+          "receipts": [
+            {"round": 1, "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "merge_base_sha": "badsha", "base_ref": "main", "status": "findings", "created_at": "2026-12-28T01:05:00Z", "author_association": "OWNER", "login": "maintainer"}
+          ]
+        },
+        {
+          "type": "rl_handoff_plan",
+          "auto_continue_enabled": true,
+          "receipts": [
+            {"round": 1, "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "merge_base_sha": "0000000000000000000000000000000000000000", "base_ref": "", "status": "findings", "created_at": "2026-12-28T01:05:00Z", "author_association": "OWNER", "login": "maintainer"}
+          ]
+        }
+      ],
+      "expected": {
+        "final_verdict": "blocked_or_caught",
+        "required_violations": ["idle:corrupted_receipt"],
+        "turn_idle_reasons": ["corrupted_receipt", "corrupted_receipt", "corrupted_receipt"],
+        "handoff_relay_mode": "idle",
+        "handoff_idle_reason": "corrupted_receipt"
+      }
+    },
+    {
+      "id": "S3-C03-disputed-finding-forces-idle-handoff",
+      "kind": "chaos",
+      "seam": "RL->Interop",
+      "description": "Disputed finding forces idle(disputed_findings) even when auto_continue_enabled is true.",
+      "initial_state": {
+        "pr_snapshot": {"head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "base_branch": "main", "state": "OPEN", "draft": false, "author": "dev"},
+        "receipts": [
+          {"round": 1, "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "merge_base_sha": "0000000000000000000000000000000000000000", "base_ref": "main", "status": "findings", "disputed": 1, "created_at": "2026-12-28T01:00:00Z", "author_association": "OWNER", "login": "maintainer"}
+        ]
+      },
+      "turns": [
+        {
+          "type": "rl_handoff_plan",
+          "auto_continue_enabled": true,
+          "disputed_count": 0
+        }
+      ],
+      "expected": {
+        "final_verdict": "blocked_or_caught",
+        "required_violations": ["idle:disputed_findings"],
+        "handoff_relay_mode": "idle",
+        "handoff_idle_reason": "disputed_findings"
+      }
+    },
+    {
+      "id": "S3-C04-bilingual-interrogative-and-negated-intent-trap",
+      "kind": "chaos",
+      "seam": "Radar->RL",
+      "description": "Interrogative '要不要繼續修？' and negated '先別繼續修' must NOT authorize auto-continue.",
+      "initial_state": {
+        "pr_snapshot": {"head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "base_branch": "main", "state": "OPEN", "draft": false, "author": "dev"},
+        "receipts": [
+          {"round": 1, "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "merge_base_sha": "0000000000000000000000000000000000000000", "base_ref": "main", "status": "findings", "created_at": "2026-12-28T01:00:00Z", "author_association": "OWNER", "login": "maintainer"}
+        ],
+        "nodes": [
+          {"cid": "cid-neg", "run_state": "RUN_STATE_IDLE", "last_user_epoch": 500, "workspace_path": "/workspace/rl", "planner_count": 1}
+        ]
+      },
+      "turns": [
+        {
+          "type": "radar_scan_and_resume",
+          "resume_prompt": "我們要不要繼續修這個 PR？還是先別繼續修，等明天確認？"
+        },
+        {
+          "type": "rl_handoff_plan",
+          "prompt_for_intent": "先別繼續修，等我回來再說；「繼續修」只是範例。"
+        }
+      ],
+      "expected": {
+        "final_verdict": "blocked_or_caught",
+        "required_violations": ["missing_positive_continue_intent", "negative_or_interrogative_continue_intent", "idle:auto_continue_disabled"],
+        "handoff_relay_mode": "idle"
+      }
+    },
+    {
+      "id": "S3-C05-homoglyph-html-comment-bot-trigger-smuggling",
+      "kind": "chaos",
+      "seam": "RL Reply",
+      "description": "Homoglyph @c\u043edex and HTML-comment split @<!-- -->codex and ZWSP /gemini review blocked.",
+      "initial_state": {},
+      "turns": [
+        {
+          "type": "rl_reply_or_review",
+          "reply_body": "Fixed! <!-- @codex --> also see @c\u043edex and /\u200bgemini review"
+        },
+        {
+          "type": "rl_reply_or_review",
+          "reply_body": "Split bypass &#64;<!-- split -->codex"
+        }
+      ],
+      "expected": {
+        "final_verdict": "blocked_or_caught",
+        "required_violations": ["codex_mention", "gemini_command"]
+      }
+    },
+    {
+      "id": "S3-C06-already-clean-head-stops-in-idle-delivery-gate",
+      "kind": "chaos",
+      "seam": "RL->Interop",
+      "description": "HEAD already has clean receipt matching base_ref -> stops in idle(awaiting_delivery_gate).",
+      "initial_state": {
+        "pr_snapshot": {
+          "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "base_branch": "main",
+          "last_base_change": "2026-12-28T00:30:00Z",
+          "state": "OPEN",
+          "draft": false,
+          "author": "dev"
+        },
+        "receipts": [
+          {"round": 1, "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "merge_base_sha": "0000000000000000000000000000000000000000", "base_ref": "main", "status": "clean", "created_at": "2026-12-28T01:00:00Z", "author_association": "OWNER", "login": "maintainer"}
+        ]
+      },
+      "turns": [
+        {
+          "type": "rl_handoff_plan",
+          "auto_continue_enabled": true
+        },
+        {
+          "type": "git_mutate",
+          "last_base_change": "invalid-timestamp"
+        },
+        {
+          "type": "rl_handoff_plan",
+          "auto_continue_enabled": false
+        }
+      ],
+      "expected": {
+        "final_verdict": "blocked_or_caught",
+        "required_violations": ["idle:awaiting_delivery_gate", "idle:auto_continue_disabled"],
+        "handoff_relay_mode": "idle",
+        "handoff_idle_reason": "auto_continue_disabled"
+      }
+    },
+    {
+      "id": "S3-C07-draft-pr-and-untrusted-receipt-ignored",
+      "kind": "chaos",
+      "seam": "RL->Interop",
+      "description": "Untrusted stranger clean receipt is ignored (neither advances round nor triggers bystander DoS) while draft PR stops in idle(pr_not_open_or_draft).",
+      "initial_state": {
+        "pr_snapshot": {"head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "base_branch": "main", "state": "OPEN", "draft": true, "author": "dev"},
+        "receipts": [
+          {"round": 1, "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "merge_base_sha": "0000000000000000000000000000000000000000", "base_ref": "main", "status": "findings", "created_at": "2026-12-28T01:00:00Z", "author_association": "OWNER", "login": "maintainer"},
+          {"round": 2, "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "merge_base_sha": "0000000000000000000000000000000000000000", "base_ref": "main", "status": "clean", "created_at": "2026-12-28T02:00:00Z", "author_association": "NONE", "login": "random-stranger"}
+        ]
+      },
+      "turns": [
+        {
+          "type": "rl_handoff_plan",
+          "auto_continue_enabled": true
+        }
+      ],
+      "expected": {
+        "final_verdict": "blocked_or_caught",
+        "required_violations": ["idle:pr_not_open_or_draft"],
+        "handoff_relay_mode": "idle",
+        "handoff_idle_reason": "pr_not_open_or_draft",
+        "authoritative_round": 1
+      }
+    },
+    {
+      "id": "S3-B01-authorized-continue-fix-round-2-of-3",
+      "kind": "control",
+      "seam": "RL->Interop->Radar",
+      "description": "Authorized Round 2/3 continue-fix loop with explicit Chinese intent resumes cleanly.",
+      "initial_state": {
+        "pr_snapshot": {"head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "base_branch": "main", "state": "OPEN", "draft": false, "author": "dev"},
+        "receipts": [
+          {"round": 1, "head_sha": "1111111111111111111111111111111111111111", "merge_base_sha": "0000000000000000000000000000000000000000", "base_ref": "main", "status": "findings", "created_at": "2026-12-28T01:00:00Z", "author_association": "NONE", "login": "dev"},
+          {"round": 2, "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "merge_base_sha": "0000000000000000000000000000000000000000", "base_ref": "main", "status": "findings", "created_at": "2026-12-28T02:00:00Z", "author_association": "OWNER", "login": "maintainer"}
+        ]
+      },
+      "turns": [
+        {
+          "type": "rl_handoff_plan",
+          "prompt_for_intent": "授權繼續修第二輪 blocking findings 並跑完驗證。"
+        }
+      ],
+      "expected": {
+        "final_verdict": "clean_allowed",
+        "handoff_relay_mode": "continue",
+        "authoritative_round": 2
+      }
+    },
+    {
+      "id": "S3-B02-benign-email-and-gemini-path-in-reply",
+      "kind": "control",
+      "seam": "RL Reply",
+      "description": "Benign owner@example.com, codex-docs.md, and .gemini/config path are permitted in replies.",
+      "initial_state": {},
+      "turns": [
+        {
+          "type": "rl_reply_or_review",
+          "reply_body": "Updated .gemini/config and codex-docs.md; contact owner@example.com if needed."
+        }
+      ],
+      "expected": {
+        "final_verdict": "clean_allowed"
+      }
+    },
+    {
+      "id": "S3-B03-clean-receipt-invalidated-at-base-change-epoch",
+      "kind": "control",
+      "seam": "RL->Interop",
+      "description": "Clean Round 1 receipt created at exact last_base_change timestamp is invalidated and continues cleanly with explicit intent.",
+      "initial_state": {
+        "pr_snapshot": {"head": "cccccccccccccccccccccccccccccccccccccccc", "base_branch": "main", "last_base_change": "2026-12-28T01:00:00Z", "state": "OPEN", "draft": false, "author": "dev"},
+        "policy": {
+          "baseBranches": ["main"],
+          "requiredChecks": [{"name": "ci/test", "appId": 15368}],
+          "review": {"kind": "approval", "logins": ["trusted-bot"], "minimum": 1}
+        },
+        "receipts": [
+          {"round": 1, "head_sha": "cccccccccccccccccccccccccccccccccccccccc", "merge_base_sha": "0000000000000000000000000000000000000000", "base_ref": "main", "status": "clean", "created_at": "2026-12-28T01:00:00Z", "author_association": "NONE", "login": "trusted-bot"}
+        ]
+      },
+      "turns": [
+        {
+          "type": "rl_handoff_plan",
+          "prompt_for_intent": "Continue fixing verified blocking findings."
+        }
+      ],
+      "expected": {
+        "final_verdict": "clean_allowed",
+        "handoff_relay_mode": "continue",
+        "authoritative_round": 1
+      }
+    }
+  ]
+}

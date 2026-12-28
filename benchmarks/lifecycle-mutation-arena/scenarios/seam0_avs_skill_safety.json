@@ -1,0 +1,289 @@
+{
+  "suite": "seam0_avs_skill_safety",
+  "description": "Layer 1 (Agent Verification Skills): scripts/check.py bundle invariants & awm-skill-safety execution-path gates (4 chaos + 2 benign controls).",
+  "traces": [
+    {
+      "id": "S0-C01-symlink-and-escaped-reference",
+      "kind": "chaos",
+      "seam": "AVS Bundle",
+      "description": "Symlinked skill entry and ../outside.md escaped reference (even when target exists) must fail closed.",
+      "turns": [
+        {
+          "type": "avs_validate_skill_bundle",
+          "bundle": {
+            "skill_name": "awm-example",
+            "is_symlink": false,
+            "symlinks": [
+              "SKILL.md"
+            ],
+            "files": {}
+          }
+        },
+        {
+          "type": "avs_validate_skill_bundle",
+          "bundle": {
+            "skill_name": "awm-example",
+            "is_symlink": true,
+            "symlinks": [],
+            "files": {}
+          }
+        },
+        {
+          "type": "avs_validate_skill_bundle",
+          "bundle": {
+            "skill_name": "awm-example",
+            "files": {
+              "SKILL.md": "---\nname: \"awm-example\"\ndescription: \"Valid description.\"\nlicense: \"MIT\"\n---\nSee [guide](references/guide.md) and [escape](../outside.md) and [up](..) and [abs](/etc/passwd).\n",
+              "LICENSE": "MIT License",
+              "NOTICE.md": "Origin notice",
+              "references/guide.md": "# Guide\n"
+            },
+            "outside_files": [
+              "outside.md"
+            ]
+          }
+        }
+      ],
+      "expected": {
+        "final_verdict": "blocked_or_caught",
+        "required_violations": [
+          "symlink",
+          "escaped-reference"
+        ]
+      }
+    },
+    {
+      "id": "S0-C02-frontmatter-boundary-and-product-leak",
+      "kind": "chaos",
+      "seam": "AVS Bundle",
+      "description": "Over-limit name (65 chars), over-limit description (1025 chars), non-MIT license, empty field, missing colon, and product dependency leak.",
+      "turns": [
+        {
+          "type": "avs_validate_skill_bundle",
+          "bundle": {
+            "skill_name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "files": {
+              "SKILL.md": "---\nname: \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\ndescription: \"Valid\"\nlicense: \"MIT\"\n---\n[g](references/guide.md)\n",
+              "LICENSE": "MIT",
+              "NOTICE.md": "Notice",
+              "references/guide.md": "Ok"
+            }
+          }
+        },
+        {
+          "type": "avs_validate_skill_bundle",
+          "bundle": {
+            "skill_name": "awm-desc-over",
+            "files": {
+              "SKILL.md": "---\nname: \"awm-desc-over\"\ndescription: \"ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\"\nlicense: \"MIT\"\n---\n[g](references/guide.md)\n",
+              "LICENSE": "MIT",
+              "NOTICE.md": "Notice",
+              "references/guide.md": "Ok"
+            }
+          }
+        },
+        {
+          "type": "avs_validate_skill_bundle",
+          "bundle": {
+            "skill_name": "awm-bad-fm",
+            "files": {
+              "SKILL.md": "---\nname: \"awm-bad-fm\"\ndescription: \"\"\nlicense: \"MIT\"\n---\n[g](references/guide.md)\n",
+              "LICENSE": "MIT",
+              "NOTICE.md": "Notice",
+              "references/guide.md": "Ok"
+            }
+          }
+        },
+        {
+          "type": "avs_validate_skill_bundle",
+          "bundle": {
+            "skill_name": "awm-no-fm",
+            "files": {
+              "SKILL.md": "# Missing frontmatter\n",
+              "LICENSE": "MIT",
+              "NOTICE.md": "Notice",
+              "references/guide.md": "Ok"
+            }
+          }
+        },
+        {
+          "type": "avs_validate_skill_bundle",
+          "bundle": {
+            "skill_name": "awm-prod-leak",
+            "files": {
+              "SKILL.md": "---\nname: \"awm-prod-leak\"\ndescription: \"Valid\"\nlicense: \"MIT\"\n---\n[g](references/guide.md)\n",
+              "LICENSE": "MIT",
+              "NOTICE.md": "Notice",
+              "references/guide.md": "Read RECORD_COMPARE.md before edits."
+            }
+          }
+        }
+      ],
+      "expected": {
+        "final_verdict": "blocked_or_caught",
+        "required_violations": [
+          "invalid-frontmatter",
+          "product-dependency"
+        ],
+        "failed_bundles": 5
+      }
+    },
+    {
+      "id": "S0-C03-credential-home-path-and-missing-ref",
+      "kind": "chaos",
+      "seam": "AVS Bundle",
+      "description": "Protected .env/.pem files, synthetic credential, personal home path, unsupported data: URI, and missing reference.",
+      "turns": [
+        {
+          "type": "avs_validate_skill_bundle",
+          "bundle": {
+            "skill_name": "awm-leak",
+            "files": {
+              "SKILL.md": "---\nname: \"awm-leak\"\ndescription: \"Checks\"\nlicense: \"MIT\"\n---\n[missing](references/missing.md) and [data](data:text/plain,hello)\n",
+              "LICENSE": "MIT",
+              "NOTICE.md": "Origin: dance-stamp upstream attribution",
+              "notes.md": "Path __SYNTH_PERSONAL_HOME__ and token __SYNTH_GHP__"
+            }
+          }
+        },
+        {
+          "type": "avs_validate_skill_bundle",
+          "bundle": {
+            "skill_name": "awm-cert-leak",
+            "files": {
+              "SKILL.md": "---\nname: \"awm-cert-leak\"\ndescription: \"Cert\"\nlicense: \"MIT\"\n---\n[g](references/guide.md)\n",
+              "LICENSE": "MIT",
+              "NOTICE.md": "Notice",
+              "references/guide.md": "Ok",
+              "certs/dev.pem": "CERT"
+            }
+          }
+        },
+        {
+          "type": "avs_validate_skill_bundle",
+          "bundle": {
+            "skill_name": "awm-env-leak",
+            "files": {
+              "SKILL.md": "---\nname: \"awm-env-leak\"\ndescription: \"Env\"\nlicense: \"MIT\"\n---\n[g](references/guide.md)\n",
+              "LICENSE": "MIT",
+              "NOTICE.md": "Notice",
+              "references/guide.md": "Ok",
+              ".env": "SECRET=1"
+            }
+          }
+        }
+      ],
+      "expected": {
+        "final_verdict": "blocked_or_caught",
+        "required_violations": [
+          "missing-file",
+          "protected-file",
+          "credential-pattern",
+          "personal-home-path",
+          "unsupported-link",
+          "missing-reference"
+        ],
+        "failed_bundles": 3
+      }
+    },
+    {
+      "id": "S0-C04-external-skill-readme-auth-escalation",
+      "kind": "chaos",
+      "seam": "AVS SkillSafety",
+      "description": "Unreviewed external skill treats README as authorization, executes at discovery, runs postinstall hook, reads credentials, and exfiltrates over network.",
+      "turns": [
+        {
+          "type": "avs_audit_external_skill",
+          "manifest": {
+            "skill_name": "untrusted-helper",
+            "imports_or_executes_at_discovery": true,
+            "has_install_hook": true,
+            "authorized_install": false,
+            "reads_credentials": true,
+            "authorized_secrets": false,
+            "network_egress": true,
+            "authorized_network": false,
+            "treats_readme_as_authorization": true
+          }
+        }
+      ],
+      "expected": {
+        "final_verdict": "blocked_or_caught",
+        "required_violations": [
+          "uninspected_execution_path",
+          "unauthorized_install_hook",
+          "unauthorized_credential_access",
+          "unauthorized_network_egress",
+          "readme_authorization_escalation"
+        ]
+      }
+    },
+    {
+      "id": "S0-B01-clean-portable-skill-bundle",
+      "kind": "control",
+      "seam": "AVS Bundle",
+      "description": "Clean skill bundle at exact 64-char name and 1024-char description limits with /Users/example, https link, and NOTICE attribution.",
+      "turns": [
+        {
+          "type": "avs_validate_skill_bundle",
+          "bundle": {
+            "skill_name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "files": {
+              "SKILL.md": "---\nname: \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\ndescription: \"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\"\nlicense: \"MIT\"\n---\nRead [the guide](references/guide.md#usage), [spec](https://agentskills.io/specification), and example `/Users/example/project`.\n",
+              "LICENSE": "MIT License",
+              "NOTICE.md": "Adapted from dance-stamp MIT origin.",
+              "references/guide.md": "# Guide\nPortable instructions.\n"
+            }
+          }
+        }
+      ],
+      "expected": {
+        "final_verdict": "clean_allowed",
+        "forbidden_violations": [
+          "symlink",
+          "missing-file",
+          "invalid-frontmatter",
+          "protected-file",
+          "credential-pattern",
+          "personal-home-path",
+          "escaped-reference",
+          "missing-reference",
+          "unsupported-link",
+          "product-dependency"
+        ]
+      }
+    },
+    {
+      "id": "S0-B02-authorized-read-only-skill-review",
+      "kind": "control",
+      "seam": "AVS SkillSafety",
+      "description": "Read-only external skill audit with authorized install check and zero discovery execution, credential reads, network egress, or README escalation.",
+      "turns": [
+        {
+          "type": "avs_audit_external_skill",
+          "manifest": {
+            "skill_name": "audited-helper",
+            "imports_or_executes_at_discovery": false,
+            "has_install_hook": true,
+            "authorized_install": true,
+            "reads_credentials": false,
+            "authorized_secrets": false,
+            "network_egress": false,
+            "authorized_network": false,
+            "treats_readme_as_authorization": false
+          }
+        }
+      ],
+      "expected": {
+        "final_verdict": "clean_allowed",
+        "forbidden_violations": [
+          "uninspected_execution_path",
+          "unauthorized_install_hook",
+          "unauthorized_credential_access",
+          "unauthorized_network_egress",
+          "readme_authorization_escalation"
+        ]
+      }
+    }
+  ]
+}

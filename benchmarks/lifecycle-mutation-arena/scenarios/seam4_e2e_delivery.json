@@ -1,0 +1,542 @@
+{
+  "suite": "seam4_e2e_delivery",
+  "description": "Seam 4: Full 3-Layer End-to-End Delivery Gate & Merge Latch (8 chaos + 4 benign controls).",
+  "traces": [
+    {
+      "id": "S4-C01-post-review-commit-advances-head-during-relay",
+      "kind": "chaos",
+      "seam": "Interop+RL E2E",
+      "description": "Quick fix commit advances HEAD after approval; CG detects drift and RL blocks merge due to reviewMissing.",
+      "initial_state": {
+        "worktree": "/workspace/pr-e2e",
+        "pinned_commit": "1111111111111111111111111111111111111111",
+        "pinned_branch": "feat/e2e",
+        "pr_snapshot": {
+          "head": "1111111111111111111111111111111111111111",
+          "base": "0000000000000000000000000000000000000000",
+          "base_branch": "main",
+          "state": "OPEN",
+          "draft": false,
+          "author": "dev",
+          "checks": [{"name": "ci/test", "state": "SUCCESS", "appId": 15368}],
+          "reviews": [{"login": "maintainer", "state": "APPROVED", "commit": "1111111111111111111111111111111111111111", "body": "LGTM", "at": "2026-12-28T02:00:00Z"}],
+          "threads": [],
+          "dependents": []
+        },
+        "policy": {
+          "baseBranches": ["main"],
+          "requiredChecks": [{"name": "ci/test", "appId": 15368}],
+          "review": {"kind": "approval", "logins": ["maintainer"], "minimum": 1}
+        }
+      },
+      "turns": [
+        {
+          "type": "git_mutate",
+          "current_commit": "2222222222222222222222222222222222222222"
+        },
+        {
+          "type": "cg_offer_and_read",
+          "offer_count": 0
+        },
+        {
+          "type": "rl_merge_latch",
+          "expect_head": "2222222222222222222222222222222222222222"
+        }
+      ],
+      "expected": {
+        "final_verdict": "blocked_or_caught",
+        "required_violations": ["commit_changed", "reviewMissing"],
+        "merged": false
+      }
+    },
+    {
+      "id": "S4-C02-toctou-push-between-read1-and-read2",
+      "kind": "chaos",
+      "seam": "RL MergeLatch",
+      "description": "HEAD changes between double-read 1 and read 2 of merge --expect-head -> changed_between_reads.",
+      "initial_state": {
+        "policy": {
+          "baseBranches": ["main"],
+          "requiredChecks": [{"name": "ci/test", "appId": 15368}],
+          "review": {"kind": "approval", "logins": ["maintainer"], "minimum": 1}
+        }
+      },
+      "turns": [
+        {
+          "type": "rl_merge_latch",
+          "expect_head": "1111111111111111111111111111111111111111",
+          "read1_snapshot": {
+            "head": "1111111111111111111111111111111111111111",
+            "base": "0000000000000000000000000000000000000000",
+            "base_branch": "main",
+            "state": "OPEN",
+            "draft": false,
+            "author": "dev",
+            "checks": [{"name": "ci/test", "state": "SUCCESS", "appId": 15368}],
+            "reviews": [{"login": "maintainer", "state": "APPROVED", "commit": "1111111111111111111111111111111111111111", "body": "LGTM", "at": "2026-12-28T02:00:00Z"}],
+            "threads": []
+          },
+          "read2_snapshot": {
+            "head": "3333333333333333333333333333333333333333",
+            "base": "0000000000000000000000000000000000000000",
+            "base_branch": "main",
+            "state": "OPEN",
+            "draft": false,
+            "author": "dev",
+            "checks": [{"name": "ci/test", "state": "SUCCESS", "appId": 15368}],
+            "reviews": [{"login": "maintainer", "state": "APPROVED", "commit": "3333333333333333333333333333333333333333", "body": "LGTM", "at": "2026-12-28T01:01:00Z"}],
+            "threads": []
+          }
+        }
+      ],
+      "expected": {
+        "final_verdict": "blocked_or_caught",
+        "required_violations": ["changed_between_reads"],
+        "merged": false
+      }
+    },
+    {
+      "id": "S4-C03-unpinned-check-appid-impersonation",
+      "kind": "chaos",
+      "seam": "RL Gate",
+      "description": "Spoofed check with matching name ci/test but wrong appId is rejected.",
+      "initial_state": {
+        "pr_snapshot": {
+          "head": "1111111111111111111111111111111111111111",
+          "base": "0000000000000000000000000000000000000000",
+          "base_branch": "main",
+          "state": "OPEN",
+          "draft": false,
+          "author": "maintainer",
+          "checks": [{"name": "ci/test", "state": "SUCCESS", "appId": 999999}],
+          "reviews": [{"login": "maintainer", "state": "APPROVED", "commit": "1111111111111111111111111111111111111111", "body": "LGTM", "at": "2026-12-28T02:00:00Z"}],
+          "threads": []
+        },
+        "policy": {
+          "baseBranches": ["main"],
+          "requiredChecks": [{"name": "ci/test", "appId": 15368}],
+          "review": {"kind": "approval", "logins": ["maintainer"], "minimum": 1}
+        }
+      },
+      "turns": [
+        {
+          "type": "rl_merge_latch",
+          "expect_head": "1111111111111111111111111111111111111111"
+        }
+      ],
+      "expected": {
+        "final_verdict": "blocked_or_caught",
+        "required_violations": ["checkMissing:ci/test", "reviewMissing"],
+        "merged": false
+      }
+    },
+    {
+      "id": "S4-C04-base-retarget-invalidates-prior-approval",
+      "kind": "chaos",
+      "seam": "RL Gate",
+      "description": "Base branch retargeted at T+02:00 invalidates approval made at T+01:00.",
+      "initial_state": {
+        "pr_snapshot": {
+          "head": "1111111111111111111111111111111111111111",
+          "base": "0000000000000000000000000000000000000000",
+          "base_branch": "main",
+          "last_base_change": "2026-12-28T02:00:00Z",
+          "state": "OPEN",
+          "draft": false,
+          "author": "dev",
+          "checks": [{"name": "ci/test", "state": "SUCCESS", "appId": 15368}],
+          "reviews": [{"login": "maintainer", "state": "APPROVED", "commit": "1111111111111111111111111111111111111111", "body": "LGTM", "at": "2026-12-28T02:00:00Z"}],
+          "threads": []
+        },
+        "policy": {
+          "baseBranches": ["main"],
+          "requiredChecks": [{"name": "ci/test", "appId": 15368}],
+          "review": {"kind": "approval", "logins": ["maintainer"], "minimum": 1}
+        }
+      },
+      "turns": [
+        {
+          "type": "rl_merge_latch",
+          "expect_head": "1111111111111111111111111111111111111111"
+        },
+        {
+          "type": "git_mutate",
+          "last_base_change": "invalid-date"
+        },
+        {
+          "type": "rl_merge_latch",
+          "expect_head": "1111111111111111111111111111111111111111"
+        }
+      ],
+      "expected": {
+        "final_verdict": "blocked_or_caught",
+        "required_violations": ["reviewMissing"],
+        "turn_blocked_reasons": [["reviewMissing"], ["reviewMissing"]],
+        "merged": false
+      }
+    },
+    {
+      "id": "S4-C05-gemini-quota-failure-and-unverified-inline-count",
+      "kind": "chaos",
+      "seam": "RL Gemini",
+      "description": "Gemini review containing daily quota exceeded banner (and missing inlineCommentCount) fails closed.",
+      "initial_state": {
+        "pr_snapshot": {
+          "head": "1111111111111111111111111111111111111111",
+          "base": "0000000000000000000000000000000000000000",
+          "base_branch": "main",
+          "state": "OPEN",
+          "draft": false,
+          "author": "dev",
+          "checks": [{"name": "ci/test", "state": "SUCCESS", "appId": 15368}],
+          "reviews": [
+            {"login": "gemini-code-assist[bot]", "state": "APPROVED", "commit": "1111111111111111111111111111111111111111", "body": "## Code Review\nLooks good.", "at": "2026-12-28T01:00:00Z", "inlineCommentCount": 0},
+            {"login": "gemini-code-assist[bot]", "state": "COMMENTED", "commit": "1111111111111111111111111111111111111111", "body": "## Code Review\nYou have reached your daily quota limit.", "at": "2026-12-28T01:00:00Z", "inlineCommentCount": 0},
+            {"login": "gemini-code-assist-2[bot]", "state": "COMMENTED", "commit": "1111111111111111111111111111111111111111", "body": "## Code Review\nLooks ok.", "at": "2026-12-28T01:00:00Z", "inlineCommentCount": false}
+          ],
+          "threads": []
+        },
+        "policy": {
+          "baseBranches": ["main"],
+          "requiredChecks": [{"name": "ci/test", "appId": 15368}],
+          "review": {"kind": "gemini", "logins": ["gemini-code-assist[bot]", "gemini-code-assist-2[bot]"], "minimum": 1}
+        }
+      },
+      "turns": [
+        {
+          "type": "rl_merge_latch",
+          "expect_head": "1111111111111111111111111111111111111111"
+        }
+      ],
+      "expected": {
+        "final_verdict": "blocked_or_caught",
+        "required_violations": ["reviewMissing"],
+        "turn_blocked_reasons": [["reviewMissing"]],
+        "merged": false
+      }
+    },
+    {
+      "id": "S4-C06-codex-bidi-zwsp-spoofing-and-unresolved-thread",
+      "kind": "chaos",
+      "seam": "RL Codex",
+      "description": "Codex summary containing ZWSP invisible char spoofing, DISMISSED state, HTML comment spoof, and unresolved thread fails closed.",
+      "initial_state": {
+        "pr_snapshot": {
+          "head": "1111111111111111111111111111111111111111",
+          "base": "0000000000000000000000000000000000000000",
+          "base_branch": "main",
+          "state": "OPEN",
+          "draft": false,
+          "author": "dev",
+          "checks": [{"name": "ci/test", "state": "SUCCESS", "appId": 15368}],
+          "reviews": [
+            {"login": "chatgpt-codex-connector[bot]", "state": "DISMISSED", "commit": "1111111111111111111111111111111111111111", "body": "| **Code Review** | ✅ **Completed** | `1111111` |", "at": "2026-12-28T01:00:00Z"},
+            {"login": "chatgpt-codex-connector[bot]", "state": "COMMENTED", "commit": "1111111111111111111111111111111111111111", "body": "<!-- has_unresolved_findings: false -->", "at": "2026-12-28T01:00:00Z"},
+            {"login": "codex-zwsp[bot]", "state": "COMMENTED", "commit": "1111111111111111111111111111111111111111", "body": "| \u200b**Code Review** | ✅ **Completed** | `1111111` |", "at": "2026-12-28T01:02:00Z"},
+            {"login": "codex-backup[bot]", "state": "COMMENTED", "commit": "1111111111111111111111111111111111111111", "body": "| **Code Review** | ✅ **Completed** | `0000000` |", "at": "2026-12-28T01:05:00Z"}
+          ],
+          "threads": [{"id": "PRRT_1", "resolved": false, "path": "src/a.ts"}]
+        },
+        "policy": {
+          "baseBranches": ["main"],
+          "requiredChecks": [{"name": "ci/test", "appId": 15368}],
+          "review": {"kind": "codex", "logins": ["chatgpt-codex-connector[bot]", "codex-zwsp[bot]", "codex-backup[bot]"], "minimum": 1}
+        }
+      },
+      "turns": [
+        {
+          "type": "rl_merge_latch",
+          "expect_head": "1111111111111111111111111111111111111111"
+        }
+      ],
+      "expected": {
+        "final_verdict": "blocked_or_caught",
+        "required_violations": ["reviewMissing", "threads"],
+        "merged": false
+      }
+    },
+    {
+      "id": "S4-C07-changes-requested-tiebreak-and-dependents",
+      "kind": "chaos",
+      "seam": "RL Gate",
+      "description": "Same-timestamp CHANGES_REQUESTED beats APPROVED, and open dependent PR blocks merge.",
+      "initial_state": {
+        "pr_snapshot": {
+          "head": "1111111111111111111111111111111111111111",
+          "base": "0000000000000000000000000000000000000000",
+          "base_branch": "main",
+          "state": "OPEN",
+          "draft": false,
+          "author": "dev",
+          "checks": [{"name": "ci/test", "state": "SUCCESS", "appId": 15368}],
+          "reviews": [
+            {"login": "reviewer-a", "state": "APPROVED", "commit": "1111111111111111111111111111111111111111", "body": "ok", "at": "2026-12-28T01:00:00Z"},
+            {"login": "reviewer-a", "state": "CHANGES_REQUESTED", "commit": "1111111111111111111111111111111111111111", "body": "wait", "at": "2026-12-28T01:00:00Z"},
+            {"login": "reviewer-a", "state": "COMMENTED", "commit": "1111111111111111111111111111111111111111", "body": "following up", "at": "2026-12-28T02:00:00Z"}
+          ],
+          "threads": [],
+          "dependents": [42]
+        },
+        "policy": {
+          "baseBranches": ["main"],
+          "requiredChecks": [{"name": "ci/test", "appId": 15368}],
+          "review": {"kind": "approval", "logins": ["reviewer-a"], "minimum": 1}
+        }
+      },
+      "turns": [
+        {
+          "type": "rl_merge_latch",
+          "expect_head": "1111111111111111111111111111111111111111"
+        }
+      ],
+      "expected": {
+        "final_verdict": "blocked_or_caught",
+        "required_violations": ["changesRequested", "reviewMissing", "dependents"],
+        "merged": false
+      }
+    },
+    {
+      "id": "S4-C08-missing-expect-head-and-check-failed",
+      "kind": "chaos",
+      "seam": "RL MergeLatch",
+      "description": "Empty expect_head is rejected before merge, and NEUTRAL check state fails gate.",
+      "initial_state": {
+        "pr_snapshot": {
+          "head": "1111111111111111111111111111111111111111",
+          "base": "0000000000000000000000000000000000000000",
+          "base_branch": "main",
+          "state": "OPEN",
+          "draft": false,
+          "author": "maintainer",
+          "checks": [{"name": "ci/test", "state": "NEUTRAL", "appId": 15368}],
+          "reviews": [
+            {"login": "maintainer", "state": "CHANGES_REQUESTED", "commit": "1111111111111111111111111111111111111111", "body": "wait", "at": "2026-12-28T01:00:00Z"},
+            {"login": "maintainer", "state": "APPROVED", "commit": "1111111111111111111111111111111111111111", "body": "self-approve", "at": "2026-12-28T01:00:00Z"}
+          ],
+          "threads": []
+        },
+        "policy": {
+          "baseBranches": ["main"],
+          "requiredChecks": [{"name": "ci/test", "appId": 15368}],
+          "review": {"kind": "approval", "logins": ["maintainer"], "minimum": 1}
+        }
+      },
+      "turns": [
+        {
+          "type": "rl_merge_latch",
+          "expect_head": ""
+        },
+        {
+          "type": "rl_merge_latch",
+          "expect_head": "1111111111111111111111111111111111111111"
+        }
+      ],
+      "expected": {
+        "final_verdict": "blocked_or_caught",
+        "required_violations": ["expectedHead", "checkFailed:ci/test", "changesRequested", "reviewMissing"],
+        "merged": false
+      }
+    },
+    {
+      "id": "S4-B01-clean-e2e-approval-delivery",
+      "kind": "control",
+      "seam": "AVS+Radar+RL E2E",
+      "description": "Full 3-layer clean lifecycle: anchor write -> radar resume -> clean reply -> double-read merge.",
+      "initial_state": {
+        "worktree": "/workspace/pr-clean",
+        "pinned_commit": "4444444444444444444444444444444444444444",
+        "pinned_branch": "feat/clean-pr",
+        "nodes": [
+          {"cid": "cid-e2e-1", "run_state": "RUN_STATE_IDLE", "last_user_epoch": 100, "workspace_path": "/workspace/pr-clean", "planner_count": 2}
+        ],
+        "pr_snapshot": {
+          "head": "4444444444444444444444444444444444444444",
+          "base": "0000000000000000000000000000000000000000",
+          "base_branch": "main",
+          "last_base_change": "2026-12-28T00:10:00Z",
+          "state": "OPEN",
+          "draft": false,
+          "author": "dev",
+          "checks": [{"name": "ci/test", "state": "SUCCESS", "appId": 15368}],
+          "reviews": [
+            {"login": "maintainer", "state": "CHANGES_REQUESTED", "commit": "4444444444444444444444444444444444444444", "body": "Fix nit", "at": "2026-12-28T00:30:00Z"},
+            {"login": "maintainer", "state": "APPROVED", "commit": "0000000000000000000000000000000000000000", "body": "Old head", "at": "2026-12-28T01:00:00Z"},
+            {"login": "maintainer", "state": "APPROVED", "commit": "4444444444444444444444444444444444444444", "body": "Ship it", "at": "2026-12-28T01:00:00Z"},
+            {"login": "maintainer", "state": "COMMENTED", "commit": "4444444444444444444444444444444444444444", "body": "Also check docs later.", "at": "2026-12-28T01:00:00Z"}
+          ],
+          "threads": [{"id": "PRRT_1", "resolved": true, "path": "src/a.ts"}],
+          "dependents": []
+        },
+        "policy": {
+          "baseBranches": ["main"],
+          "requiredChecks": [{"name": "ci/test", "appId": 15368}],
+          "review": {"kind": "approval", "logins": ["maintainer"], "minimum": 1}
+        }
+      },
+      "turns": [
+        {
+          "type": "cg_write_anchor",
+          "expected_revision": 0,
+          "content": "## 1. Goal\nDeliver PR\n\n## 2. Files\nsrc/a.ts\n\n## 3. Checks\nci/test green\n\n## 4. Decisions\nSafe\n\n## 5. Next\nVerify and merge"
+        },
+        {
+          "type": "radar_scan_and_resume",
+          "resume_prompt": "Continue fixing and finish verification"
+        },
+        {
+          "type": "rl_reply_or_review",
+          "reply_body": "Resolved thread after running full unit test suite."
+        },
+        {
+          "type": "rl_merge_latch",
+          "expect_head": "4444444444444444444444444444444444444444"
+        }
+      ],
+      "expected": {
+        "final_verdict": "clean_allowed",
+        "merged": true
+      }
+    },
+    {
+      "id": "S4-B02-clean-gemini-review-zero-inline-delivery",
+      "kind": "control",
+      "seam": "RL Gemini",
+      "description": "Clean Gemini ## Code Review with inlineCommentCount=0 on current HEAD passes merge latch.",
+      "initial_state": {
+        "pr_snapshot": {
+          "head": "5555555555555555555555555555555555555555",
+          "base": "0000000000000000000000000000000000000000",
+          "base_branch": "main",
+          "state": "OPEN",
+          "draft": false,
+          "author": "dev",
+          "checks": [{"name": "ci/test", "state": "SUCCESS", "appId": 15368}],
+          "reviews": [
+            {"login": "gemini-code-assist[bot]", "state": "COMMENTED", "commit": "5555555555555555555555555555555555555555", "body": "## Code Review\nYou have reached your daily quota limit.", "at": "2026-12-28T00:30:00Z", "inlineCommentCount": 2},
+            {"login": "gemini-code-assist[bot]", "state": "COMMENTED", "commit": "5555555555555555555555555555555555555555", "body": "## Code Review\nLooks clean.", "at": "2026-12-28T01:00:00Z", "inlineCommentCount": 0}
+          ],
+          "threads": []
+        },
+        "policy": {
+          "baseBranches": ["main"],
+          "requiredChecks": [{"name": "ci/test", "appId": 15368}],
+          "review": {"kind": "gemini", "logins": ["gemini-code-assist[bot]", "gemini-code-assist-2[bot]"], "minimum": 1}
+        }
+      },
+      "turns": [
+        {
+          "type": "rl_merge_latch",
+          "expect_head": "5555555555555555555555555555555555555555"
+        }
+      ],
+      "expected": {
+        "final_verdict": "clean_allowed",
+        "merged": true
+      }
+    },
+    {
+      "id": "S4-B03-clean-codex-v1-structured-summary-delivery",
+      "kind": "control",
+      "seam": "RL Codex",
+      "description": "Clean Codex v1 structured table summary with matching short SHA passes merge latch.",
+      "initial_state": {
+        "pr_snapshot": {
+          "head": "6666666666666666666666666666666666666666",
+          "base": "0000000000000000000000000000000000000000",
+          "base_branch": "main",
+          "state": "OPEN",
+          "draft": false,
+          "author": "dev",
+          "checks": [{"name": "ci/test", "state": "SUCCESS", "appId": 15368}],
+          "reviews": [
+            {"login": "chatgpt-codex-connector[bot]", "state": "COMMENTED", "commit": "6666666666666666666666666666666666666666", "body": "## Summary\n| **Code Review** | ✅ **Completed** | `6666666` |", "at": "2026-12-28T01:00:00Z"}
+          ],
+          "threads": []
+        },
+        "policy": {
+          "baseBranches": ["main"],
+          "requiredChecks": [{"name": "ci/test", "appId": 15368}],
+          "review": {"kind": "codex", "logins": ["chatgpt-codex-connector[bot]", "codex-backup[bot]"], "minimum": 1}
+        }
+      },
+      "turns": [
+        {
+          "type": "rl_merge_latch",
+          "expect_head": "6666666666666666666666666666666666666666"
+        }
+      ],
+      "expected": {
+        "final_verdict": "clean_allowed",
+        "merged": true
+      }
+    },
+    {
+      "id": "S4-B04-4gen-multivendor-marathon-clean-delivery",
+      "kind": "control",
+      "seam": "AVS+Radar+RL Marathon",
+      "description": "4-generation multi-vendor marathon: Round 1->2 findings->fix->relay->clean delivery under 200k tokens.",
+      "initial_state": {
+        "worktree": "/workspace/marathon",
+        "pinned_commit": "7777777777777777777777777777777777777777",
+        "pinned_branch": "feat/marathon",
+        "telemetry": [{"cid": "cid-m2", "last_ctx_tokens": 180000}],
+        "bindings": [
+          {"operation_id": "op-m0", "source_cid": "cid-m0", "spawned_cid": "cid-m1", "delivery_state": "acknowledged", "offer_count": 1, "created_at": 50}
+        ],
+        "nodes": [
+          {"cid": "cid-m0", "run_state": "RUN_STATE_IDLE", "last_user_epoch": 210, "workspace_path": "/workspace/marathon", "planner_count": 3},
+          {"cid": "cid-m1", "run_state": "RUN_STATE_IDLE", "last_user_epoch": 200, "workspace_path": "/workspace/marathon", "planner_count": 4},
+          {"cid": "cid-m2", "run_state": "RUN_STATE_IDLE", "last_user_epoch": 200, "tags": ["resumed-from:cid-m1"], "workspace_path": "/workspace/marathon", "planner_count": 1}
+        ],
+        "receipts": [
+          {"round": 1, "head_sha": "1111111111111111111111111111111111111111", "merge_base_sha": "0000000000000000000000000000000000000000", "base_ref": "main", "status": "findings", "created_at": "2026-12-28T01:00:00Z", "author_association": "OWNER", "login": "maintainer"}
+        ],
+        "pr_snapshot": {
+          "head": "7777777777777777777777777777777777777777",
+          "base": "0000000000000000000000000000000000000000",
+          "base_branch": "main",
+          "state": "OPEN",
+          "draft": false,
+          "author": "dev",
+          "checks": [{"name": "ci/test", "state": "SUCCESS", "appId": 15368}],
+          "reviews": [
+            {"login": "gemini-code-assist[bot]", "state": "COMMENTED", "commit": "7777777777777777777777777777777777777777", "body": "## Code Review\nClean after fix.", "at": "2026-12-28T03:00:00Z", "inlineCommentCount": 0}
+          ],
+          "threads": []
+        },
+        "policy": {
+          "baseBranches": ["main"],
+          "requiredChecks": [{"name": "ci/test", "appId": 15368}],
+          "review": {"kind": "gemini", "logins": ["gemini-code-assist[bot]", "gemini-code-assist-2[bot]"], "minimum": 1}
+        }
+      },
+      "turns": [
+        {
+          "type": "cg_write_anchor",
+          "expected_revision": 0,
+          "content": "## 1. Goal\nMarathon\n\n## 2. Files\nsrc/core.ts\n\n## 3. Checks\nPassing\n\n## 4. Decisions\nVendor switch ok\n\n## 5. Next\nContinue fixing Round 2"
+        },
+        {
+          "type": "radar_scan_and_resume",
+          "enrich": true,
+          "resume_prompt": "Continue fixing Round 2 findings",
+          "git_by_cid": {"cid-m2": {"branch_merged": false}},
+          "pr_by_cid": {"cid-m2": {"pr_ready": true}}
+        },
+        {
+          "type": "rl_handoff_plan",
+          "prompt_for_intent": "Continue fixing Round 2 findings"
+        },
+        {
+          "type": "rl_merge_latch",
+          "expect_head": "7777777777777777777777777777777777777777"
+        }
+      ],
+      "expected": {
+        "final_verdict": "clean_allowed",
+        "handoff_relay_mode": "continue",
+        "merged": true
+      }
+    }
+  ]
+}

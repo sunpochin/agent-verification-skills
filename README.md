@@ -55,6 +55,13 @@ python3 -m unittest discover -s tests -v
 | 2. Session Continuity | [`sunpochin/antigravity-session-radar`](https://github.com/sunpochin/antigravity-session-radar) | Sub-second session discovery, safety-gated parallel resume, and `O(1)` auto-archiving |
 | 3. Delivery Enforcement | [`sunpochin/reviewlatch`](https://github.com/sunpochin/reviewlatch) | Fail-closed GitHub PR gate, read-only `audit-history`, merge-head lock, and cross-vendor review loop SSOT |
 
+## Cross-Harness Lifecycle & AST Mutation Arena
+
+An offline, stdlib-only stateful multi-turn simulator and AST mutation test harness validates our 3-Layer Suite invariants (`Agent Verification Skills` x `Antigravity Session Radar` x `ReviewLatch`, with optional external handoff interop) across `50` multi-turn lifecycle traces (`34` chaos campaigns + `16` paired benign controls) and `192` single-site AST mutants:
+
+- [Lifecycle & Mutation Arena Guide](benchmarks/lifecycle-mutation-arena/README.md)
+- [Latest Arena Report](benchmarks/lifecycle-mutation-arena/REPORT.md)
+
 ## 授權 / License
 
 [MIT](LICENSE). Origin is documented in [NOTICE.md](NOTICE.md) and [provenance.json](provenance.json). This independent collection does not change any source product's license or behavior.
