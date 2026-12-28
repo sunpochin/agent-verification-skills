@@ -10,7 +10,6 @@ import json
 import os
 import sys
 import tokenize
-from dataclasses import dataclass, field
 from pathlib import Path
 
 # 在使用者明確指定的 --pure-dir 內僅跳過 VCS 與第三方快取，不跳過名為 build/、dist/、coverage/、venv/ 的純領域子套件。
@@ -141,11 +140,14 @@ REMEDIATION_SYNTAX = (
 )
 
 
-@dataclass
 class _LexicalScope:
-    locals: set[str] = field(default_factory=set)
-    aliases: dict[str, str] = field(default_factory=dict)
-    globals_declared: set[str] = field(default_factory=set)
+    # 使用原生 __slots__ 取代 @dataclass + PEP 563 字串型別註記，避免 Python 3.10–3.12 在 importlib 動態載入但未註冊 sys.modules 時存取 None.__dict__。
+    __slots__ = ("locals", "aliases", "globals_declared")
+
+    def __init__(self) -> None:
+        self.locals: set[str] = set()
+        self.aliases: dict[str, str] = {}
+        self.globals_declared: set[str] = set()
 
 
 def _split_csv_items(values: list[str]) -> list[str]:

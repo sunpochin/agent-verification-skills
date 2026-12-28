@@ -24,6 +24,7 @@ NODE_BIN = shutil.which("node")
 spec = importlib.util.spec_from_file_location("py_import_boundary", PY_IMPORT_BOUNDARY_SCRIPT)
 assert spec is not None and spec.loader is not None
 py_boundary = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = py_boundary
 spec.loader.exec_module(py_boundary)
 
 
