@@ -1073,6 +1073,25 @@ class CodeRabbitSandboxHardeningTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             build_landlock_plan(nested_ro_policy, abi_version=6)
 
+        # Landlock 無法在已授權根目錄內挖洞遮罩 denied_secret_paths（含 workspace/writable/read_only），須 fail-closed
+        for secret_cfg in (
+            {"workspace": "/home/example/ws", "denied_secret_paths": ["/home/example/ws/.env.secret"]},
+            {
+                "workspace": "/home/example/ws",
+                "writable_paths": ["/home/example/cache"],
+                "denied_secret_paths": ["/home/example/cache/token.json"],
+            },
+            {
+                "workspace": "/home/example/ws",
+                "read_only_paths": ["/opt/tools"],
+                "denied_secret_paths": ["/opt/tools/private.key"],
+            },
+        ):
+            with self.subTest(secret_cfg=secret_cfg):
+                secret_policy = load_policy(secret_cfg, check_symlinks=False)
+                with self.assertRaises(ValueError):
+                    build_landlock_plan(secret_policy, abi_version=6)
+
         proc = subprocess.run(
             [sys.executable, "-m", "tools.sandbox", "classify", "--unknown-flag"],
             cwd=ROOT,

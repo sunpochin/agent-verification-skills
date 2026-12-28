@@ -223,6 +223,16 @@ def build_landlock_plan(
                     "keep read-only paths outside writable roots or use bwrap/Seatbelt"
                 )
 
+    # Landlock 僅為白名單授權機制，無法在已放行的根目錄內挖洞遮罩機敏路徑；遇到重疊必須 fail-closed 避免洩漏機敏檔。
+    allowed_roots = (*writable_roots, *LANDLOCK_SYSTEM_RO_PATHS, *policy.read_only_paths)
+    for secret_path in policy.effective_denied_secret_paths():
+        for aroot in allowed_roots:
+            if _is_within_or_equal(secret_path, aroot):
+                raise ValueError(
+                    f"Landlock cannot carve out denied secret path {secret_path!r} inside allowed root {aroot!r}; "
+                    "move secret paths outside allowed roots or use bwrap/Seatbelt"
+                )
+
     # ABI < 4 無法在核心層限制 TCP；要求網路封鎖時絕不可靜默 fail-open，除非呼叫者明確在外部 netns 下停用檢查。
     if (
         abi_version is not None
