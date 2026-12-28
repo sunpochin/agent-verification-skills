@@ -1,0 +1,495 @@
+"""檔案用途：定義沙盒策略結構、路徑與網域嚴格驗證（拒絕控制字元、遍歷與符號連結）。所在層：沙盒工具。主要關聯：tools/sandbox/profile_generator.py、tools/sandbox/classifier.py、tests/test_sandbox.py。"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+import re
+import sys
+from typing import Any, Mapping, Sequence
+
+POLICY_SCHEMA_VERSION = "1.0"
+
+ALLOWED_NETWORK_MODES = frozenset({"deny", "proxy_only", "allowlist"})
+
+# 禁止將系統根目錄或整台機器的家目錄根層級設為可寫工作區，防止策略設定失誤造成大範圍破壞。
+FORBIDDEN_WORKSPACE_ROOTS = frozenset(
+    {
+        "/",
+        "/bin",
+        "/boot",
+        "/dev",
+        "/etc",
+        "/home",
+        "/lib",
+        "/lib64",
+        "/Library",
+        "/opt",
+        "/private",
+        "/private/etc",
+        "/private/var",
+        "/proc",
+        "/root",
+        "/run",
+        "/sbin",
+        "/sys",
+        "/System",
+        "/Users",
+        "/usr",
+        "/var",
+    }
+)
+
+# read_only_paths 仍禁止直接掛載整顆根目錄、敏感系統設定或整層使用者家目錄，避免將憑證目錄間接暴露給沙盒。
+FORBIDDEN_READ_ONLY_ROOTS = frozenset(
+    {
+        "/",
+        "/etc",
+        "/private/etc",
+        "/home",
+        "/Users",
+        "/root",
+        "/run",
+        "/var/run",
+        "/private/var/run",
+    }
+)
+
+# 預設必須阻擋讀取與寫入的敏感目錄與檔案（相對於家目錄或工作區）。
+DEFAULT_HOME_SECRET_SUBPATHS: tuple[str, ...] = (
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".kube",
+    ".docker",
+    ".azure",
+    ".config/gh",
+    ".config/gcloud",
+    ".local/share/keyrings",
+    ".npmrc",
+    ".pypirc",
+    ".netrc",
+    ".git-credentials",
+    "Library/Keychains",
+)
+
+DEFAULT_SYSTEM_SECRET_PATHS: tuple[str, ...] = (
+    "/etc/shadow",
+    "/etc/gshadow",
+    "/var/run/docker.sock",
+    "/private/var/run/docker.sock",
+    "/run/docker.sock",
+)
+
+# 任何路徑中皆須拒絕的敏感檔名特徵（用於 Seatbelt regex 與 bwrap 遮罩）。
+DEFAULT_SECRET_FILENAME_PATTERNS: tuple[str, ...] = (
+    r"^.*/\.env(\.[^/]+)?$",
+    r"^.*/\.envrc$",
+    r"^.*/\.(npmrc|pypirc|netrc|git-credentials)$",
+    r"^.*/(id_rsa|id_ed25519|id_ecdsa|id_dsa)$",
+    r"^.*/credentials\.json$",
+    r"^.*/service-account[^/]*\.json$",
+    r"^.*/[^/]+\.(pem|key|p12|pfx|p8|jks|keystore|kdbx)$",
+    r"^.*/\.(ssh|aws|gnupg|kube|azure|docker)(/.*)?$",
+    r"^.*/\.config/(gh|gcloud)(/.*)?$",
+    r"^.*/Library/Keychains(/.*)?$",
+)
+
+# 以純 ASCII 跳脫表示控制字元、雙向排版與隱形字元，防止策略路徑或網域藏匿注入字元。
+BIDI_CONTROL_RE = re.compile(r"[\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c]")
+INVISIBLE_UNICODE_RE = re.compile(
+    r"[\u200b-\u200d\u2060-\u2064\ufeff\u00ad\u034f\u180e\U000e0000-\U000e007f\U000e0100-\U000e01ef]"
+)
+CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f\u0080-\u009f]")
+
+# 拒絕反斜線、引號、分號與 shell/Scheme 注入字元；保留一般資料夾可能出現的空白與括號，並由輸出層額外跳脫。
+FORBIDDEN_PATH_CHAR_RE = re.compile(r'["\'\\;`$<>|*?\r\n]')
+
+# RFC 1035/1123 風格網域驗證（不接受空白、控制字元、通配符或帶 scheme 的 URL）。
+DOMAIN_RE = re.compile(
+    r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$"
+)
+
+ALLOWED_POLICY_KEYS = frozenset(
+    {
+        "schema_version",
+        "workspace",
+        "home_dir",
+        "temp_dir",
+        "read_only_paths",
+        "writable_paths",
+        "denied_secret_paths",
+        "network_mode",
+        "allowed_domains",
+        "proxy_port",
+        "proxy_socket",
+        "allow_subprocess_exec",
+        "block_secret_env_vars",
+    }
+)
+
+MAX_PATH_LIST_ITEMS = 64
+MAX_ALLOWED_DOMAINS = 128
+
+# macOS 系統根目錄保留 /tmp、/var、/etc 指向 /private/* 的相容符號連結；只放行這三個系統連結，其餘符號連結一律拒絕。
+DARWIN_SYSTEM_COMPAT_SYMLINKS = frozenset({"/tmp", "/var", "/etc"})
+
+
+class PolicyValidationError(ValueError):
+    """沙盒策略驗證失敗時拋出，保留完整錯誤清單以便機器與人工判讀。"""
+
+    def __init__(self, errors: Sequence[str]):
+        self.errors = tuple(errors)
+        super().__init__("; ".join(self.errors))
+
+
+@dataclass(frozen=True)
+class SandboxPolicy:
+    """經嚴格驗證且正規化後的不可變沙盒策略。"""
+
+    workspace: str
+    home_dir: str | None = None
+    temp_dir: str = "/tmp"
+    read_only_paths: tuple[str, ...] = ()
+    writable_paths: tuple[str, ...] = ()
+    denied_secret_paths: tuple[str, ...] = ()
+    network_mode: str = "deny"
+    allowed_domains: tuple[str, ...] = ()
+    proxy_port: int = 3128
+    proxy_socket: str | None = None
+    allow_subprocess_exec: bool = True
+    block_secret_env_vars: bool = True
+    schema_version: str = POLICY_SCHEMA_VERSION
+
+    def effective_denied_secret_paths(self) -> tuple[str, ...]:
+        """彙整系統敏感路徑、家目錄敏感子路徑與使用者自訂敏感路徑（去重且保序）。"""
+        combined: list[str] = list(DEFAULT_SYSTEM_SECRET_PATHS)
+        if self.home_dir is not None:
+            base = self.home_dir.rstrip("/")
+            for rel in DEFAULT_HOME_SECRET_SUBPATHS:
+                combined.append(f"{base}/{rel}")
+        combined.extend(self.denied_secret_paths)
+        seen: set[str] = set()
+        ordered: list[str] = []
+        for item in combined:
+            if item not in seen:
+                seen.add(item)
+                ordered.append(item)
+        return tuple(ordered)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "workspace": self.workspace,
+            "home_dir": self.home_dir,
+            "temp_dir": self.temp_dir,
+            "read_only_paths": list(self.read_only_paths),
+            "writable_paths": list(self.writable_paths),
+            "denied_secret_paths": list(self.denied_secret_paths),
+            "network_mode": self.network_mode,
+            "allowed_domains": list(self.allowed_domains),
+            "proxy_port": self.proxy_port,
+            "proxy_socket": self.proxy_socket,
+            "allow_subprocess_exec": self.allow_subprocess_exec,
+            "block_secret_env_vars": self.block_secret_env_vars,
+        }
+
+
+def find_unsafe_text_issues(value: str) -> list[str]:
+    """檢查字串是否含有空位元組、控制字元、雙向偽裝或隱形 Unicode。"""
+    issues: list[str] = []
+    if "\x00" in value:
+        issues.append("null-byte")
+    if CONTROL_CHAR_RE.search(value):
+        issues.append("control-character")
+    if BIDI_CONTROL_RE.search(value):
+        issues.append("bidi-control")
+    if INVISIBLE_UNICODE_RE.search(value):
+        issues.append("invisible-unicode")
+    return issues
+
+
+def _has_disallowed_symlink_component(normalized_path: str) -> bool:
+    """逐層檢查已存在的路徑元件是否為符號連結，防止透過中繼目錄 symlink 逃逸邊界。"""
+    parts = [part for part in normalized_path.split("/") if part]
+    current = Path("/")
+    for part in parts:
+        current = current / part
+        try:
+            is_link = current.is_symlink()
+        except OSError:
+            # 無法安全判斷時採取 fail-closed。
+            return True
+        if is_link:
+            if sys.platform == "darwin" and current.as_posix() in DARWIN_SYSTEM_COMPAT_SYMLINKS:
+                continue
+            return True
+    return False
+
+
+def validate_posix_path(
+    raw_value: Any,
+    field_name: str,
+    *,
+    forbid_system_roots: bool = False,
+    check_symlinks: bool = True,
+) -> tuple[str | None, list[str]]:
+    """驗證並正規化 POSIX 絕對路徑；拒絕遍歷、注入字元、控制字元與符號連結。"""
+    errors: list[str] = []
+    if not isinstance(raw_value, str) or not raw_value:
+        return None, [f"{field_name}: must be a non-empty string"]
+
+    for issue in find_unsafe_text_issues(raw_value):
+        errors.append(f"{field_name}: {issue}")
+    if FORBIDDEN_PATH_CHAR_RE.search(raw_value):
+        errors.append(f"{field_name}: forbidden-path-character")
+    if not raw_value.startswith("/"):
+        errors.append(f"{field_name}: must be an absolute POSIX path")
+
+    # 在任何正規化前直接檢查原始片段，防止 /workspace/../etc 被靜默摺疊成合法路徑。
+    raw_segments = raw_value.split("/")
+    if any(seg in {".", ".."} for seg in raw_segments):
+        errors.append(f"{field_name}: path-traversal-segment")
+    if "//" in raw_value:
+        errors.append(f"{field_name}: duplicate-slash")
+
+    if errors:
+        return None, errors
+
+    normalized = "/" if raw_value == "/" else raw_value.rstrip("/")
+    if forbid_system_roots and normalized in FORBIDDEN_WORKSPACE_ROOTS:
+        return None, [f"{field_name}: forbidden-root-path"]
+
+    if check_symlinks and _has_disallowed_symlink_component(normalized):
+        return None, [f"{field_name}: symlink-not-allowed"]
+
+    return normalized, []
+
+
+def _is_path_within_or_equal(path: str, parent: str) -> bool:
+    if path == parent:
+        return True
+    prefix = "/" if parent == "/" else parent.rstrip("/") + "/"
+    return path.startswith(prefix)
+
+
+def _path_overlaps_secret(path: str, secret_paths: Sequence[str]) -> bool:
+    """檢查允許掛載的路徑是否直接指向敏感目錄／檔案或其子路徑。"""
+    for secret in secret_paths:
+        if _is_path_within_or_equal(path, secret):
+            return True
+    for pattern in DEFAULT_SECRET_FILENAME_PATTERNS:
+        if re.match(pattern, path):
+            return True
+    return False
+
+
+def validate_domain(raw_domain: Any, field_name: str) -> tuple[str | None, list[str]]:
+    """驗證外連白名單網域，要求小寫標準主機名稱並拒絕控制字元與通配符。"""
+    if not isinstance(raw_domain, str) or not raw_domain:
+        return None, [f"{field_name}: must be a non-empty string"]
+    issues = find_unsafe_text_issues(raw_domain)
+    if issues:
+        return None, [f"{field_name}: {issue}" for issue in issues]
+    candidate = raw_domain.strip().lower()
+    if candidate != raw_domain or not DOMAIN_RE.fullmatch(candidate):
+        return None, [f"{field_name}: invalid-domain"]
+    return candidate, []
+
+
+def _validate_path_sequence(
+    raw_items: Any,
+    field_name: str,
+    *,
+    forbid_system_roots: bool = False,
+    check_symlinks: bool = True,
+) -> tuple[tuple[str, ...], list[str]]:
+    if not isinstance(raw_items, (list, tuple)):
+        return (), [f"{field_name}: must be a list of paths"]
+    if len(raw_items) > MAX_PATH_LIST_ITEMS:
+        return (), [f"{field_name}: exceeds max length {MAX_PATH_LIST_ITEMS}"]
+    errors: list[str] = []
+    normalized_items: list[str] = []
+    seen: set[str] = set()
+    for idx, item in enumerate(raw_items):
+        norm, item_errors = validate_posix_path(
+            item,
+            f"{field_name}[{idx}]",
+            forbid_system_roots=forbid_system_roots,
+            check_symlinks=check_symlinks,
+        )
+        if item_errors:
+            errors.extend(item_errors)
+        elif norm is not None and norm not in seen:
+            seen.add(norm)
+            normalized_items.append(norm)
+    return tuple(normalized_items), errors
+
+
+def validate_policy_dict(
+    data: Any,
+    *,
+    check_symlinks: bool = True,
+) -> tuple[SandboxPolicy | None, list[str]]:
+    """驗證並解析策略字典；採取 fail-closed，任何未知鍵、型別錯誤或危險路徑皆回傳錯誤清單。"""
+    if not isinstance(data, Mapping):
+        return None, ["policy: must be a plain JSON object"]
+
+    errors: list[str] = []
+    unknown_keys = sorted(str(k) for k in data.keys() if k not in ALLOWED_POLICY_KEYS)
+    if unknown_keys:
+        errors.append(f"policy: unknown keys: {', '.join(unknown_keys)}")
+
+    schema_version = data.get("schema_version", POLICY_SCHEMA_VERSION)
+    if not isinstance(schema_version, str) or schema_version != POLICY_SCHEMA_VERSION:
+        errors.append(f"schema_version: must equal {POLICY_SCHEMA_VERSION!r}")
+
+    workspace, ws_errors = validate_posix_path(
+        data.get("workspace"),
+        "workspace",
+        forbid_system_roots=True,
+        check_symlinks=check_symlinks,
+    )
+    errors.extend(ws_errors)
+
+    home_dir: str | None = None
+    if data.get("home_dir") is not None:
+        home_dir, home_errors = validate_posix_path(
+            data.get("home_dir"),
+            "home_dir",
+            forbid_system_roots=True,
+            check_symlinks=check_symlinks,
+        )
+        errors.extend(home_errors)
+
+    temp_dir_raw = data.get("temp_dir", "/tmp")
+    temp_dir, temp_errors = validate_posix_path(
+        temp_dir_raw,
+        "temp_dir",
+        forbid_system_roots=True,
+        check_symlinks=check_symlinks,
+    )
+    errors.extend(temp_errors)
+
+    read_only_paths, ro_errors = _validate_path_sequence(
+        data.get("read_only_paths", []),
+        "read_only_paths",
+        forbid_system_roots=False,
+        check_symlinks=check_symlinks,
+    )
+    errors.extend(ro_errors)
+
+    writable_paths, rw_errors = _validate_path_sequence(
+        data.get("writable_paths", []),
+        "writable_paths",
+        forbid_system_roots=True,
+        check_symlinks=check_symlinks,
+    )
+    errors.extend(rw_errors)
+
+    denied_secret_paths, secret_errors = _validate_path_sequence(
+        data.get("denied_secret_paths", []),
+        "denied_secret_paths",
+        forbid_system_roots=False,
+        check_symlinks=False,
+    )
+    errors.extend(secret_errors)
+
+    network_mode = data.get("network_mode", "deny")
+    if not isinstance(network_mode, str) or network_mode not in ALLOWED_NETWORK_MODES:
+        errors.append(
+            f"network_mode: must be one of {sorted(ALLOWED_NETWORK_MODES)}"
+        )
+
+    raw_domains = data.get("allowed_domains", [])
+    allowed_domains: list[str] = []
+    if not isinstance(raw_domains, (list, tuple)):
+        errors.append("allowed_domains: must be a list of domain names")
+    elif len(raw_domains) > MAX_ALLOWED_DOMAINS:
+        errors.append(f"allowed_domains: exceeds max length {MAX_ALLOWED_DOMAINS}")
+    else:
+        seen_domains: set[str] = set()
+        for idx, raw_dom in enumerate(raw_domains):
+            dom, dom_errors = validate_domain(raw_dom, f"allowed_domains[{idx}]")
+            if dom_errors:
+                errors.extend(dom_errors)
+            elif dom is not None and dom not in seen_domains:
+                seen_domains.add(dom)
+                allowed_domains.append(dom)
+
+    if network_mode == "allowlist" and not allowed_domains:
+        errors.append("allowed_domains: must be non-empty when network_mode is 'allowlist'")
+    if network_mode == "deny" and allowed_domains:
+        errors.append("allowed_domains: must be empty when network_mode is 'deny'")
+
+    proxy_port = data.get("proxy_port", 3128)
+    # Python 中 bool 是 int 子類別，必須先排除 bool 以避免 True/False 被當成埠號 1/0。
+    if isinstance(proxy_port, bool) or not isinstance(proxy_port, int) or not (1024 <= proxy_port <= 65535):
+        errors.append("proxy_port: must be an integer between 1024 and 65535")
+
+    proxy_socket: str | None = None
+    if data.get("proxy_socket") is not None:
+        proxy_socket, sock_errors = validate_posix_path(
+            data.get("proxy_socket"),
+            "proxy_socket",
+            forbid_system_roots=True,
+            check_symlinks=check_symlinks,
+        )
+        errors.extend(sock_errors)
+        if network_mode == "deny":
+            errors.append("proxy_socket: must not be set when network_mode is 'deny'")
+
+    allow_subprocess_exec = data.get("allow_subprocess_exec", True)
+    if not isinstance(allow_subprocess_exec, bool):
+        errors.append("allow_subprocess_exec: must be a boolean")
+
+    block_secret_env_vars = data.get("block_secret_env_vars", True)
+    if not isinstance(block_secret_env_vars, bool):
+        errors.append("block_secret_env_vars: must be a boolean")
+
+    if errors or workspace is None or temp_dir is None:
+        return None, errors
+
+    candidate = SandboxPolicy(
+        workspace=workspace,
+        home_dir=home_dir,
+        temp_dir=temp_dir,
+        read_only_paths=read_only_paths,
+        writable_paths=writable_paths,
+        denied_secret_paths=denied_secret_paths,
+        network_mode=network_mode,
+        allowed_domains=tuple(allowed_domains),
+        proxy_port=proxy_port,
+        proxy_socket=proxy_socket,
+        allow_subprocess_exec=allow_subprocess_exec,
+        block_secret_env_vars=block_secret_env_vars,
+        schema_version=schema_version,
+    )
+
+    # 拒絕將敏感憑證目錄或檔案掛載成 workspace、read_only_paths 或 writable_paths。
+    if candidate.workspace in {"/tmp", "/private/tmp"}:
+        errors.append("workspace: must be a dedicated subdirectory, not shared /tmp")
+    effective_secrets = candidate.effective_denied_secret_paths()
+    if _path_overlaps_secret(candidate.workspace, effective_secrets):
+        errors.append("workspace: overlaps protected secret path")
+    if candidate.home_dir is not None and candidate.workspace == candidate.home_dir:
+        errors.append("workspace: must not equal home_dir")
+    for idx, p in enumerate(candidate.read_only_paths):
+        if p in FORBIDDEN_READ_ONLY_ROOTS or (candidate.home_dir is not None and p == candidate.home_dir):
+            errors.append(f"read_only_paths[{idx}]: forbidden broad root or home_dir")
+        elif _path_overlaps_secret(p, effective_secrets):
+            errors.append(f"read_only_paths[{idx}]: overlaps protected secret path")
+    for idx, p in enumerate(candidate.writable_paths):
+        if _path_overlaps_secret(p, effective_secrets):
+            errors.append(f"writable_paths[{idx}]: overlaps protected secret path")
+
+    if errors:
+        return None, errors
+    return candidate, []
+
+
+def load_policy(data: Any, *, check_symlinks: bool = True) -> SandboxPolicy:
+    """載入並驗證策略，失敗時直接拋出 PolicyValidationError。"""
+    policy, errors = validate_policy_dict(data, check_symlinks=check_symlinks)
+    if errors or policy is None:
+        raise PolicyValidationError(errors)
+    return policy

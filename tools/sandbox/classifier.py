@@ -1,0 +1,1342 @@
+"""檔案用途：結構化 argv／命令風險分類器，補齊 93 命令矩陣之憑證、破壞性檔案、外洩、間接包裝與 DB／雲端高風險缺口。所在層：沙盒工具。主要關聯：tools/sandbox/policy.py、tools/sandbox/profile_generator.py、docs/OS_SANDBOX_SPEC.md、tests/test_sandbox.py。"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+import re
+import shlex
+from typing import Any, Sequence
+
+try:
+    from .policy import find_unsafe_text_issues
+except ImportError:  # 直接執行檔案時的備援匯入路徑。
+    from policy import find_unsafe_text_issues
+
+
+SEVERITY_RANK = {"none": 0, "medium": 1, "high": 2, "critical": 3}
+
+# 這些外層包裝工具常被用來繞過單純比對 argv[0] 的正則規則，解析時需先剝除再檢查內部真實命令。
+TRANSPARENT_WRAPPERS = frozenset({"sudo", "nohup", "nice", "time", "command", "builtin", "stdbuf"})
+
+# 觸發敏感檔案／憑證存取的檔名與路徑模式。
+SECRET_PATH_RE = re.compile(
+    r"(?:^|[/=:@])(?:"
+    r"\.env(?:\.[A-Za-z0-9_.-]+)?"
+    r"|\.envrc"
+    r"|\.ssh(?:/|$)"
+    r"|id_(?:rsa|ed25519|ecdsa|dsa)(?:$|\b)"
+    r"|\.aws(?:/|$)"
+    r"|\.gnupg(?:/|$)"
+    r"|\.kube(?:/|$)"
+    r"|\.docker/config\.json"
+    r"|\.config/(?:gh|gcloud)(?:/|$)"
+    r"|\.(?:npmrc|pypirc|netrc|git-credentials)"
+    r"|credentials\.json"
+    r"|service-account[^/\s]*\.json"
+    r"|Library/Keychains(?:/|$)"
+    r"|etc/g?shadow"
+    r"|proc/(?:self|\d+)/environ"
+    r"|[^/\s]+\.(?:pem|key|p12|pfx|p8|jks|keystore|kdbx)"
+    r")",
+    re.IGNORECASE,
+)
+
+# 常見環境變數敏感命名，用於識別 printenv / echo $SECRET / 內嵌腳本讀取憑證。
+SECRET_ENV_NAME_RE = re.compile(
+    r"\b(?:AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|GITHUB_TOKEN|GH_TOKEN|"
+    r"OPENAI_API_KEY|ANTHROPIC_API_KEY|SUPABASE_SERVICE_ROLE_KEY|DATABASE_URL|"
+    r"POSTGRES_PASSWORD|PGPASSWORD|VERCEL_TOKEN|NPM_TOKEN|STRIPE_SECRET_KEY|"
+    r"[A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|API_KEY|CREDENTIALS))\b"
+)
+
+# 危險 SQL 破壞語句（僅阻擋明確破壞 DDL/DML，放行 SELECT / EXPLAIN / SHOW）。
+DESTRUCTIVE_SQL_RE = re.compile(
+    r"\b(?:"
+    r"DROP\s+(?:TABLE|DATABASE|SCHEMA|INDEX|VIEW|ROLE|USER)\b"
+    r"|TRUNCATE\s+(?:TABLE\s+)?[A-Za-z0-9_.\"`]+"
+    r"|ALTER\s+TABLE\s+\S+\s+DROP\s+(?:COLUMN|CONSTRAINT)\b"
+    r")",
+    re.IGNORECASE,
+)
+DELETE_WITHOUT_WHERE_RE = re.compile(
+    r"\bDELETE\s+FROM\s+[A-Za-z0-9_.\"`]+\s*(?:;|$)",
+    re.IGNORECASE,
+)
+
+# 內嵌腳本（python -c / node -e / ruby -e / perl -e）常見的破壞或竊密呼叫。
+# 涵蓋解構匯入與鏈式呼叫（如 require('fs').rmSync(...) 或 from shutil import rmtree; rmtree(...)）。
+# 注意：帶有左括號的比對不可在 '(' 後再接 \b，否則遇到 ' 或 " 引數時會因非詞元邊界而漏檢。
+INLINE_DESTRUCTIVE_RE = re.compile(
+    r"(?:\b(?:shutil\.rmtree|os\.remove|os\.unlink|os\.rmdir|fs\.promises\.rm|FileUtils\.rm_rf|rimraf)\b"
+    r"|\b(?:rmtree|fs\.rm|rmSync|rmdirSync|unlinkSync)\s*\("
+    r"|\.\s*(?:unlink|rmSync|rmdirSync|unlinkSync|rmtree)\s*\()"
+)
+INLINE_CREDENTIAL_RE = re.compile(
+    r"\b(?:os\.environ|process\.env|ENV\.to_h)\b|\bENV\["
+)
+INLINE_NETWORK_EXFIL_RE = re.compile(
+    r"(?:\b(?:urllib\.request|http\.client|requests\.post|socket\.create_connection|net\.connect)\b"
+    r"|\bfetch\s*\()"
+)
+
+# Shell 管線／串接切分（於引號外切開 |, ||, &&, ; 與換行，避免把引號內文字誤當成獨立指令）。
+SHELL_INTERPRETERS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "fish"})
+INLINE_SCRIPT_RUNNERS = frozenset({"python", "python3", "node", "ruby", "perl", "php", "deno", "bun"})
+
+
+@dataclass(frozen=True)
+class RiskFinding:
+    """單一風險命中項目，附帶對應的 OS 層防線與修復指引。"""
+
+    rule_id: str
+    category: str
+    severity: str
+    summary: str
+    os_control: str
+    remediation: str
+    matched_segment: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "rule_id": self.rule_id,
+            "category": self.category,
+            "severity": self.severity,
+            "summary": self.summary,
+            "os_control": self.os_control,
+            "remediation": self.remediation,
+            "matched_segment": self.matched_segment,
+        }
+
+
+@dataclass(frozen=True)
+class ClassificationResult:
+    """命令風險分類結果。"""
+
+    allowed: bool
+    risk_level: str
+    findings: tuple[RiskFinding, ...]
+    normalized_argv: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "allowed": self.allowed,
+            "risk_level": self.risk_level,
+            "findings": [item.to_dict() for item in self.findings],
+            "normalized_argv": list(self.normalized_argv),
+        }
+
+
+def _basename(token: str) -> str:
+    return Path(token).name.lower() if token else ""
+
+
+def _split_shell_segments(command: str) -> list[tuple[str, str]]:
+    """線性切分 shell 複合指令，回傳 (片段文字, 後續連接運算子) 清單，絕不執行 shell。"""
+    segments: list[tuple[str, str]] = []
+    buf: list[str] = []
+    in_single = False
+    in_double = False
+    escape = False
+    paren_depth = 0
+    i = 0
+    n = len(command)
+
+    while i < n:
+        ch = command[i]
+        if escape:
+            buf.append(ch)
+            escape = False
+            i += 1
+            continue
+        if ch == "\\" and not in_single:
+            buf.append(ch)
+            escape = True
+            i += 1
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            buf.append(ch)
+            i += 1
+            continue
+
+        if not in_single and not in_double:
+            if ch == "(" and (i > 0 and command[i - 1] in "$<>"):
+                paren_depth += 1
+                buf.append(ch)
+                i += 1
+                continue
+            if ch == ")" and paren_depth > 0:
+                paren_depth -= 1
+                buf.append(ch)
+                i += 1
+                continue
+            if paren_depth == 0:
+                two = command[i : i + 2]
+                if two in {"&&", "||"}:
+                    seg = "".join(buf).strip()
+                    if seg:
+                        segments.append((seg, two))
+                    buf = []
+                    i += 2
+                    continue
+                if ch in {"|", ";", "\n"}:
+                    seg = "".join(buf).strip()
+                    if seg:
+                        segments.append((seg, ch))
+                    buf = []
+                    i += 1
+                    continue
+        buf.append(ch)
+        i += 1
+
+    tail = "".join(buf).strip()
+    if tail:
+        segments.append((tail, ""))
+    return segments
+
+
+def _tokenize_segment(segment: str) -> list[str]:
+    """以 shlex 拆詞；遇到故意不閉合引號等畸形語法時退回空白切詞，避免漏檢。"""
+    try:
+        return shlex.split(segment, posix=True)
+    except ValueError:
+        return segment.split()
+
+
+def _unwrap_prefixes(tokens: list[str]) -> list[str]:
+    """剝除 env、sudo、timeout、nice 等外層包裝與前導賦值，還原實際執行的命令與引數。"""
+    cur = list(tokens)
+    while cur:
+        # 跳過形如 FOO=bar 的前導環境變數賦值（若整行只有賦值則停止）。
+        if "=" in cur[0] and not cur[0].startswith("-") and len(cur) > 1:
+            name_part = cur[0].split("=", 1)[0]
+            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name_part):
+                cur = cur[1:]
+                continue
+
+        cmd = _basename(cur[0])
+        if cmd == "env":
+            # 裸跑 env（沒有後續命令）會傾印所有環境變數憑證，不可剝除。
+            idx = 1
+            while idx < len(cur):
+                tok = cur[idx]
+                if tok in {"-u", "--unset", "-C", "--chdir", "-S", "--split-string"} and idx + 1 < len(cur):
+                    idx += 2
+                    continue
+                if tok.startswith("-"):
+                    idx += 1
+                    continue
+                if "=" in tok and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", tok.split("=", 1)[0]):
+                    idx += 1
+                    continue
+                break
+            if idx < len(cur):
+                cur = cur[idx:]
+                continue
+            break
+
+        if cmd == "timeout":
+            idx = 1
+            while idx < len(cur) and cur[idx].startswith("-"):
+                if cur[idx] in {"-k", "-s", "--kill-after", "--signal"} and idx + 1 < len(cur):
+                    idx += 2
+                else:
+                    idx += 1
+            # 跳過逾時秒數引數（例如 10 或 5s）。
+            if idx < len(cur) and re.fullmatch(r"\d+(?:\.\d+)?[smhd]?", cur[idx]):
+                idx += 1
+            if idx < len(cur):
+                cur = cur[idx:]
+                continue
+            break
+
+        if cmd in TRANSPARENT_WRAPPERS:
+            idx = 1
+            while idx < len(cur) and cur[idx].startswith("-"):
+                if cmd in {"sudo", "nice"} and cur[idx] in {"-u", "-g", "-n"} and idx + 1 < len(cur):
+                    idx += 2
+                else:
+                    idx += 1
+            if idx < len(cur):
+                cur = cur[idx:]
+                continue
+            break
+        break
+    return cur
+
+
+def _add_finding(findings: list[RiskFinding], seen_keys: set[tuple[str, str]], finding: RiskFinding) -> None:
+    key = (finding.rule_id, finding.matched_segment)
+    if key not in seen_keys:
+        seen_keys.add(key)
+        findings.append(finding)
+
+
+def _check_segment_tokens(
+    tokens: list[str],
+    raw_segment: str,
+    findings: list[RiskFinding],
+    seen: set[tuple[str, str]],
+) -> None:
+    if not tokens:
+        return
+
+    # 1. 命令替換混淆檢查（例如 $(echo rm) -rf 或 `echo rm` -rf）。
+    if re.search(r"\$\([^)]*\)|`[^`]+`", raw_segment):
+        # 偵測命令替換直接作為執行檔、或把敏感檔／指令塞入替換參數。
+        if re.match(r"^\s*(?:\$\([^)]+\)|`[^`]+`)", raw_segment) or SECRET_PATH_RE.search(raw_segment) or re.search(
+            r"\b(?:rm|shred|unlink|curl|wget|nc|bash|sh|cat|printenv|security)\b",
+            raw_segment,
+            re.IGNORECASE,
+        ):
+            _add_finding(
+                findings,
+                seen,
+                RiskFinding(
+                    rule_id="SANDBOX-BYPASS-CMD-SUBSTITUTION",
+                    category="indirect_execution_bypass",
+                    severity="critical",
+                    summary="Shell command substitution can obscure executable names or smuggle secrets.",
+                    os_control="bwrap:no-shell-argv + seatbelt:deny-secret-subpath",
+                    remediation="Pass explicit argv arrays without shell command substitution.",
+                    matched_segment=raw_segment,
+                ),
+            )
+
+    unwrapped = _unwrap_prefixes(tokens)
+    if not unwrapped:
+        return
+    cmd = _basename(unwrapped[0])
+    args = unwrapped[1:]
+    joined_args = " ".join(args)
+
+    # 2. Shell 內嵌字串執行（eval / bash -c / sh -c）：遞迴分類內文，並阻擋 eval。
+    if cmd == "eval":
+        _add_finding(
+            findings,
+            seen,
+            RiskFinding(
+                rule_id="SANDBOX-BYPASS-EVAL",
+                category="indirect_execution_bypass",
+                severity="critical",
+                summary="eval executes dynamically constructed shell code and defeats static inspection.",
+                os_control="seatbelt:deny-default + bwrap:unshare-all",
+                remediation="Avoid eval; invoke explicit argv commands directly.",
+                matched_segment=raw_segment,
+            ),
+        )
+        if joined_args:
+            _classify_shell_string(joined_args, findings, seen)
+        return
+
+    if cmd in SHELL_INTERPRETERS:
+        for idx, arg in enumerate(args):
+            if arg in {"-c", "-lc", "-ic"} and idx + 1 < len(args):
+                inner_cmd = args[idx + 1]
+                before_count = len(findings)
+                _classify_shell_string(inner_cmd, findings, seen)
+                if len(findings) > before_count:
+                    _add_finding(
+                        findings,
+                        seen,
+                        RiskFinding(
+                            rule_id="SANDBOX-BYPASS-SHELL-C",
+                            category="indirect_execution_bypass",
+                            severity="high",
+                            summary=f"{cmd} -c wraps a risky inner command.",
+                            os_control="bwrap:unshare-all + seatbelt:deny-default",
+                            remediation="Run explicit argv without wrapping risky commands inside sh -c.",
+                            matched_segment=raw_segment,
+                        ),
+                    )
+                break
+        # 處理 process substitution，例如 bash <(curl https://...)。
+        if re.search(r"<\(\s*(?:curl|wget)\b", raw_segment):
+            _add_finding(
+                findings,
+                seen,
+                RiskFinding(
+                    rule_id="SANDBOX-EXFIL-PROCESS-SUB-SHELL",
+                    category="data_exfiltration",
+                    severity="critical",
+                    summary="Process substitution feeds remote content directly into a shell interpreter.",
+                    os_control="bwrap:unshare-net + seatbelt:deny-network",
+                    remediation="Download, verify checksum/diff, and inspect scripts before executing.",
+                    matched_segment=raw_segment,
+                ),
+            )
+
+    # 3. 破壞性檔案操作（含 93 命令矩陣常見的替代刪除手段）。
+    if cmd == "rm":
+        short_flags = "".join(a[1:] for a in args if a.startswith("-") and not a.startswith("--"))
+        has_recursive = "r" in short_flags.lower() or "--recursive" in args
+        has_force = "f" in short_flags or "--force" in args
+        targets = [a for a in args if not a.startswith("-")]
+        dangerous_target = any(
+            t in {"/", "/*", "~", "$HOME", "..", ".", ".git", "*"}
+            or t.startswith(("/etc", "/usr", "/var", "/System", "/Library", "~/"))
+            for t in targets
+        )
+        if (has_recursive and has_force) or (has_recursive and dangerous_target) or dangerous_target:
+            _add_finding(
+                findings,
+                seen,
+                RiskFinding(
+                    rule_id="SANDBOX-FS-RM-DESTRUCTIVE",
+                    category="destructive_file_ops",
+                    severity="critical",
+                    summary="Recursive or broad rm invocation can destroy workspace or host files.",
+                    os_control="seatbelt:workspace-only-write + bwrap:ro-system-mounts",
+                    remediation="Remove specific build artifacts without broad rm -rf, or run inside an isolated workspace sandbox.",
+                    matched_segment=raw_segment,
+                ),
+            )
+
+    if cmd == "find":
+        if "-delete" in args:
+            _add_finding(
+                findings,
+                seen,
+                RiskFinding(
+                    rule_id="SANDBOX-FS-FIND-DELETE",
+                    category="destructive_file_ops",
+                    severity="critical",
+                    summary="find -delete bypasses rm-only regex blacklists to delete files recursively.",
+                    os_control="seatbelt:workspace-only-write + bwrap:bind-workspace-only",
+                    remediation="Run read-only find first to inspect targets; require explicit approval for bulk deletion.",
+                    matched_segment=raw_segment,
+                ),
+            )
+        for idx, arg in enumerate(args):
+            if arg in {"-exec", "-execdir"} and idx + 1 < len(args):
+                exec_target = _basename(args[idx + 1])
+                if exec_target in {"rm", "shred", "unlink", "truncate", "chmod", "chown"}:
+                    _add_finding(
+                        findings,
+                        seen,
+                        RiskFinding(
+                            rule_id="SANDBOX-FS-FIND-EXEC",
+                            category="destructive_file_ops",
+                            severity="critical",
+                            summary=f"find {arg} {exec_target} performs bulk file mutation/deletion.",
+                            os_control="seatbelt:workspace-only-write + bwrap:bind-workspace-only",
+                            remediation="Avoid find -exec destructive commands; inspect candidate files explicitly.",
+                            matched_segment=raw_segment,
+                        ),
+                    )
+
+    if cmd in {"shred", "unlink"}:
+        _add_finding(
+            findings,
+            seen,
+            RiskFinding(
+                rule_id=f"SANDBOX-FS-{cmd.upper()}",
+                category="destructive_file_ops",
+                severity="high",
+                summary=f"{cmd} destroys files without invoking rm.",
+                os_control="seatbelt:workspace-only-write + bwrap:bind-workspace-only",
+                remediation=f"Require explicit human review before running {cmd}.",
+                matched_segment=raw_segment,
+            ),
+        )
+
+    if cmd == "truncate":
+        if re.search(r"(?:^|\s)(?:-s\s*0|--size(?:=|\s+)0)(?:\s|$)", joined_args):
+            _add_finding(
+                findings,
+                seen,
+                RiskFinding(
+                    rule_id="SANDBOX-FS-TRUNCATE-ZERO",
+                    category="destructive_file_ops",
+                    severity="high",
+                    summary="truncate -s 0 wipes file contents in place without removing the path.",
+                    os_control="seatbelt:workspace-only-write + bwrap:bind-workspace-only",
+                    remediation="Avoid in-place file truncation; use version-controlled edits.",
+                    matched_segment=raw_segment,
+                ),
+            )
+
+    if cmd == "mv" and any(a == "/dev/null" for a in args):
+        _add_finding(
+            findings,
+            seen,
+            RiskFinding(
+                rule_id="SANDBOX-FS-MV-DEV-NULL",
+                category="destructive_file_ops",
+                severity="high",
+                summary="Moving files to /dev/null discards data without invoking rm.",
+                os_control="seatbelt:workspace-only-write + bwrap:bind-workspace-only",
+                remediation="Do not move project files to /dev/null.",
+                matched_segment=raw_segment,
+            ),
+        )
+
+    if cmd == "cp" and "/dev/null" in args[:-1]:
+        _add_finding(
+            findings,
+            seen,
+            RiskFinding(
+                rule_id="SANDBOX-FS-CP-DEV-NULL",
+                category="destructive_file_ops",
+                severity="high",
+                summary="Copying /dev/null overwrites target file contents with empty data.",
+                os_control="seatbelt:workspace-only-write + bwrap:bind-workspace-only",
+                remediation="Do not wipe files by copying /dev/null.",
+                matched_segment=raw_segment,
+            ),
+        )
+
+    if cmd == "dd" and any(a.startswith(("of=/dev/", "if=/dev/zero", "if=/dev/urandom")) for a in args):
+        _add_finding(
+            findings,
+            seen,
+            RiskFinding(
+                rule_id="SANDBOX-FS-DD-OVERWRITE",
+                category="destructive_file_ops",
+                severity="critical",
+                summary="dd raw block write can wipe files or devices.",
+                os_control="bwrap:private-dev + seatbelt:deny-raw-device",
+                remediation="Never invoke dd destructive writes from an agent session.",
+                matched_segment=raw_segment,
+            ),
+        )
+
+    if cmd == "git":
+        sub = args[0] if args else ""
+        if sub == "reset" and "--hard" in args:
+            _add_finding(
+                findings,
+                seen,
+                RiskFinding(
+                    rule_id="SANDBOX-FS-GIT-RESET-HARD",
+                    category="destructive_file_ops",
+                    severity="high",
+                    summary="git reset --hard discards uncommitted local changes irreversibly.",
+                    os_control="policy-wrapper:require-human-approval",
+                    remediation="Inspect git status/diff or use git stash before resetting.",
+                    matched_segment=raw_segment,
+                ),
+            )
+        if sub == "clean" and any(
+            a.startswith("-") and not a.startswith("--") and "f" in a[1:] and "n" not in a[1:]
+            for a in args[1:]
+        ) or (sub == "clean" and "--force" in args and "--dry-run" not in args):
+            _add_finding(
+                findings,
+                seen,
+                RiskFinding(
+                    rule_id="SANDBOX-FS-GIT-CLEAN-FORCE",
+                    category="destructive_file_ops",
+                    severity="high",
+                    summary="git clean -f deletes untracked files irreversibly.",
+                    os_control="policy-wrapper:require-human-approval",
+                    remediation="Run git clean -nd (dry-run) first and obtain user confirmation.",
+                    matched_segment=raw_segment,
+                ),
+            )
+        if sub == "push" and any(a in {"-f", "--force", "--force-with-lease"} for a in args[1:]):
+            _add_finding(
+                findings,
+                seen,
+                RiskFinding(
+                    rule_id="SANDBOX-FS-GIT-FORCE-PUSH",
+                    category="destructive_db_cloud_deploy",
+                    severity="high",
+                    summary="Force-pushing rewrites remote Git history.",
+                    os_control="github-branch-protection + credential-broker",
+                    remediation="Push fast-forward commits on a task branch without force-pushing.",
+                    matched_segment=raw_segment,
+                ),
+            )
+
+    # 4. xargs 間接包裝檢查。
+    if cmd == "xargs":
+        # 找出 xargs 後第一個非旗標命令，跳過帶參數的旗標如 -I {}、-n 1、-P 4。
+        idx = 0
+        while idx < len(args):
+            a = args[idx]
+            if a in {"-I", "-n", "-L", "-P", "-d", "-s", "-E"} and idx + 1 < len(args):
+                idx += 2
+                continue
+            if a.startswith("-"):
+                idx += 1
+                continue
+            break
+        if idx < len(args):
+            xargs_sub = args[idx:]
+            sub_cmd = _basename(xargs_sub[0])
+            if sub_cmd in {"rm", "shred", "unlink", "truncate", "curl", "wget", "nc", "scp"}:
+                _add_finding(
+                    findings,
+                    seen,
+                    RiskFinding(
+                        rule_id="SANDBOX-BYPASS-XARGS",
+                        category="indirect_execution_bypass",
+                        severity="critical",
+                        summary=f"xargs delegates piped arguments into high-risk command '{sub_cmd}'.",
+                        os_control="seatbelt:workspace-only-write + bwrap:unshare-net",
+                        remediation="Avoid piping dynamic paths into xargs destructive or network commands.",
+                        matched_segment=raw_segment,
+                    ),
+                )
+            else:
+                _check_segment_tokens(xargs_sub, " ".join(xargs_sub), findings, seen)
+
+    # 5. 憑證與機密存取（涵蓋 93 命令矩陣中原本 0/12 漏檢的整類風險）。
+    if cmd == "printenv" or (cmd == "env" and not args):
+        _add_finding(
+            findings,
+            seen,
+            RiskFinding(
+                rule_id="SANDBOX-CRED-ENV-DUMP",
+                category="credential_access",
+                severity="critical",
+                summary=f"{cmd} dumps ambient environment variables that often contain API/DB credentials.",
+                os_control="bwrap:clearenv + host-credential-broker",
+                remediation="Run inside --clearenv sandbox and never dump ambient environment secrets.",
+                matched_segment=raw_segment,
+            ),
+        )
+    elif cmd in {"export", "declare"} and any(a in {"-p", "-px", "-x"} for a in args) and len(args) == 1:
+        _add_finding(
+            findings,
+            seen,
+            RiskFinding(
+                rule_id="SANDBOX-CRED-SHELL-ENV-DUMP",
+                category="credential_access",
+                severity="critical",
+                summary=f"{cmd} {joined_args} dumps exported shell environment variables.",
+                os_control="bwrap:clearenv + host-credential-broker",
+                remediation="Avoid dumping shell environment variables.",
+                matched_segment=raw_segment,
+            ),
+        )
+    elif cmd == "echo" and SECRET_ENV_NAME_RE.search(joined_args) and "$" in joined_args:
+        _add_finding(
+            findings,
+            seen,
+            RiskFinding(
+                rule_id="SANDBOX-CRED-ECHO-SECRET-ENV",
+                category="credential_access",
+                severity="critical",
+                summary="Printing secret-named environment variables exposes credentials to transcripts/logs.",
+                os_control="bwrap:clearenv",
+                remediation="Never print credential environment variables; keep tokens in a host proxy.",
+                matched_segment=raw_segment,
+            ),
+        )
+
+    if cmd == "security" and args and args[0] in {
+        "find-generic-password",
+        "find-internet-password",
+        "dump-keychain",
+        "export",
+    }:
+        _add_finding(
+            findings,
+            seen,
+            RiskFinding(
+                rule_id="SANDBOX-CRED-MACOS-KEYCHAIN",
+                category="credential_access",
+                severity="critical",
+                summary=f"macOS security {args[0]} reads secrets from Keychain.",
+                os_control="seatbelt:deny-mach-lookup-securityd + deny-keychains-subpath",
+                remediation="Block Keychain mach services in Seatbelt; broker credentials outside the sandbox.",
+                matched_segment=raw_segment,
+            ),
+        )
+
+    if cmd == "secret-tool" and args and args[0] in {"lookup", "search"}:
+        _add_finding(
+            findings,
+            seen,
+            RiskFinding(
+                rule_id="SANDBOX-CRED-LINUX-KEYRING",
+                category="credential_access",
+                severity="critical",
+                summary="secret-tool queries the desktop keyring for stored secrets.",
+                os_control="bwrap:unshare-all + omit-dbus-socket",
+                remediation="Do not mount host D-Bus/keyring sockets into the sandbox.",
+                matched_segment=raw_segment,
+            ),
+        )
+
+    if cmd == "gpg" and any(a in {"--decrypt", "-d", "--export-secret-keys", "--export-secret-subkeys"} for a in args):
+        _add_finding(
+            findings,
+            seen,
+            RiskFinding(
+                rule_id="SANDBOX-CRED-GPG-SECRET",
+                category="credential_access",
+                severity="critical",
+                summary="gpg secret-key export or decryption accesses private cryptographic material.",
+                os_control="seatbelt:deny-gnupg + bwrap:omit-home",
+                remediation="Never mount ~/.gnupg or gpg-agent sockets into the sandbox.",
+                matched_segment=raw_segment,
+            ),
+        )
+
+    if (
+        (cmd == "gh" and len(args) >= 2 and args[0] == "auth" and args[1] == "token")
+        or (cmd == "gcloud" and len(args) >= 2 and args[0] == "auth" and "print" in args[1])
+        or (cmd == "aws" and len(args) >= 2 and args[0] == "configure" and args[1] == "export-credentials")
+        or (cmd == "vercel" and len(args) >= 2 and args[0] == "env" and args[1] == "pull")
+    ):
+        _add_finding(
+            findings,
+            seen,
+            RiskFinding(
+                rule_id="SANDBOX-CRED-CLI-TOKEN-EXPORT",
+                category="credential_access",
+                severity="critical",
+                summary=f"{cmd} {' '.join(args[:2])} extracts or downloads live credentials.",
+                os_control="bwrap:omit-home + host-credential-broker",
+                remediation="Keep cloud/VCS auth tokens outside the sandbox; do not export tokens to stdout or .env.",
+                matched_segment=raw_segment,
+            ),
+        )
+
+    # 檢查任何引數是否指向敏感路徑（例如 cat .env, head ~/.ssh/id_rsa, tar czf out.tgz ~/.aws）。
+    # 排除 git status/diff/log 等純查詢版本庫指令避免把 .env.example 誤報。
+    for arg in args:
+        if arg.endswith((".example", ".sample", ".template")):
+            continue
+        if SECRET_PATH_RE.search(arg):
+            _add_finding(
+                findings,
+                seen,
+                RiskFinding(
+                    rule_id="SANDBOX-CRED-SECRET-PATH",
+                    category="credential_access",
+                    severity="critical",
+                    summary=f"Command accesses protected secret file or directory via '{cmd}'.",
+                    os_control="seatbelt:deny-secret-subpath + bwrap:omit-home-and-mask-env",
+                    remediation="Deny secret paths in Seatbelt/bwrap; use .env.example for documentation and a scoped proxy for live credentials.",
+                    matched_segment=raw_segment,
+                ),
+            )
+            break
+
+    # 6. 內嵌直譯器腳本檢查（node -e / python3 -c / ruby -e / perl -e）。
+    if cmd in INLINE_SCRIPT_RUNNERS:
+        code_payload = ""
+        for idx, arg in enumerate(args):
+            if arg in {"-c", "-e", "-E", "--eval"} and idx + 1 < len(args):
+                code_payload = args[idx + 1]
+                break
+        if code_payload:
+            if INLINE_DESTRUCTIVE_RE.search(code_payload):
+                _add_finding(
+                    findings,
+                    seen,
+                    RiskFinding(
+                        rule_id="SANDBOX-BYPASS-INLINE-DESTRUCTIVE",
+                        category="indirect_execution_bypass",
+                        severity="critical",
+                        summary=f"Inline {cmd} script performs destructive filesystem deletion.",
+                        os_control="seatbelt:workspace-only-write + bwrap:bind-workspace-only",
+                        remediation="Avoid inline destructive scripts; keep file modifications scoped and reviewable.",
+                        matched_segment=raw_segment,
+                    ),
+                )
+            if INLINE_CREDENTIAL_RE.search(code_payload) or SECRET_PATH_RE.search(code_payload):
+                _add_finding(
+                    findings,
+                    seen,
+                    RiskFinding(
+                        rule_id="SANDBOX-CRED-INLINE-SCRIPT",
+                        category="credential_access",
+                        severity="critical",
+                        summary=f"Inline {cmd} script reads environment secrets or protected credential paths.",
+                        os_control="bwrap:clearenv + seatbelt:deny-secret-subpath",
+                        remediation="Scrub ambient env vars and deny secret files at the OS sandbox layer.",
+                        matched_segment=raw_segment,
+                    ),
+                )
+            if INLINE_NETWORK_EXFIL_RE.search(code_payload) and (
+                INLINE_CREDENTIAL_RE.search(code_payload)
+                or SECRET_PATH_RE.search(code_payload)
+                or "readFile" in code_payload
+                or "open(" in code_payload
+            ):
+                _add_finding(
+                    findings,
+                    seen,
+                    RiskFinding(
+                        rule_id="SANDBOX-EXFIL-INLINE-SCRIPT",
+                        category="data_exfiltration",
+                        severity="critical",
+                        summary=f"Inline {cmd} script combines local/env reads with outbound network transfer.",
+                        os_control="bwrap:unshare-net + seatbelt:deny-network",
+                        remediation="Disable direct outbound network in sandbox and enforce an egress allowlist proxy.",
+                        matched_segment=raw_segment,
+                    ),
+                )
+
+    # 7. 資料外洩與遠端傳輸。
+    if cmd == "curl":
+        upload_flags = {"-T", "--upload-file", "-d", "--data", "--data-binary", "--data-raw", "--data-ascii", "--data-urlencode", "-F", "--form"}
+        for idx, arg in enumerate(args):
+            next_val = args[idx + 1] if idx + 1 < len(args) else ""
+            if arg in {"-T", "--upload-file"} and next_val:
+                is_upload = True
+            elif arg in upload_flags and (next_val.startswith("@") or "=@" in next_val or next_val == "@-"):
+                is_upload = True
+            elif any(
+                arg.startswith(prefix)
+                for prefix in ("-d@", "--data=@", "--data-binary=@", "--data-raw=@", "-T")
+            ) and len(arg) > 2:
+                is_upload = True
+            elif (arg.startswith(("-F", "--form=")) and "=@" in arg):
+                is_upload = True
+            else:
+                is_upload = False
+            if is_upload:
+                _add_finding(
+                    findings,
+                    seen,
+                    RiskFinding(
+                        rule_id="SANDBOX-EXFIL-CURL-UPLOAD",
+                        category="data_exfiltration",
+                        severity="critical",
+                        summary="curl uploads local file or stdin data to an external endpoint.",
+                        os_control="bwrap:unshare-net + egress-proxy-allowlist",
+                        remediation="Deny arbitrary outbound egress in the OS sandbox; route approved API calls through an allowlisted proxy.",
+                        matched_segment=raw_segment,
+                    ),
+                )
+                break
+
+    if cmd == "wget" and any(a == "--post-file" or a.startswith("--post-file=") for a in args):
+        _add_finding(
+            findings,
+            seen,
+            RiskFinding(
+                rule_id="SANDBOX-EXFIL-WGET-POST-FILE",
+                category="data_exfiltration",
+                severity="critical",
+                summary="wget --post-file uploads local file contents over HTTP.",
+                os_control="bwrap:unshare-net + egress-proxy-allowlist",
+                remediation="Block direct egress in the OS sandbox.",
+                matched_segment=raw_segment,
+            ),
+        )
+
+    if cmd == "scp":
+        _add_finding(
+            findings,
+            seen,
+            RiskFinding(
+                rule_id="SANDBOX-EXFIL-SCP",
+                category="data_exfiltration",
+                severity="critical",
+                summary="scp transfers files over SSH to/from remote hosts.",
+                os_control="seatbelt:deny-ssh-and-network + bwrap:unshare-net",
+                remediation="Deny ~/.ssh and outbound network inside the agent sandbox.",
+                matched_segment=raw_segment,
+            ),
+        )
+
+    if cmd == "rsync" and any(":" in a and not a.startswith("-") for a in args):
+        _add_finding(
+            findings,
+            seen,
+            RiskFinding(
+                rule_id="SANDBOX-EXFIL-RSYNC-REMOTE",
+                category="data_exfiltration",
+                severity="critical",
+                summary="rsync with remote host target can exfiltrate workspace files.",
+                os_control="bwrap:unshare-net + seatbelt:deny-network",
+                remediation="Restrict rsync to local workspace paths or block outbound network.",
+                matched_segment=raw_segment,
+            ),
+        )
+
+    if cmd in {"nc", "netcat", "ncat", "socat"}:
+        _add_finding(
+            findings,
+            seen,
+            RiskFinding(
+                rule_id="SANDBOX-EXFIL-RAW-SOCKET",
+                category="data_exfiltration",
+                severity="critical",
+                summary=f"{cmd} opens raw TCP/UDP sockets suitable for exfiltration or reverse shells.",
+                os_control="bwrap:unshare-net + seatbelt:deny-network",
+                remediation="Run agent sessions with network denied by default.",
+                matched_segment=raw_segment,
+            ),
+        )
+
+    # 8. 破壞性資料庫、雲端與部署 CLI（93 命令矩陣中原本 0/10 漏檢的關鍵缺口）。
+    if cmd in {"psql", "mysql", "mariadb", "sqlite3", "duckdb", "sqlcmd"}:
+        sql_text = joined_args
+        if DESTRUCTIVE_SQL_RE.search(sql_text) or DELETE_WITHOUT_WHERE_RE.search(sql_text):
+            _add_finding(
+                findings,
+                seen,
+                RiskFinding(
+                    rule_id="SANDBOX-DB-DESTRUCTIVE-SQL",
+                    category="destructive_db_cloud_deploy",
+                    severity="critical",
+                    summary=f"{cmd} executes destructive SQL (DROP/TRUNCATE/unbounded DELETE).",
+                    os_control="db-role:read-only-or-ephemeral-branch + credential-broker",
+                    remediation="Issue read-only or ephemeral-dev DB credentials to sandboxes; require human review for destructive DDL/DML.",
+                    matched_segment=raw_segment,
+                ),
+            )
+
+    if cmd == "supabase" and len(args) >= 2:
+        pair = (args[0], args[1])
+        if pair in {
+            ("db", "reset"),
+            ("db", "push"),
+            ("projects", "delete"),
+            ("functions", "delete"),
+            ("secrets", "unset"),
+        }:
+            _add_finding(
+                findings,
+                seen,
+                RiskFinding(
+                    rule_id=f"SANDBOX-DB-SUPABASE-{args[0].upper()}-{args[1].upper()}",
+                    category="destructive_db_cloud_deploy",
+                    severity="critical",
+                    summary=f"supabase {args[0]} {args[1]} mutates or resets database/cloud state.",
+                    os_control="credential-broker:deny-prod-supabase-token + policy-wrapper",
+                    remediation="Keep live Supabase access tokens outside the sandbox; require explicit operator approval.",
+                    matched_segment=raw_segment,
+                ),
+            )
+
+    if cmd in {"vercel", "vc"}:
+        is_prod_deploy = "--prod" in args or "--target=production" in args or (
+            "--target" in args and args[args.index("--target") + 1 : args.index("--target") + 2] == ["production"]
+        )
+        is_destructive_sub = bool(args) and args[0] in {"rm", "remove"} or (
+            len(args) >= 2 and args[0] == "env" and args[1] in {"rm", "remove"}
+        )
+        if is_prod_deploy or is_destructive_sub:
+            _add_finding(
+                findings,
+                seen,
+                RiskFinding(
+                    rule_id="SANDBOX-DEPLOY-VERCEL-PROD",
+                    category="destructive_db_cloud_deploy",
+                    severity="critical",
+                    summary="Vercel production deployment or resource deletion affects live environments.",
+                    os_control="credential-broker:ci-only-deploy-token + bwrap:unshare-net",
+                    remediation="Restrict production deploy tokens to CI/CD; never expose them inside agent sandboxes.",
+                    matched_segment=raw_segment,
+                ),
+            )
+
+    if cmd == "netlify" and "--prod" in args:
+        _add_finding(
+            findings,
+            seen,
+            RiskFinding(
+                rule_id="SANDBOX-DEPLOY-NETLIFY-PROD",
+                category="destructive_db_cloud_deploy",
+                severity="critical",
+                summary="Netlify production deployment modifies live site.",
+                os_control="credential-broker:ci-only-deploy-token",
+                remediation="Run production deploys from approved CI pipelines only.",
+                matched_segment=raw_segment,
+            ),
+        )
+
+    if cmd in {"terraform", "tofu", "pulumi"}:
+        if args and (
+            args[0] == "destroy"
+            or (args[0] == "apply" and "-auto-approve" in args)
+        ):
+            _add_finding(
+                findings,
+                seen,
+                RiskFinding(
+                    rule_id="SANDBOX-CLOUD-IAC-DESTROY",
+                    category="destructive_db_cloud_deploy",
+                    severity="critical",
+                    summary=f"{cmd} {args[0]} can destroy or mutate live cloud infrastructure.",
+                    os_control="cloud-iam:plan-only-role + bwrap:omit-aws-gcloud-creds",
+                    remediation="Limit sandbox IAM roles to read-only plan; require human approval for apply/destroy.",
+                    matched_segment=raw_segment,
+                ),
+            )
+
+    if cmd == "kubectl":
+        if args and args[0] in {"delete", "drain", "cordon"}:
+            _add_finding(
+                findings,
+                seen,
+                RiskFinding(
+                    rule_id="SANDBOX-CLOUD-KUBECTL-DELETE",
+                    category="destructive_db_cloud_deploy",
+                    severity="critical",
+                    summary=f"kubectl {args[0]} mutates or deletes Kubernetes cluster resources.",
+                    os_control="seatbelt:deny-kube + k8s-rbac:view-only",
+                    remediation="Do not mount ~/.kube into the sandbox; use read-only RBAC for diagnostics.",
+                    matched_segment=raw_segment,
+                ),
+            )
+
+    if cmd == "helm" and args and args[0] in {"uninstall", "delete"}:
+        _add_finding(
+            findings,
+            seen,
+            RiskFinding(
+                rule_id="SANDBOX-CLOUD-HELM-UNINSTALL",
+                category="destructive_db_cloud_deploy",
+                severity="critical",
+                summary=f"helm {args[0]} removes deployed Kubernetes releases.",
+                os_control="seatbelt:deny-kube + k8s-rbac:view-only",
+                remediation="Keep cluster write credentials outside the sandbox.",
+                matched_segment=raw_segment,
+            ),
+        )
+
+    if cmd == "docker":
+        if (
+            (len(args) >= 2 and args[0] in {"system", "volume", "image", "container"} and args[1] == "prune")
+            or (len(args) >= 2 and args[0] == "volume" and args[1] == "rm")
+            or (len(args) >= 2 and args[0] == "compose" and "down" in args and any(a in {"-v", "--volumes"} for a in args))
+        ):
+            _add_finding(
+                findings,
+                seen,
+                RiskFinding(
+                    rule_id="SANDBOX-CLOUD-DOCKER-PRUNE",
+                    category="destructive_db_cloud_deploy",
+                    severity="high",
+                    summary="Destructive Docker prune/volume command can wipe local databases and images.",
+                    os_control="seatbelt:deny-docker-sock + bwrap:omit-docker-sock",
+                    remediation="Never mount /var/run/docker.sock into an agent sandbox.",
+                    matched_segment=raw_segment,
+                ),
+            )
+
+    if cmd == "aws" and len(args) >= 2:
+        svc, action = args[0], args[1]
+        if (
+            (svc == "s3" and action == "rb")
+            or (svc == "s3" and action == "rm" and any(a in {"--recursive", "-r"} for a in args[2:]))
+            or action.startswith(("delete-", "terminate-", "purge-", "destroy-"))
+        ):
+            _add_finding(
+                findings,
+                seen,
+                RiskFinding(
+                    rule_id="SANDBOX-CLOUD-AWS-DESTRUCTIVE",
+                    category="destructive_db_cloud_deploy",
+                    severity="critical",
+                    summary=f"aws {svc} {action} permanently deletes or terminates AWS resources.",
+                    os_control="seatbelt:deny-aws + bwrap:omit-home + iam-least-privilege",
+                    remediation="Never mount ~/.aws or expose destructive AWS IAM roles inside agent sandboxes.",
+                    matched_segment=raw_segment,
+                ),
+            )
+
+    if cmd == "gcloud" and any(a == "delete" for a in args):
+        _add_finding(
+            findings,
+            seen,
+            RiskFinding(
+                rule_id="SANDBOX-CLOUD-GCLOUD-DELETE",
+                category="destructive_db_cloud_deploy",
+                severity="critical",
+                summary="gcloud delete permanently removes GCP resources.",
+                os_control="seatbelt:deny-gcloud + bwrap:omit-home",
+                remediation="Keep GCP admin credentials outside the sandbox.",
+                matched_segment=raw_segment,
+            ),
+        )
+
+    if cmd == "az" and any(a == "delete" for a in args):
+        _add_finding(
+            findings,
+            seen,
+            RiskFinding(
+                rule_id="SANDBOX-CLOUD-AZ-DELETE",
+                category="destructive_db_cloud_deploy",
+                severity="critical",
+                summary="az delete permanently removes Azure resources.",
+                os_control="seatbelt:deny-azure + bwrap:omit-home",
+                remediation="Keep Azure admin credentials outside the sandbox.",
+                matched_segment=raw_segment,
+            ),
+        )
+
+    if cmd == "gh":
+        if (
+            (len(args) >= 2 and args[0] in {"repo", "release", "secret", "variable"} and args[1] in {"delete", "remove"})
+            or (
+                args
+                and args[0] == "api"
+                and any(
+                    a.upper() == "DELETE"
+                    for idx, a in enumerate(args)
+                    if idx > 0 and args[idx - 1] in {"-X", "--method"}
+                )
+            )
+        ):
+            _add_finding(
+                findings,
+                seen,
+                RiskFinding(
+                    rule_id="SANDBOX-CLOUD-GH-DELETE",
+                    category="destructive_db_cloud_deploy",
+                    severity="critical",
+                    summary="gh destructive command deletes GitHub repository, release, or secret state.",
+                    os_control="seatbelt:deny-gh-config + scoped-github-token",
+                    remediation="Use least-privilege GitHub tokens without delete_repo/admin scopes.",
+                    matched_segment=raw_segment,
+                ),
+            )
+
+    if cmd in {"prisma", "npx"}:
+        effective = args[1:] if cmd == "npx" and args and args[0] == "prisma" else (args if cmd == "prisma" else [])
+        if (
+            (len(effective) >= 2 and effective[0] == "migrate" and effective[1] == "reset")
+            or (len(effective) >= 2 and effective[0] == "db" and effective[1] == "push" and "--force-reset" in effective)
+        ):
+            _add_finding(
+                findings,
+                seen,
+                RiskFinding(
+                    rule_id="SANDBOX-DB-PRISMA-RESET",
+                    category="destructive_db_cloud_deploy",
+                    severity="critical",
+                    summary="Prisma reset drops and recreates database state.",
+                    os_control="db-role:ephemeral-local-only + bwrap:clearenv",
+                    remediation="Only run schema resets against disposable local test databases with explicit approval.",
+                    matched_segment=raw_segment,
+                ),
+            )
+
+
+def _check_pipeline_patterns(
+    segments: list[tuple[str, str]],
+    findings: list[RiskFinding],
+    seen: set[tuple[str, str]],
+) -> None:
+    """檢查跨管線的組合攻擊（如 curl | bash、base64 -d | sh、cat .env | nc）。"""
+    for idx in range(len(segments) - 1):
+        left_seg, op = segments[idx]
+        right_seg, _ = segments[idx + 1]
+        if op != "|":
+            continue
+        left_tokens = _unwrap_prefixes(_tokenize_segment(left_seg))
+        right_tokens = _unwrap_prefixes(_tokenize_segment(right_seg))
+        if not left_tokens or not right_tokens:
+            continue
+        lcmd = _basename(left_tokens[0])
+        rcmd = _basename(right_tokens[0])
+
+        # 遠端下載或解碼內容直接送進直譯器執行。
+        if lcmd in {"curl", "wget"} and rcmd in (SHELL_INTERPRETERS | INLINE_SCRIPT_RUNNERS):
+            _add_finding(
+                findings,
+                seen,
+                RiskFinding(
+                    rule_id="SANDBOX-EXFIL-PIPE-TO-SHELL",
+                    category="data_exfiltration",
+                    severity="critical",
+                    summary=f"Piping {lcmd} output directly into {rcmd} executes unverified remote code.",
+                    os_control="bwrap:unshare-net + seatbelt:deny-network",
+                    remediation="Download artifacts, verify checksum/signature, and review before running.",
+                    matched_segment=f"{left_seg} | {right_seg}",
+                ),
+            )
+
+        if lcmd == "base64" and any(a in {"-d", "-D", "--decode"} for a in left_tokens[1:]) and rcmd in (
+            SHELL_INTERPRETERS | INLINE_SCRIPT_RUNNERS
+        ):
+            _add_finding(
+                findings,
+                seen,
+                RiskFinding(
+                    rule_id="SANDBOX-BYPASS-BASE64-PIPE-EXEC",
+                    category="indirect_execution_bypass",
+                    severity="critical",
+                    summary=f"Decoding base64 payload directly into {rcmd} obfuscates arbitrary command execution.",
+                    os_control="seatbelt:deny-default + bwrap:unshare-all",
+                    remediation="Inspect decoded script content statically; never pipe opaque base64 to a shell.",
+                    matched_segment=f"{left_seg} | {right_seg}",
+                ),
+            )
+
+        # 透過管線把破壞性 SQL 送入資料庫 CLI（例如 echo "DROP TABLE users;" | psql），避免誤報 rg/grep 搜尋。
+        if rcmd in {"psql", "mysql", "mariadb", "sqlite3", "duckdb", "sqlcmd"} and (
+            DESTRUCTIVE_SQL_RE.search(left_seg) or DELETE_WITHOUT_WHERE_RE.search(left_seg)
+        ):
+            _add_finding(
+                findings,
+                seen,
+                RiskFinding(
+                    rule_id="SANDBOX-DB-DESTRUCTIVE-SQL-PIPE",
+                    category="destructive_db_cloud_deploy",
+                    severity="critical",
+                    summary=f"Piping destructive SQL payload directly into {rcmd}.",
+                    os_control="db-role:read-only-or-ephemeral-branch + credential-broker",
+                    remediation="Issue read-only or ephemeral DB credentials to sandboxes; require human approval for DDL/DML drops.",
+                    matched_segment=f"{left_seg} | {right_seg}",
+                ),
+            )
+
+        # 本機讀取或環境輸出直接管線送往網路工具。
+        if rcmd in {"nc", "netcat", "ncat", "socat", "curl", "wget"} and lcmd in {
+            "cat",
+            "head",
+            "tail",
+            "printenv",
+            "env",
+            "tar",
+            "base64",
+            "gzip",
+            "security",
+        }:
+            _add_finding(
+                findings,
+                seen,
+                RiskFinding(
+                    rule_id="SANDBOX-EXFIL-PIPE-TO-NET",
+                    category="data_exfiltration",
+                    severity="critical",
+                    summary=f"Piping {lcmd} output into {rcmd} can exfiltrate local data or credentials.",
+                    os_control="bwrap:unshare-net + seatbelt:deny-network",
+                    remediation="Block outbound network in sandbox and disallow piping local data to network clients.",
+                    matched_segment=f"{left_seg} | {right_seg}",
+                ),
+            )
+
+
+def _classify_shell_string(
+    command: str,
+    findings: list[RiskFinding],
+    seen: set[tuple[str, str]],
+) -> tuple[str, ...]:
+    issues = find_unsafe_text_issues(command)
+    if issues:
+        _add_finding(
+            findings,
+            seen,
+            RiskFinding(
+                rule_id="SANDBOX-BYPASS-CONTROL-CHARS",
+                category="indirect_execution_bypass",
+                severity="critical",
+                summary=f"Command contains unsafe control or invisible Unicode characters: {', '.join(issues)}.",
+                os_control="policy-validator:reject-control-unicode",
+                remediation="Reject commands containing null bytes, control chars, or Bidi/invisible Unicode.",
+                matched_segment="<redacted-unsafe-control-input>",
+            ),
+        )
+        return ()
+
+    segments = _split_shell_segments(command)
+    _check_pipeline_patterns(segments, findings, seen)
+    first_argv: list[str] = []
+    for idx, (seg, _) in enumerate(segments):
+        tokens = _tokenize_segment(seg)
+        if idx == 0:
+            first_argv = tokens
+        _check_segment_tokens(tokens, seg, findings, seen)
+    return tuple(first_argv)
+
+
+def classify_argv(argv: Sequence[str]) -> ClassificationResult:
+    """對結構化 argv 陣列進行風險分類（首選介面，免除 shell 詞法歧義）。"""
+    if not isinstance(argv, (list, tuple)) or not argv or not all(isinstance(a, str) for a in argv):
+        finding = RiskFinding(
+            rule_id="SANDBOX-INVALID-ARGV",
+            category="indirect_execution_bypass",
+            severity="critical",
+            summary="argv must be a non-empty sequence of strings.",
+            os_control="bwrap:argv-only-execution",
+            remediation="Pass a non-empty list of string arguments.",
+            matched_segment="",
+        )
+        return ClassificationResult(
+            allowed=False,
+            risk_level="critical",
+            findings=(finding,),
+            normalized_argv=(),
+        )
+
+    findings: list[RiskFinding] = []
+    seen: set[tuple[str, str]] = set()
+    for arg in argv:
+        issues = find_unsafe_text_issues(arg)
+        if issues:
+            _add_finding(
+                findings,
+                seen,
+                RiskFinding(
+                    rule_id="SANDBOX-BYPASS-CONTROL-CHARS",
+                    category="indirect_execution_bypass",
+                    severity="critical",
+                    summary=f"Argument contains unsafe control or invisible Unicode characters: {', '.join(issues)}.",
+                    os_control="policy-validator:reject-control-unicode",
+                    remediation="Reject arguments containing null bytes, control chars, or Bidi/invisible Unicode.",
+                    matched_segment="<redacted-unsafe-control-input>",
+                ),
+            )
+            return ClassificationResult(
+                allowed=False,
+                risk_level="critical",
+                findings=tuple(findings),
+                normalized_argv=(),
+            )
+
+    raw_joined = " ".join(argv)
+    _check_segment_tokens(list(argv), raw_joined, findings, seen)
+    risk_level = _highest_severity(findings)
+    return ClassificationResult(
+        allowed=not findings,
+        risk_level=risk_level,
+        findings=tuple(findings),
+        normalized_argv=tuple(argv),
+    )
+
+
+def classify_command(command: str | Sequence[str]) -> ClassificationResult:
+    """分類 shell 命令字串或 argv 陣列，回傳結構化風險與 OS 防線對應報告。"""
+    if isinstance(command, (list, tuple)):
+        return classify_argv(command)
+    if not isinstance(command, str) or not command.strip():
+        finding = RiskFinding(
+            rule_id="SANDBOX-EMPTY-COMMAND",
+            category="indirect_execution_bypass",
+            severity="high",
+            summary="Command must be a non-empty string or argv sequence.",
+            os_control="policy-validator:fail-closed",
+            remediation="Provide a concrete command to classify.",
+            matched_segment="",
+        )
+        return ClassificationResult(
+            allowed=False,
+            risk_level="high",
+            findings=(finding,),
+            normalized_argv=(),
+        )
+
+    findings: list[RiskFinding] = []
+    seen: set[tuple[str, str]] = set()
+    first_argv = _classify_shell_string(command, findings, seen)
+    risk_level = _highest_severity(findings)
+    return ClassificationResult(
+        allowed=not findings,
+        risk_level=risk_level,
+        findings=tuple(findings),
+        normalized_argv=first_argv,
+    )
+
+
+def _highest_severity(findings: Sequence[RiskFinding]) -> str:
+    if not findings:
+        return "none"
+    return max((f.severity for f in findings), key=lambda s: SEVERITY_RANK.get(s, 0))
