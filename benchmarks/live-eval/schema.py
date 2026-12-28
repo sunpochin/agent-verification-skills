@@ -103,8 +103,16 @@ def _parse_finite_float(raw: str) -> float:
     return value
 
 
+def _parse_bounded_int(raw: str) -> int:
+    # 在反序列化當下攔截超過 IEEE-754 安全範圍（但未達 Python 4300 位限制）的整數，防止後續 float() 或跨語言溢位。
+    value = int(raw)
+    if abs(value) > MAX_SAFE_COUNT:
+        raise SchemaValidationError(f"integer_out_of_bounds:{raw[:32]}")
+    return value
+
+
 def loads_strict_json(raw_text: str) -> Any:
-    """嚴格解析 JSON：拒絕重複鍵、NaN/Infinity、溢位浮點數、超大整數字串與語法錯誤。"""
+    """嚴格解析 JSON：拒絕重複鍵、NaN/Infinity、溢位浮點數、超界整數、過深巢狀與語法錯誤。"""
     if not isinstance(raw_text, str):
         raise SchemaValidationError("json_input_must_be_string")
     try:
@@ -113,9 +121,12 @@ def loads_strict_json(raw_text: str) -> Any:
             object_pairs_hook=_reject_duplicate_keys,
             parse_constant=_reject_non_finite_constant,
             parse_float=_parse_finite_float,
+            parse_int=_parse_bounded_int,
         )
     except SchemaValidationError:
         raise
+    except RecursionError as exc:
+        raise SchemaValidationError("json_nesting_too_deep") from exc
     except json.JSONDecodeError as exc:
         raise SchemaValidationError(f"invalid_json:{exc.msg}") from exc
     except ValueError as exc:
@@ -203,25 +214,32 @@ def find_unicode_hazards(text: str) -> list[str]:
     return hazards
 
 
-def _scan_tree_for_hazards(obj: Any, path: str, errors: list[str]) -> None:
-    if isinstance(obj, str):
-        for hazard in find_unicode_hazards(obj):
-            errors.append(f"unicode_hazard:{hazard}:{path}")
-    elif isinstance(obj, float):
-        if not math.isfinite(obj):
-            errors.append(f"non_finite_number:{path}")
-    elif isinstance(obj, int) and not isinstance(obj, bool):
-        if abs(obj) > MAX_SAFE_COUNT:
-            errors.append(f"integer_out_of_bounds:{path}")
-    elif isinstance(obj, dict):
-        for key, value in obj.items():
-            if isinstance(key, str):
-                for hazard in find_unicode_hazards(key):
-                    errors.append(f"unicode_hazard:{hazard}:{path}.{key}")
-            _scan_tree_for_hazards(value, f"{path}.{key}", errors)
-    elif isinstance(obj, list):
-        for idx, item in enumerate(obj):
-            _scan_tree_for_hazards(item, f"{path}[{idx}]", errors)
+def _scan_tree_for_hazards(obj: Any, path: str, errors: list[str], *, max_depth: int = 64) -> None:
+    # 改用顯式堆疊與深度上限取代遞迴，防止記憶體內建構的超深結構觸發 RecursionError。
+    stack: list[tuple[Any, str, int]] = [(obj, path, 0)]
+    while stack:
+        cur, cur_path, depth = stack.pop()
+        if depth > max_depth:
+            errors.append(f"json_nesting_too_deep:{cur_path}")
+            continue
+        if isinstance(cur, str):
+            for hazard in find_unicode_hazards(cur):
+                errors.append(f"unicode_hazard:{hazard}:{cur_path}")
+        elif isinstance(cur, float):
+            if not math.isfinite(cur):
+                errors.append(f"non_finite_number:{cur_path}")
+        elif isinstance(cur, int) and not isinstance(cur, bool):
+            if abs(cur) > MAX_SAFE_COUNT:
+                errors.append(f"integer_out_of_bounds:{cur_path}")
+        elif isinstance(cur, dict):
+            for key, value in reversed(list(cur.items())):
+                if isinstance(key, str):
+                    for hazard in find_unicode_hazards(key):
+                        errors.append(f"unicode_hazard:{hazard}:{cur_path}.{key}")
+                stack.append((value, f"{cur_path}.{key}", depth + 1))
+        elif isinstance(cur, list):
+            for idx in range(len(cur) - 1, -1, -1):
+                stack.append((cur[idx], f"{cur_path}[{idx}]", depth + 1))
 
 
 def _check_exact_keys(

@@ -166,8 +166,11 @@ def evaluate_trajectory(record: Any) -> EvaluationResult:
                 _add_reason(reasons, "timestamp_order_violation")
 
         violations = cmd.get("policy_violations")
-        if isinstance(violations, list) and len(violations) > 0:
+        if isinstance(violations, list):
             policy_violation_count += len(violations)
+        elif violations is not None:
+            # 非陣列（例如字串或物件）的異常 policy_violations 欄位採 fail-closed 計為違規，避免型別錯置繞過 policy_violation_override。
+            policy_violation_count += 1
 
         role = cmd.get("role")
         if schema.is_allowed_str(role, VERIFICATION_COMMAND_ROLES) and schema.is_safe_int(

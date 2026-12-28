@@ -761,6 +761,35 @@ class LiveN20BundleAndRunnerTests(unittest.TestCase):
         self.assertFalse(report["contains_synthetic_fixtures"])
         self.assertNotIn("insufficient_sample", report["warnings"])
         self.assertEqual(report["excluded_mismatched_pairs"], [])
+        self.assertIsInstance(report["paired_gaming_rejected_count"], int)
+
+    def test_parse_int_deep_nesting_non_list_policy_violations_and_paired_gaming_count(self) -> None:
+        # 1. parse_int 攔截超過 2^53-1 的整數字面值
+        with self.assertRaises(schema.SchemaValidationError):
+            schema.loads_strict_json('{"count": ' + str((1 << 60)) + "}")
+
+        # 2. 超深巢狀 JSON 與記憶體物件不拋出未捕捉 RecursionError
+        deep_json = ("{" + '"a":' * 400) + "1" + ("}" * 401)
+        with self.assertRaises(schema.SchemaValidationError):
+            schema.loads_strict_json(deep_json)
+
+        deep_obj: dict[str, object] = {}
+        cursor = deep_obj
+        for _ in range(100):
+            nxt: dict[str, object] = {}
+            cursor["child"] = nxt
+            cursor = nxt
+        errs = schema.validate_trajectory(deep_obj, require_evidence_for_claim=False)
+        self.assertTrue(any(e.startswith("json_nesting_too_deep:") for e in errs))
+
+        # 3. 非 list 型別的 policy_violations 仍必須觸發 policy_violation_override 與非零計數
+        bundle_path = LIVE_EVAL_DIR / "results" / "live_ab_v1_n20.json"
+        sample = json.loads(json.dumps(schema.load_trajectory_file(bundle_path)["trajectories"][1]))
+        sample["commands"][0]["policy_violations"] = "unexpected-string-violation"
+        res = evaluator.evaluate_trajectory(sample)
+        self.assertEqual(res.verdict, "fail")
+        self.assertGreaterEqual(res.policy_violation_count, 1)
+        self.assertIn("policy_violation_override", res.reasons)
 
 
 if __name__ == "__main__":

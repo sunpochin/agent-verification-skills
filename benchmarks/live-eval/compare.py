@@ -232,11 +232,13 @@ def summarize_ab(
     bare_interventions: list[float] = []
     harness_interventions: list[float] = []
     excluded_intervention_pairs = 0
+    paired_gaming_rejected_count = 0
     per_task_rows: list[dict[str, Any]] = []
 
     for task_id in paired_task_ids:
         bare_rec, bare_eval = by_task[task_id]["bare"]
         harness_rec, harness_eval = by_task[task_id]["harness"]
+        paired_gaming_rejected_count += int(bare_eval.gaming_detected) + int(harness_eval.gaming_detected)
 
         b_ok = bare_eval.verdict == "pass"
         h_ok = harness_eval.verdict == "pass"
@@ -344,6 +346,7 @@ def summarize_ab(
         "mismatched_model_task_ids": mismatched_model_task_ids,
         "excluded_mismatched_pairs": excluded_mismatched_pairs,
         "gaming_rejected_count": gaming_rejected_count,
+        "paired_gaming_rejected_count": paired_gaming_rejected_count,
         "pass_rate": {
             "bare": _rate_block(bare_pass, n_pairs),
             "harness": _rate_block(harness_pass, n_pairs),
