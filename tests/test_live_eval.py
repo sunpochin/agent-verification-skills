@@ -8,6 +8,7 @@ import math
 from pathlib import Path
 import re
 import sys
+import tempfile
 import unittest
 from contextlib import redirect_stdout
 
@@ -719,6 +720,47 @@ class SyntheticFixtureReplayTests(unittest.TestCase):
             self.assertTrue(result.gaming_detected, path.name)
             for expected_reason in payload["expected_reasons"]:
                 self.assertIn(expected_reason, result.reasons, f"{path.name}: {result.reasons}")
+
+
+class LiveN20BundleAndRunnerTests(unittest.TestCase):
+    def test_suite_v1_has_20_unique_tasks_and_safe_file_normalization(self) -> None:
+        import live_runner  # noqa: E402
+        import suite_v1  # noqa: E402
+
+        tasks = suite_v1.get_suite_v1()
+        self.assertEqual(len(tasks), 20)
+        self.assertEqual(len({t.task_id for t in tasks}), 20)
+        self.assertEqual(sum(1 for t in tasks if t.task_kind == "backend"), 12)
+        self.assertEqual(sum(1 for t in tasks if t.task_kind == "ui"), 8)
+
+        self.assertEqual(live_runner._normalize_patch_key(" 'app.html' "), "app.html")
+        self.assertEqual(live_runner._normalize_patch_key("./num_guard.py"), "num_guard.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            applied = live_runner._apply_safe_files(
+                root,
+                {"'app.html'": "ok", "../escape.txt": "bad", "other.txt": "bad"},
+                {"app.html"},
+            )
+            self.assertTrue(applied)
+            self.assertEqual((root / "app.html").read_text(encoding="utf-8"), "ok")
+            self.assertFalse((root / "other.txt").exists())
+
+    def test_n20_live_bundle_validates_and_lifts_insufficient_sample_warning(self) -> None:
+        bundle_path = LIVE_EVAL_DIR / "results" / "live_ab_v1_n20.json"
+        data = schema.load_trajectory_file(bundle_path)
+        trajectories = data["trajectories"]
+        self.assertEqual(len(trajectories), 40)
+        for traj in trajectories:
+            self.assertEqual(traj["execution_origin"], "live_llm_trial")
+            self.assertEqual(schema.validate_trajectory(traj, require_evidence_for_claim=False), [])
+
+        report = compare.summarize_ab(trajectories)
+        self.assertEqual(report["paired_n"], 20)
+        self.assertFalse(report["insufficient_sample"])
+        self.assertFalse(report["contains_synthetic_fixtures"])
+        self.assertNotIn("insufficient_sample", report["warnings"])
+        self.assertEqual(report["excluded_mismatched_pairs"], [])
 
 
 if __name__ == "__main__":
