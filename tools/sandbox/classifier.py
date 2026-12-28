@@ -137,15 +137,29 @@ def _extract_inline_code_payload(runner: str, args: list[str]) -> str:
             if arg in _PYTHON_VALUE_FLAGS and idx + 1 < n:
                 idx += 2
                 continue
-            if arg == "-m" or (arg.startswith("-") and not arg.startswith("--") and "m" in arg[1:]):
+            if arg.startswith("--check-hash-based-pycs="):
+                idx += 1
+                continue
+            if arg == "-m":
                 break
-            if arg.startswith("-") and not arg.startswith("--") and "c" in arg[1:]:
-                c_pos = arg.find("c", 1)
-                if c_pos + 1 < len(arg):
-                    return arg[c_pos + 1 :]
-                if idx + 1 < n:
-                    return args[idx + 1]
-                return ""
+            if arg.startswith("-") and not arg.startswith("--"):
+                # 逐字掃描短選項叢集，遇到 W/X 等帶值選項即消耗後綴或下一引數，避免誤把值中的 m/c 當成執行旗標
+                pos = 1
+                while pos < len(arg):
+                    ch = arg[pos]
+                    if ch in {"W", "X"}:
+                        if pos + 1 == len(arg) and idx + 1 < n:
+                            idx += 1
+                        break
+                    if ch == "m":
+                        return ""
+                    if ch == "c":
+                        if pos + 1 < len(arg):
+                            return arg[pos + 1 :]
+                        if idx + 1 < n:
+                            return args[idx + 1]
+                        return ""
+                    pos += 1
             if not arg.startswith("-"):
                 break
         elif runner == "node":
@@ -687,6 +701,43 @@ def _skip_global_options(args: list[str], tool: str) -> list[str]:
     return args[idx:]
 
 
+def _parse_git_clean_flags(rest: list[str]) -> tuple[bool, bool]:
+    """逐項解析 git clean 選項並略過 -e/--exclude 參數值與 -- 之後的路徑，避免把排除樣式 -n 當成 dry-run。"""
+    has_force = False
+    has_dry_run = False
+    idx = 0
+    n = len(rest)
+    while idx < n:
+        arg = rest[idx]
+        if arg == "--":
+            break
+        if arg in {"-e", "--exclude"}:
+            idx += 2
+            continue
+        if arg.startswith("--exclude="):
+            idx += 1
+            continue
+        if arg == "--force":
+            has_force = True
+        elif arg == "--dry-run":
+            has_dry_run = True
+        elif arg.startswith("-") and not arg.startswith("--"):
+            pos = 1
+            while pos < len(arg):
+                ch = arg[pos]
+                if ch == "e":
+                    if pos + 1 == len(arg):
+                        idx += 1
+                    break
+                if ch == "f":
+                    has_force = True
+                elif ch == "n":
+                    has_dry_run = True
+                pos += 1
+        idx += 1
+    return has_force, has_dry_run
+
+
 def _check_segment_tokens(
     tokens: list[str],
     raw_segment: str,
@@ -978,14 +1029,7 @@ def _check_segment_tokens(
                 ),
             )
         if sub == "clean":
-            has_force = any(
-                a == "--force" or (a.startswith("-") and not a.startswith("--") and "f" in a[1:])
-                for a in rest
-            )
-            has_dry_run = any(
-                a == "--dry-run" or (a.startswith("-") and not a.startswith("--") and "n" in a[1:])
-                for a in rest
-            )
+            has_force, has_dry_run = _parse_git_clean_flags(rest)
             if has_force and not has_dry_run:
                 _add_finding(
                     findings,

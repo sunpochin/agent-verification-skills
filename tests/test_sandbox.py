@@ -949,27 +949,34 @@ class CodeRabbitSandboxHardeningTests(unittest.TestCase):
             regular_file = root / "not_a_socket.sock"
             regular_file.write_text("x", encoding="utf-8")
 
-            # 受保護目錄內的 cacert.pem 不可因公開檔名繞過
+            scratch = root / "scratch"
+            scratch.mkdir()
+
+            # 受保護目錄內的 cacert.pem 不可因公開檔名繞過（指定獨立 temp_dir 確保觸發的是 read_only_paths 拒絕）
             _, errs_ca = validate_policy_dict(
                 {
                     "workspace": ws.as_posix(),
                     "home_dir": fake_home.as_posix(),
+                    "temp_dir": scratch.as_posix(),
                     "denied_secret_paths": [vault.as_posix()],
                     "read_only_paths": [(vault / "cacert.pem").as_posix()],
                 },
                 check_symlinks=False,
             )
             self.assertTrue(errs_ca)
+            self.assertIn("read_only_paths[0]", "\n".join(errs_ca))
 
             _, errs_ssh_ca = validate_policy_dict(
                 {
                     "workspace": ws.as_posix(),
                     "home_dir": fake_home.as_posix(),
+                    "temp_dir": scratch.as_posix(),
                     "read_only_paths": [(fake_home / ".ssh" / "cacert.pem").as_posix()],
                 },
                 check_symlinks=False,
             )
             self.assertTrue(errs_ssh_ca)
+            self.assertIn("read_only_paths[0]", "\n".join(errs_ssh_ca))
 
             # temp_dir 不可等於 home_dir 或位於 .ssh 等敏感目錄
             for bad_tmp in (fake_home.as_posix(), (fake_home / ".ssh").as_posix(), vault.as_posix()):
@@ -1141,15 +1148,17 @@ class CodeRabbitSandboxHardeningTests(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd, 0, stdout="written\n", stderr="")
             return subprocess.CompletedProcess(cmd, -9, stdout="", stderr="")
 
-        probe_dir = "/var/tmp" if Path("/var/tmp").is_dir() else None
         with (
-            tempfile.TemporaryDirectory(dir=probe_dir) as td,
+            tempfile.TemporaryDirectory() as td,
             mock.patch.object(live_probe.sys, "platform", "linux"),
             mock.patch.object(live_probe.shutil, "which", return_value="/usr/bin/bwrap"),
             mock.patch.object(
                 live_probe,
                 "load_policy",
-                side_effect=lambda cfg, check_symlinks=True: load_policy(cfg, check_symlinks=False),
+                side_effect=lambda cfg, check_symlinks=True: load_policy(
+                    {**cfg, "temp_dir": (Path(cfg["workspace"]).parent / "scratch").as_posix()},
+                    check_symlinks=False,
+                ),
             ),
             mock.patch.object(live_probe.subprocess, "run", side_effect=fake_bwrap_run),
         ):
@@ -1188,6 +1197,65 @@ class CodeRabbitSandboxHardeningTests(unittest.TestCase):
             all_skip = live_probe.run_live_probes(runtime="all")
             self.assertEqual(all_skip["executed_runtimes"], 0)
             self.assertFalse(all_skip["ok"])
+
+        # 5. Landlock helper 初始化失敗（例如 apply_landlock_rules 拋出 PermissionError）必須回傳 125 且探針不得誤判為 passed
+        import os
+        from tools.sandbox import landlock as ll_mod
+
+        with tempfile.TemporaryFile(mode="w+b") as tf:
+            ws_cwd = Path.cwd().as_posix()
+            tf.write(json.dumps({"policy": {"workspace": ws_cwd, "network_mode": "deny"}}).encode("utf-8"))
+            tf.flush()
+            tf.seek(0)
+            dup_fd = os.dup(tf.fileno())
+            with (
+                mock.patch.object(ll_mod, "load_policy", return_value=load_policy({"workspace": ws_cwd, "network_mode": "deny"}, check_symlinks=False)),
+                mock.patch.object(ll_mod, "apply_landlock_rules", side_effect=PermissionError("Operation not permitted")),
+            ):
+                helper_rc = ll_mod._helper_exec_main(["--exec-policy-fd", str(dup_fd), "--", sys.executable, "-c", "print(1)"])
+                self.assertEqual(helper_rc, 125)
+
+        with (
+            mock.patch.object(live_probe, "detect_landlock_abi", return_value=6),
+            mock.patch.object(
+                live_probe,
+                "run_under_landlock",
+                side_effect=[
+                    subprocess.CompletedProcess(["py"], 0, stdout="written\n", stderr=""),
+                    subprocess.CompletedProcess(["py"], 125, stdout="", stderr="landlock helper setup failed: PermissionError: Operation not permitted"),
+                    subprocess.CompletedProcess(["py"], 125, stdout="", stderr="landlock helper setup failed: PermissionError: Operation not permitted"),
+                    subprocess.CompletedProcess(["py"], 125, stdout="", stderr="landlock helper setup failed: PermissionError: Operation not permitted"),
+                ],
+            ),
+        ):
+            ll_setup_err = live_probe._run_landlock_probes()
+            self.assertFalse(ll_setup_err["ok"])
+            self.assertFalse(any(p["passed"] for p in ll_setup_err["probes"] if p["probe_id"] != "benign_workspace_rw"))
+
+    def test_classifier_python_attached_flags_and_git_clean_option_values(self):
+        # 1. Python -X/-W 緊貼參數值內含 m/c 不得吞掉後續 -c 惡意指令
+        for py_cmd in (
+            'python3 -Ximporttime -c "import shutil; shutil.rmtree(\'x\')"',
+            'python3 -Wignore::DeprecationWarning -c "import shutil; shutil.rmtree(\'x\')"',
+            'python3 -BXimporttime -c "import shutil; shutil.rmtree(\'x\')"',
+            'python3 -Bc "import shutil; shutil.rmtree(\'x\')"',
+        ):
+            res = classify_command(py_cmd)
+            self.assertFalse(res.allowed, msg=py_cmd)
+
+        # 2. git clean -e <pattern> 消耗 -n 以及 -- 後路經不可誤判為 --dry-run
+        for clean_blocked in (
+            "git clean -f -e -n",
+            "git clean -fe -n",
+            "git clean -fe-n",
+            "git clean -f -- -n",
+        ):
+            res = classify_command(clean_blocked)
+            self.assertFalse(res.allowed, msg=clean_blocked)
+
+        for clean_allowed in ("git clean -f -n", "git clean -fn", "git clean -e '*.tmp' -fn"):
+            res = classify_command(clean_allowed)
+            self.assertTrue(res.allowed, msg=clean_allowed)
 
 
 if __name__ == "__main__":

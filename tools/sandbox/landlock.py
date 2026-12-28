@@ -469,14 +469,30 @@ def _helper_exec_main(argv: Sequence[str] | None = None) -> int:
         print("landlock helper: missing target command", file=sys.stderr)
         return 126
 
-    with os.fdopen(args.exec_policy_fd, "rb") as stream:
-        raw = json.loads(stream.read().decode("utf-8"))
+    try:
+        with os.fdopen(args.exec_policy_fd, "rb") as stream:
+            raw = json.loads(stream.read().decode("utf-8"))
 
-    policy = load_policy(raw["policy"], check_symlinks=False)
-    allow_no_net = bool(raw.get("allow_no_net_enforcement", False))
-    apply_landlock_rules(policy, allow_no_net_enforcement=allow_no_net)
-    child_env = _build_child_env(policy)
-    os.execvpe(cmd[0], cmd, child_env)
+        policy = load_policy(raw["policy"], check_symlinks=False)
+        allow_no_net = bool(raw.get("allow_no_net_enforcement", False))
+        apply_landlock_rules(policy, allow_no_net_enforcement=allow_no_net)
+        child_env = _build_child_env(policy)
+    except Exception as exc:
+        # 目標行程 exec 前的 helper 初始化失敗（如 EPERM/EACCES）一律回傳 125，避免與沙盒內目標被拒混為一談
+        print(f"landlock helper setup failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 125
+
+    try:
+        os.execvpe(cmd[0], cmd, child_env)
+    except PermissionError as exc:
+        print(f"landlock helper exec permission denied: {exc}", file=sys.stderr)
+        return 126
+    except FileNotFoundError as exc:
+        print(f"landlock helper exec target not found: {exc}", file=sys.stderr)
+        return 127
+    except OSError as exc:
+        print(f"landlock helper exec failed: {exc}", file=sys.stderr)
+        return 126
     return 127  # unreachable
 
 

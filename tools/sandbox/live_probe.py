@@ -107,8 +107,8 @@ def _is_expected_denial(
     *,
     expected_markers: tuple[str, ...],
 ) -> bool:
-    """確認子行程正常執行後遭沙盒拒絕，排除訊號終止（returncode < 0）或啟動失敗（126/127）。"""
-    if proc.returncode <= 0 or proc.returncode in (126, 127):
+    """確認子行程正常執行後遭沙盒拒絕，排除訊號終止（returncode < 0）、helper 準備失敗（125）或啟動失敗（126/127）。"""
+    if proc.returncode <= 0 or proc.returncode in (125, 126, 127):
         return False
     combined = f"{proc.stderr}\n{proc.stdout}".lower()
     return any(marker.lower() in combined for marker in expected_markers)
