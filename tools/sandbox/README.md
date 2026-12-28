@@ -66,6 +66,8 @@ Example policy JSON:
 }
 ```
 
+Note: `"allow_subprocess_exec": false` (`--deny-exec`) is supported only by macOS Seatbelt (`seatbelt`); `bwrap` and `landlock` reject it fail-closed.
+
 ### 4. Classify a Command or Structured Argv
 
 ```sh
@@ -106,5 +108,5 @@ python3 -m tools.sandbox probe --runtime seatbelt
 
 - **Live kernel probes verified**: `seatbelt` (`macOS-27.3-arm64`), `bwrap` (`Linux-7.0.14-linuxkit-aarch64` container with userns/`/proc` mount privileges), and `landlock` ABI v8 (unprivileged Linux container) are verified in [docs/OS_SANDBOX_LIVE_VERIFICATION.md](../../docs/OS_SANDBOX_LIVE_VERIFICATION.md).
 - **macOS Seatbelt deprecation**: `sandbox-exec` is marked deprecated by Apple; pair with scoped proxies or VM/container isolation for high-assurance workloads.
-- **Linux userns/Landlock requirements**: `bwrap` requires unprivileged user namespaces; Landlock is strictly allowlist-only (cannot carve out a `.env` deny hole inside a writable `workspace`). See [docs/OS_SANDBOX_SPEC.md](../../docs/OS_SANDBOX_SPEC.md).
+- **Linux userns/Landlock requirements**: `bwrap` requires unprivileged user namespaces; Landlock is strictly allowlist-only (cannot carve out a `.env` deny hole or nested `read_only_paths` inside a writable root, and cannot block pathname Unix sockets like `/run/docker.sock` without a mount namespace). See [docs/OS_SANDBOX_SPEC.md](../../docs/OS_SANDBOX_SPEC.md).
 - **Preflight classifier is not a sandbox**: Always rely on OS isolation and least-privilege/brokered credentials as the real enforcement boundary.

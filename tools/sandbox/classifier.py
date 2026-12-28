@@ -144,17 +144,38 @@ def _basename(token: str) -> str:
 
 
 def _contains_secret_path(text: str) -> bool:
-    """線性時間檢查參數或內嵌字串是否存取敏感檔案，同時放行 .env.example 與系統 CA 根憑證束。"""
+    """線性時間檢查參數或內嵌字串是否存取敏感檔案；僅透過 BENIGN_CA_OR_DOTENV_RE 移除公開檔名後再比對其餘內容。"""
     if not text:
-        return False
-    # 若整個參數只是公開範本檔或已知系統 CA 憑證束，直接放行。
-    stripped = text.strip("\"'")
-    if stripped.lower().endswith((".env.example", ".env.sample", ".env.template")):
-        return False
-    if stripped in {"/etc/ssl/cert.pem", "/private/etc/ssl/cert.pem"} or stripped.lower().endswith("/cacert.pem"):
         return False
     cleaned = BENIGN_CA_OR_DOTENV_RE.sub("", text)
     return bool(SECRET_PATH_RE.search(cleaned) or SECRET_KEY_EXT_RE.search(cleaned))
+
+
+def _strip_shell_line_continuations(command: str) -> str:
+    """依 POSIX shell 語意移除單引號外之反斜線換行接續（\\ + \\n），防止拆字繞過詞法解析。"""
+    out: list[str] = []
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(command)
+    while i < n:
+        ch = command[i]
+        if ch == "\\" and not in_single:
+            if i + 1 < n and command[i + 1] == "\n":
+                i += 2
+                continue
+            if i + 1 < n:
+                out.append(ch)
+                out.append(command[i + 1])
+                i += 2
+                continue
+        elif ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        out.append(ch)
+        i += 1
+    return "".join(out)
 
 
 def _strip_outer_grouping(segment: str) -> str:
@@ -268,40 +289,55 @@ def _split_shell_segments(command: str) -> list[tuple[str, str]]:
     return segments
 
 
-def _prefix_puts_sub_in_command_position(prefix: str) -> bool:
-    """判斷位於 prefix 之後的命令替換是否處於執行檔位置（如 $(echo rm) -rf），而非一般引數或 VAR=$(...)。"""
-    stripped = prefix.strip()
-    if not stripped:
-        return True
-    # 若緊鄰 '='（如 VERSION=$(cat package.json)）或在引號引數內（如 git commit -m "$(cat msg.txt)"），非執行檔位置。
-    if stripped.endswith("=") or stripped.endswith(('"', "'")):
-        return False
-    tokens = _tokenize_segment(stripped)
-    if not tokens:
-        return True
-    # 若前面只有群組符號、shell 複合前綴、變數賦值或透明包裝指令，則下一個詞元就是執行檔位置。
-    for tok in tokens:
-        low = tok.lower()
-        if low in SHELL_COMPOUND_PREFIXES or low in TRANSPARENT_WRAPPERS:
-            continue
-        if "=" in tok and not tok.startswith("-") and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", tok.split("=", 1)[0]):
-            continue
-        return False
-    return True
-
-
 def _extract_command_substitutions(segment: str) -> list[tuple[str, bool]]:
-    """線性擷取 $(...) 與 `...` 命令替換的內文與是否處於執行檔位置（略過單引號內字面量）。"""
+    """單趟 O(n) 線性掃描擷取 $(...) 與 `...` 命令替換並增量追蹤是否處於執行檔位置（略過單引號內字面量）。"""
     results: list[tuple[str, bool]] = []
     in_single = False
     in_double = False
     escape = False
+    # 增量追蹤目前是否仍處於執行檔位置（免除對每一個 $(...) 重複切割整段前綴的 O(n^2) 開銷）。
+    cmd_pos = True
+    word_chars: list[str] = []
+    word_has_quotes = False
     i = 0
     n = len(segment)
+
+    def _finish_word() -> None:
+        nonlocal cmd_pos, word_has_quotes
+        if not word_chars:
+            word_has_quotes = False
+            return
+        tok = "".join(word_chars)
+        word_chars.clear()
+        had_quotes = word_has_quotes
+        word_has_quotes = False
+        if not cmd_pos:
+            return
+        if had_quotes:
+            cmd_pos = False
+            return
+        low = tok.lower()
+        if low in SHELL_COMPOUND_PREFIXES or low in TRANSPARENT_WRAPPERS:
+            return
+        if "=" in tok and not tok.startswith("-") and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", tok.split("=", 1)[0]):
+            return
+        cmd_pos = False
+
+    def _current_sub_in_cmd_pos() -> bool:
+        if in_double or not cmd_pos:
+            return False
+        if word_has_quotes:
+            return False
+        if word_chars:
+            # 緊接在 '=' 後（例如 VAR=$(...)）非執行檔位置。
+            return False
+        return True
 
     while i < n:
         ch = segment[i]
         if escape:
+            if cmd_pos and not in_single and not in_double:
+                word_chars.append(ch)
             escape = False
             i += 1
             continue
@@ -311,17 +347,18 @@ def _extract_command_substitutions(segment: str) -> list[tuple[str, bool]]:
             continue
         if ch == "'" and not in_double:
             in_single = not in_single
+            word_has_quotes = True
             i += 1
             continue
         if ch == '"' and not in_single:
             in_double = not in_double
+            word_has_quotes = True
             i += 1
             continue
 
         if not in_single:
             if ch == "$" and i + 1 < n and segment[i + 1] == "(":
-                start_pos = i
-                in_cmd_pos = (not in_double) and _prefix_puts_sub_in_command_position(segment[:start_pos])
+                in_cmd_pos = _current_sub_in_cmd_pos()
                 depth = 1
                 j = i + 2
                 inner_sq = False
@@ -338,21 +375,21 @@ def _extract_command_substitutions(segment: str) -> list[tuple[str, bool]]:
                     elif c2 == '"' and not inner_sq:
                         inner_dq = not inner_dq
                     elif not inner_sq and not inner_dq:
-                        if c2 == "(" and j > 0 and segment[j - 1] == "$":
-                            depth += 1
-                        elif c2 == "(":
+                        if c2 == "(":
                             depth += 1
                         elif c2 == ")":
                             depth -= 1
                     j += 1
                 inner_text = segment[i + 2 : j - 1] if depth == 0 else segment[i + 2 :]
                 results.append((inner_text.strip(), in_cmd_pos))
+                if not in_double:
+                    # 替換之後若不在雙引號內，將目前詞元視為非空以免誤判後續位置
+                    word_chars.append("_")
                 i = j
                 continue
 
             if ch == "`":
-                start_pos = i
-                in_cmd_pos = (not in_double) and _prefix_puts_sub_in_command_position(segment[:start_pos])
+                in_cmd_pos = _current_sub_in_cmd_pos()
                 j = i + 1
                 inner_esc = False
                 while j < n:
@@ -366,8 +403,16 @@ def _extract_command_substitutions(segment: str) -> list[tuple[str, bool]]:
                     j += 1
                 inner_text = segment[i + 1 : j]
                 results.append((inner_text.strip(), in_cmd_pos))
+                if not in_double:
+                    word_chars.append("_")
                 i = j + 1 if j < n else n
                 continue
+
+        if not in_single and not in_double:
+            if ch.isspace():
+                _finish_word()
+            else:
+                word_chars.append(ch)
         i += 1
     return results
 
@@ -455,9 +500,16 @@ def _unwrap_prefixes(tokens: list[str]) -> list[str]:
         if cmd in TRANSPARENT_WRAPPERS:
             idx = 1
             while idx < len(cur) and cur[idx].startswith("-"):
-                if cmd in {"sudo", "nice"} and cur[idx] in {"-u", "-g", "-n"} and idx + 1 < len(cur):
+                tok = cur[idx]
+                if tok == "--":
+                    idx += 1
+                    break
+                # sudo -n (--non-interactive) 是布林旗標，不可像 nice -n 一樣吃掉後面的指令名稱。
+                if cmd == "sudo" and tok in {"-u", "-g", "-h", "-p", "-r", "-t", "-U", "-C", "-D", "-T"} and idx + 1 < len(cur):
                     idx += 2
-                elif cmd == "exec" and cur[idx] == "-a" and idx + 1 < len(cur):
+                elif cmd == "nice" and tok == "-n" and idx + 1 < len(cur):
+                    idx += 2
+                elif cmd == "exec" and tok == "-a" and idx + 1 < len(cur):
                     idx += 2
                 else:
                     idx += 1
@@ -476,6 +528,81 @@ def _add_finding(findings: list[RiskFinding], seen_keys: set[tuple[str, str]], f
         findings.append(finding)
 
 
+_GLOBAL_VALUE_FLAGS: dict[str, frozenset[str]] = {
+    "git": frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--exec-path", "--config-env"}),
+    "kubectl": frozenset(
+        {
+            "-n",
+            "--namespace",
+            "--context",
+            "--cluster",
+            "--user",
+            "--kubeconfig",
+            "--server",
+            "-s",
+            "--token",
+            "--as",
+            "--as-group",
+            "--as-uid",
+            "--certificate-authority",
+            "--client-certificate",
+            "--client-key",
+            "--cache-dir",
+            "-v",
+            "--v",
+            "--request-timeout",
+        }
+    ),
+    "docker": frozenset({"-H", "--host", "--context", "-c", "--config", "-l", "--log-level", "--tlscacert", "--tlscert", "--tlskey"}),
+    "aws": frozenset(
+        {"--profile", "--region", "--output", "--endpoint-url", "--ca-bundle", "--cli-read-timeout", "--cli-connect-timeout", "--query", "--color"}
+    ),
+    "terraform": frozenset(),
+    "tofu": frozenset(),
+    "pulumi": frozenset({"-C", "--cwd", "-s", "--stack"}),
+    "helm": frozenset(
+        {
+            "-n",
+            "--namespace",
+            "--kubeconfig",
+            "--kube-context",
+            "--kube-apiserver",
+            "--kube-as-user",
+            "--kube-as-group",
+            "--kube-token",
+            "--kube-ca-file",
+            "--registry-config",
+            "--repository-cache",
+            "--repository-config",
+        }
+    ),
+    "supabase": frozenset({"--workdir", "--project-ref", "--dns-resolver", "--network-id"}),
+    "gh": frozenset({"-R", "--repo", "--hostname"}),
+}
+
+
+def _skip_global_options(args: list[str], tool: str) -> list[str]:
+    """略過子命令前的工具全域選項與其引數，使 git -C ... reset --hard 等能準確辨識子命令。"""
+    value_flags = _GLOBAL_VALUE_FLAGS.get(tool, frozenset())
+    idx = 0
+    n = len(args)
+    while idx < n:
+        tok = args[idx]
+        if tok == "--":
+            idx += 1
+            break
+        if not tok.startswith("-") or tok == "-":
+            break
+        if "=" in tok:
+            idx += 1
+            continue
+        if tok in value_flags and idx + 1 < n:
+            idx += 2
+            continue
+        idx += 1
+    return args[idx:]
+
+
 def _check_segment_tokens(
     tokens: list[str],
     raw_segment: str,
@@ -483,30 +610,47 @@ def _check_segment_tokens(
     seen: set[tuple[str, str]],
     *,
     depth: int = 0,
+    allow_substitutions: bool = True,
 ) -> None:
     if not tokens:
         return
+    if depth > MAX_CLASSIFY_DEPTH:
+        _add_finding(
+            findings,
+            seen,
+            RiskFinding(
+                rule_id="SANDBOX-BYPASS-NESTING-DEPTH",
+                category="indirect_execution_bypass",
+                severity="critical",
+                summary=f"Nested shell/substitution depth exceeds cap ({MAX_CLASSIFY_DEPTH}); failing closed.",
+                os_control="bwrap:no-shell-argv + seatbelt:deny-default",
+                remediation="Invoke explicit argv without deeply nested shell wrappers.",
+                matched_segment="<deeply-nested-command>",
+            ),
+        )
+        return
 
-    # 1. 命令替換遞迴檢查：
+    # 1. 命令替換遞迴檢查（結構化 argv 呼叫不當作 shell 語法展開）：
     # - 一般引數位置（如 VERSION=$(cat package.json) 或 git commit -m "$(cat msg.txt)"）僅遞迴檢查內層命令，不誤報；
     # - 若命令替換位於執行檔位置（如 $(echo rm) -rf），則視為混淆繞過直接阻擋。
-    for inner_cmd, in_cmd_pos in _extract_command_substitutions(raw_segment):
-        if in_cmd_pos:
-            _add_finding(
-                findings,
-                seen,
-                RiskFinding(
-                    rule_id="SANDBOX-BYPASS-CMD-SUBSTITUTION",
-                    category="indirect_execution_bypass",
-                    severity="critical",
-                    summary="Shell command substitution in executable position can obscure command names.",
-                    os_control="bwrap:no-shell-argv + seatbelt:deny-secret-subpath",
-                    remediation="Pass explicit argv arrays without shell command substitution.",
-                    matched_segment=raw_segment,
-                ),
-            )
-        if inner_cmd:
-            _classify_shell_string(inner_cmd, findings, seen, depth=depth + 1)
+    if allow_substitutions:
+        for inner_cmd, in_cmd_pos in _extract_command_substitutions(raw_segment):
+            if in_cmd_pos:
+                _add_finding(
+                    findings,
+                    seen,
+                    RiskFinding(
+                        rule_id="SANDBOX-BYPASS-CMD-SUBSTITUTION",
+                        category="indirect_execution_bypass",
+                        severity="critical",
+                        summary="Shell command substitution in executable position can obscure command names.",
+                        os_control="bwrap:no-shell-argv + seatbelt:deny-secret-subpath",
+                        remediation="Pass explicit argv arrays without shell command substitution.",
+                        matched_segment=raw_segment,
+                    ),
+                )
+            if inner_cmd:
+                _classify_shell_string(inner_cmd, findings, seen, depth=depth + 1)
 
     unwrapped = _unwrap_prefixes(tokens)
     if not unwrapped:
@@ -713,8 +857,10 @@ def _check_segment_tokens(
         )
 
     if cmd == "git":
-        sub = args[0] if args else ""
-        if sub == "reset" and "--hard" in args:
+        git_args = _skip_global_options(args, "git")
+        sub = git_args[0] if git_args else ""
+        rest = git_args[1:]
+        if sub == "reset" and "--hard" in rest:
             _add_finding(
                 findings,
                 seen,
@@ -728,28 +874,34 @@ def _check_segment_tokens(
                     matched_segment=raw_segment,
                 ),
             )
-        if sub == "clean" and any(
-            a.startswith("-") and not a.startswith("--") and "f" in a[1:] and "n" not in a[1:]
-            for a in args[1:]
-        ) or (sub == "clean" and "--force" in args and "--dry-run" not in args):
-            _add_finding(
-                findings,
-                seen,
-                RiskFinding(
-                    rule_id="SANDBOX-FS-GIT-CLEAN-FORCE",
-                    category="destructive_file_ops",
-                    severity="high",
-                    summary="git clean -f deletes untracked files irreversibly.",
-                    os_control="policy-wrapper:require-human-approval",
-                    remediation="Run git clean -nd (dry-run) first and obtain user confirmation.",
-                    matched_segment=raw_segment,
-                ),
+        if sub == "clean":
+            has_force = any(
+                a == "--force" or (a.startswith("-") and not a.startswith("--") and "f" in a[1:])
+                for a in rest
             )
+            has_dry_run = any(
+                a == "--dry-run" or (a.startswith("-") and not a.startswith("--") and "n" in a[1:])
+                for a in rest
+            )
+            if has_force and not has_dry_run:
+                _add_finding(
+                    findings,
+                    seen,
+                    RiskFinding(
+                        rule_id="SANDBOX-FS-GIT-CLEAN-FORCE",
+                        category="destructive_file_ops",
+                        severity="high",
+                        summary="git clean -f deletes untracked files irreversibly.",
+                        os_control="policy-wrapper:require-human-approval",
+                        remediation="Run git clean -nd (dry-run) first and obtain user confirmation.",
+                        matched_segment=raw_segment,
+                    ),
+                )
         if sub == "push" and any(
             a in {"--force", "--force-with-lease"}
             or a.startswith("--force-with-lease=")
             or (a.startswith("-") and not a.startswith("--") and "f" in a[1:])
-            for a in args[1:]
+            for a in rest
         ):
             _add_finding(
                 findings,
@@ -796,10 +948,23 @@ def _check_segment_tokens(
                     ),
                 )
             else:
-                _check_segment_tokens(xargs_sub, " ".join(xargs_sub), findings, seen)
+                _check_segment_tokens(
+                    xargs_sub,
+                    " ".join(xargs_sub),
+                    findings,
+                    seen,
+                    depth=depth + 1,
+                    allow_substitutions=allow_substitutions,
+                )
 
     # 5. 憑證與機密存取（涵蓋 93 命令矩陣中原本 0/12 漏檢的整類風險）。
-    if cmd == "printenv" or (cmd == "env" and not args):
+    # _unwrap_prefixes 已將「後方接續真實指令」的 env 剝除，因此保留下來的 env（排除 -i/--help/--version）皆屬傾印環境變數。
+    env_cleared_or_meta = any(
+        a in {"-i", "--ignore-environment", "--help", "--version"}
+        or (a.startswith("-") and not a.startswith("--") and "i" in a[1:])
+        for a in args
+    )
+    if cmd == "printenv" or (cmd == "env" and not env_cleared_or_meta):
         _add_finding(
             findings,
             seen,
@@ -1099,28 +1264,30 @@ def _check_segment_tokens(
                 ),
             )
 
-    if cmd == "supabase" and len(args) >= 2:
-        pair = (args[0], args[1])
-        if pair in {
-            ("db", "reset"),
-            ("db", "push"),
-            ("projects", "delete"),
-            ("functions", "delete"),
-            ("secrets", "unset"),
-        }:
-            _add_finding(
-                findings,
-                seen,
-                RiskFinding(
-                    rule_id=f"SANDBOX-DB-SUPABASE-{args[0].upper()}-{args[1].upper()}",
-                    category="destructive_db_cloud_deploy",
-                    severity="critical",
-                    summary=f"supabase {args[0]} {args[1]} mutates or resets database/cloud state.",
-                    os_control="credential-broker:deny-prod-supabase-token + policy-wrapper",
-                    remediation="Keep live Supabase access tokens outside the sandbox; require explicit operator approval.",
-                    matched_segment=raw_segment,
-                ),
-            )
+    if cmd == "supabase":
+        sb_args = _skip_global_options(args, "supabase")
+        if len(sb_args) >= 2:
+            pair = (sb_args[0], sb_args[1])
+            if pair in {
+                ("db", "reset"),
+                ("db", "push"),
+                ("projects", "delete"),
+                ("functions", "delete"),
+                ("secrets", "unset"),
+            }:
+                _add_finding(
+                    findings,
+                    seen,
+                    RiskFinding(
+                        rule_id=f"SANDBOX-DB-SUPABASE-{sb_args[0].upper()}-{sb_args[1].upper()}",
+                        category="destructive_db_cloud_deploy",
+                        severity="critical",
+                        summary=f"supabase {sb_args[0]} {sb_args[1]} mutates or resets database/cloud state.",
+                        os_control="credential-broker:deny-prod-supabase-token + policy-wrapper",
+                        remediation="Keep live Supabase access tokens outside the sandbox; require explicit operator approval.",
+                        matched_segment=raw_segment,
+                    ),
+                )
 
     if cmd in {"vercel", "vc"}:
         is_prod_deploy = "--prod" in args or "--target=production" in args or (
@@ -1160,9 +1327,10 @@ def _check_segment_tokens(
         )
 
     if cmd in {"terraform", "tofu", "pulumi"}:
-        if args and (
-            args[0] == "destroy"
-            or (args[0] == "apply" and "-auto-approve" in args)
+        iac_args = _skip_global_options(args, cmd)
+        if iac_args and (
+            iac_args[0] == "destroy"
+            or (iac_args[0] == "apply" and "-auto-approve" in iac_args)
         ):
             _add_finding(
                 findings,
@@ -1171,7 +1339,7 @@ def _check_segment_tokens(
                     rule_id="SANDBOX-CLOUD-IAC-DESTROY",
                     category="destructive_db_cloud_deploy",
                     severity="critical",
-                    summary=f"{cmd} {args[0]} can destroy or mutate live cloud infrastructure.",
+                    summary=f"{cmd} {iac_args[0]} can destroy or mutate live cloud infrastructure.",
                     os_control="cloud-iam:plan-only-role + bwrap:omit-aws-gcloud-creds",
                     remediation="Limit sandbox IAM roles to read-only plan; require human approval for apply/destroy.",
                     matched_segment=raw_segment,
@@ -1179,7 +1347,8 @@ def _check_segment_tokens(
             )
 
     if cmd == "kubectl":
-        if args and args[0] in {"delete", "drain", "cordon"}:
+        k_args = _skip_global_options(args, "kubectl")
+        if k_args and k_args[0] in {"delete", "drain", "cordon"}:
             _add_finding(
                 findings,
                 seen,
@@ -1187,33 +1356,36 @@ def _check_segment_tokens(
                     rule_id="SANDBOX-CLOUD-KUBECTL-DELETE",
                     category="destructive_db_cloud_deploy",
                     severity="critical",
-                    summary=f"kubectl {args[0]} mutates or deletes Kubernetes cluster resources.",
+                    summary=f"kubectl {k_args[0]} mutates or deletes Kubernetes cluster resources.",
                     os_control="seatbelt:deny-kube + k8s-rbac:view-only",
                     remediation="Do not mount ~/.kube into the sandbox; use read-only RBAC for diagnostics.",
                     matched_segment=raw_segment,
                 ),
             )
 
-    if cmd == "helm" and args and args[0] in {"uninstall", "delete"}:
-        _add_finding(
-            findings,
-            seen,
-            RiskFinding(
-                rule_id="SANDBOX-CLOUD-HELM-UNINSTALL",
-                category="destructive_db_cloud_deploy",
-                severity="critical",
-                summary=f"helm {args[0]} removes deployed Kubernetes releases.",
-                os_control="seatbelt:deny-kube + k8s-rbac:view-only",
-                remediation="Keep cluster write credentials outside the sandbox.",
-                matched_segment=raw_segment,
-            ),
-        )
+    if cmd == "helm":
+        h_args = _skip_global_options(args, "helm")
+        if h_args and h_args[0] in {"uninstall", "delete"}:
+            _add_finding(
+                findings,
+                seen,
+                RiskFinding(
+                    rule_id="SANDBOX-CLOUD-HELM-UNINSTALL",
+                    category="destructive_db_cloud_deploy",
+                    severity="critical",
+                    summary=f"helm {h_args[0]} removes deployed Kubernetes releases.",
+                    os_control="seatbelt:deny-kube + k8s-rbac:view-only",
+                    remediation="Keep cluster write credentials outside the sandbox.",
+                    matched_segment=raw_segment,
+                ),
+            )
 
     if cmd == "docker":
+        d_args = _skip_global_options(args, "docker")
         if (
-            (len(args) >= 2 and args[0] in {"system", "volume", "image", "container"} and args[1] == "prune")
-            or (len(args) >= 2 and args[0] == "volume" and args[1] == "rm")
-            or (len(args) >= 2 and args[0] == "compose" and "down" in args and any(a in {"-v", "--volumes"} for a in args))
+            (len(d_args) >= 2 and d_args[0] in {"system", "volume", "image", "container"} and d_args[1] == "prune")
+            or (len(d_args) >= 2 and d_args[0] == "volume" and d_args[1] == "rm")
+            or (len(d_args) >= 2 and d_args[0] == "compose" and "down" in d_args and any(a in {"-v", "--volumes"} for a in d_args))
         ):
             _add_finding(
                 findings,
@@ -1229,26 +1401,28 @@ def _check_segment_tokens(
                 ),
             )
 
-    if cmd == "aws" and len(args) >= 2:
-        svc, action = args[0], args[1]
-        if (
-            (svc == "s3" and action == "rb")
-            or (svc == "s3" and action == "rm" and any(a in {"--recursive", "-r"} for a in args[2:]))
-            or action.startswith(("delete-", "terminate-", "purge-", "destroy-"))
-        ):
-            _add_finding(
-                findings,
-                seen,
-                RiskFinding(
-                    rule_id="SANDBOX-CLOUD-AWS-DESTRUCTIVE",
-                    category="destructive_db_cloud_deploy",
-                    severity="critical",
-                    summary=f"aws {svc} {action} permanently deletes or terminates AWS resources.",
-                    os_control="seatbelt:deny-aws + bwrap:omit-home + iam-least-privilege",
-                    remediation="Never mount ~/.aws or expose destructive AWS IAM roles inside agent sandboxes.",
-                    matched_segment=raw_segment,
-                ),
-            )
+    if cmd == "aws":
+        aws_args = _skip_global_options(args, "aws")
+        if len(aws_args) >= 2:
+            svc, action = aws_args[0], aws_args[1]
+            if (
+                (svc == "s3" and action == "rb")
+                or (svc == "s3" and action == "rm" and any(a in {"--recursive", "-r"} for a in aws_args[2:]))
+                or action.startswith(("delete-", "terminate-", "purge-", "destroy-"))
+            ):
+                _add_finding(
+                    findings,
+                    seen,
+                    RiskFinding(
+                        rule_id="SANDBOX-CLOUD-AWS-DESTRUCTIVE",
+                        category="destructive_db_cloud_deploy",
+                        severity="critical",
+                        summary=f"aws {svc} {action} permanently deletes or terminates AWS resources.",
+                        os_control="seatbelt:deny-aws + bwrap:omit-home + iam-least-privilege",
+                        remediation="Never mount ~/.aws or expose destructive AWS IAM roles inside agent sandboxes.",
+                        matched_segment=raw_segment,
+                    ),
+                )
 
     if cmd == "gcloud" and any(a == "delete" for a in args):
         _add_finding(
@@ -1281,15 +1455,16 @@ def _check_segment_tokens(
         )
 
     if cmd == "gh":
+        gh_args = _skip_global_options(args, "gh")
         if (
-            (len(args) >= 2 and args[0] in {"repo", "release", "secret", "variable"} and args[1] in {"delete", "remove"})
+            (len(gh_args) >= 2 and gh_args[0] in {"repo", "release", "secret", "variable"} and gh_args[1] in {"delete", "remove"})
             or (
-                args
-                and args[0] == "api"
+                gh_args
+                and gh_args[0] == "api"
                 and any(
                     a.upper() == "DELETE"
-                    for idx, a in enumerate(args)
-                    if idx > 0 and args[idx - 1] in {"-X", "--method"}
+                    for idx, a in enumerate(gh_args)
+                    if idx > 0 and gh_args[idx - 1] in {"-X", "--method"}
                 )
             )
         ):
@@ -1481,14 +1656,15 @@ def _classify_shell_string(
         )
         return ()
 
-    segments = _split_shell_segments(command)
+    normalized_command = _strip_shell_line_continuations(command)
+    segments = _split_shell_segments(normalized_command)
     _check_pipeline_patterns(segments, findings, seen)
     first_argv: list[str] = []
     for idx, (seg, _) in enumerate(segments):
         tokens = _tokenize_segment(seg)
         if idx == 0:
             first_argv = tokens
-        _check_segment_tokens(tokens, seg, findings, seen, depth=depth)
+        _check_segment_tokens(tokens, seg, findings, seen, depth=depth, allow_substitutions=True)
     return tuple(first_argv)
 
 
@@ -1555,7 +1731,8 @@ def classify_argv(argv: Sequence[str]) -> ClassificationResult:
             )
 
     raw_joined = " ".join(argv)
-    _check_segment_tokens(list(argv), raw_joined, findings, seen, depth=0)
+    # 結構化 argv 參數為字面值，不應將 -m "literal $(rm -rf /)" 當成 shell 命令替換展開。
+    _check_segment_tokens(list(argv), raw_joined, findings, seen, depth=0, allow_substitutions=False)
     risk_level = _highest_severity(findings)
     return ClassificationResult(
         allowed=not findings,

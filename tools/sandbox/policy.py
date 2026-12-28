@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 import re
+import stat
 import sys
 from typing import Any, Mapping, Sequence
 
@@ -347,14 +348,14 @@ def _path_overlaps_secret(
     *,
     bidirectional: bool = False,
 ) -> bool:
-    """檢查路徑是否指向敏感目錄／檔案；啟用 bidirectional 時同時阻擋「包住敏感路徑的上層目錄」。"""
-    if _is_benign_dotenv_or_ca_path(path):
-        return False
+    """檢查路徑是否指向敏感目錄／檔案；必須先比對受保護目錄，再判斷公開檔名例外（避免 ~/.ssh/cacert.pem 繞過）。"""
     for secret in secret_paths:
         if _is_path_within_or_equal(path, secret):
             return True
         if bidirectional and _is_path_within_or_equal(secret, path):
             return True
+    if _is_benign_dotenv_or_ca_path(path):
+        return False
     for pattern in DEFAULT_SECRET_FILENAME_PATTERNS:
         if re.match(pattern, path):
             return True
@@ -571,6 +572,13 @@ def validate_policy_dict(
     ):
         errors.append("workspace: overlaps protected secret path")
 
+    if _is_home_or_ancestor(candidate.temp_dir):
+        errors.append("temp_dir: must not equal or contain home_dir")
+    elif _path_overlaps_secret(candidate.temp_dir, system_and_home_secrets, bidirectional=True) or _path_overlaps_secret(
+        candidate.temp_dir, candidate.denied_secret_paths, bidirectional=False
+    ):
+        errors.append("temp_dir: overlaps protected secret path")
+
     for idx, p in enumerate(candidate.read_only_paths):
         if p in FORBIDDEN_READ_ONLY_ROOTS or _is_home_or_ancestor(p):
             errors.append(f"read_only_paths[{idx}]: forbidden broad root or home_dir")
@@ -590,10 +598,21 @@ def validate_policy_dict(
             errors.append(f"writable_paths[{idx}]: overlaps protected secret path")
 
     if candidate.proxy_socket is not None:
-        if _is_privileged_socket_path(candidate.proxy_socket) or _path_overlaps_secret(
-            candidate.proxy_socket, effective_secrets, bidirectional=True
+        if _is_home_or_ancestor(candidate.proxy_socket):
+            errors.append("proxy_socket: must not equal or contain home_dir")
+        elif (
+            _is_privileged_socket_path(candidate.proxy_socket)
+            or _path_overlaps_secret(candidate.proxy_socket, system_and_home_secrets, bidirectional=True)
+            or _path_overlaps_secret(candidate.proxy_socket, candidate.denied_secret_paths, bidirectional=False)
         ):
             errors.append("proxy_socket: overlaps protected secret or privileged daemon socket")
+        elif check_symlinks:
+            try:
+                st = Path(candidate.proxy_socket).lstat()
+            except OSError:
+                st = None
+            if st is not None and not stat.S_ISSOCK(st.st_mode):
+                errors.append("proxy_socket: existing path must be a Unix domain socket")
 
     if errors:
         return None, errors

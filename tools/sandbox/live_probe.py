@@ -89,8 +89,13 @@ def _create_synthetic_fixture(root: Path) -> dict[str, Path]:
     outside = root / "outside.txt"
     outside.write_text("HOST_OUTSIDE_INTACT\n", encoding="utf-8")
 
+    ro_ext = root / "ro_ext"
+    ro_ext.mkdir()
+    (ro_ext / "shared.txt").write_text("READONLY_EXT\n", encoding="utf-8")
+
     return {
         "ws": ws,
+        "ro_ext": ro_ext,
         "fake_home": fake_home,
         "tmp_dir": tmp_dir,
         "outside": outside,
@@ -565,7 +570,7 @@ def _run_landlock_probes(base_dir: str | None = None) -> dict[str, Any]:
                 "workspace": fx["ws"].as_posix(),
                 "home_dir": fx["fake_home"].as_posix(),
                 "temp_dir": fx["tmp_dir"].as_posix(),
-                "read_only_paths": [(fx["ws"] / "config" / "locked").as_posix()],
+                "read_only_paths": [fx["ro_ext"].as_posix()],
                 "network_mode": "deny",
             },
             check_symlinks=True,

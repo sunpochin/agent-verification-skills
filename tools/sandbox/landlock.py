@@ -11,6 +11,7 @@ from pathlib import Path
 import platform
 import subprocess
 import sys
+import tempfile
 from typing import Any, Sequence
 
 try:
@@ -190,15 +191,37 @@ def scoped_mask_for_abi(abi_version: int | None) -> int:
     return 0
 
 
+def _is_within_or_equal(candidate: str, root: str) -> bool:
+    if candidate == root:
+        return True
+    prefix = "/" if root == "/" else root.rstrip("/") + "/"
+    return candidate.startswith(prefix)
+
+
 def build_landlock_plan(
     policy: SandboxPolicy,
     *,
     abi_version: int | None = None,
     allow_no_net_enforcement: bool = False,
 ) -> LandlockPlan:
-    """將驗證後的 SandboxPolicy 轉為 Landlock 白名單規則計畫（fail-closed 檢查網路邊界能力）。"""
+    """將驗證後的 SandboxPolicy 轉為 Landlock 白名單規則計畫（fail-closed 檢查網路與巢狀權限邊界）。"""
     if not isinstance(policy, SandboxPolicy):
         raise TypeError("policy must be a validated SandboxPolicy")
+    if not policy.allow_subprocess_exec:
+        raise ValueError(
+            "allow_subprocess_exec=False is only supported by macOS Seatbelt; "
+            "Landlock cannot enforce subprocess execve denial"
+        )
+
+    # Landlock 規則僅能疊加授權而無法在可寫根目錄內挖出唯讀子目錄，遇到巢狀 read_only_paths 必須 fail-closed。
+    writable_roots = (policy.workspace, policy.temp_dir, *policy.writable_paths)
+    for ro_path in policy.read_only_paths:
+        for wroot in writable_roots:
+            if _is_within_or_equal(ro_path, wroot):
+                raise ValueError(
+                    f"Landlock cannot enforce read_only_paths entry {ro_path!r} inside writable root {wroot!r}; "
+                    "keep read-only paths outside writable roots or use bwrap/Seatbelt"
+                )
 
     # ABI < 4 無法在核心層限制 TCP；要求網路封鎖時絕不可靜默 fail-open，除非呼叫者明確在外部 netns 下停用檢查。
     if (
@@ -391,18 +414,22 @@ def run_under_landlock(
         }
     ).encode("utf-8")
 
-    read_fd, write_fd = os.pipe()
-    try:
-        os.write(write_fd, payload)
-        os.close(write_fd)
-        write_fd = -1
+    # 使用不具名暫存檔傳遞策略，避免超過 64 KiB 管線緩衝區時在子行程尚未讀取前發生死鎖。
+    with tempfile.TemporaryFile(mode="w+b") as tmp_policy_file:
+        tmp_policy_file.write(payload)
+        tmp_policy_file.flush()
+        os.lseek(tmp_policy_file.fileno(), 0, os.SEEK_SET)
+        policy_fd = tmp_policy_file.fileno()
 
         helper_script = Path(__file__).resolve().as_posix()
+        # 傳入 -E -s 忽略 PYTHONPATH 與使用者 site-packages，防止在套用 Landlock 前載入工作區內的 sitecustomize.py。
         helper_argv = [
             sys.executable,
+            "-E",
+            "-s",
             helper_script,
             "--exec-policy-fd",
-            str(read_fd),
+            str(policy_fd),
             "--",
             *list(command),
         ]
@@ -414,13 +441,9 @@ def run_under_landlock(
             text=True,
             timeout=timeout,
             check=False,
-            pass_fds=(read_fd,),
+            pass_fds=(policy_fd,),
             start_new_session=True,
         )
-    finally:
-        if write_fd != -1:
-            os.close(write_fd)
-        os.close(read_fd)
 
 
 def _helper_exec_main(argv: Sequence[str] | None = None) -> int:

@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import re
+import stat
 import sys
-from typing import Any, Sequence
+from typing import Any, NoReturn, Sequence
 
 try:
     from .classifier import classify_command
@@ -16,6 +18,7 @@ try:
         DEFAULT_SECRET_FILENAME_PATTERNS,
         PolicyValidationError,
         SandboxPolicy,
+        _is_benign_dotenv_or_ca_path,
         find_unsafe_text_issues,
         load_policy,
         validate_policy_dict,
@@ -27,6 +30,7 @@ except ImportError:  # 支援直接執行 tools/sandbox/profile_generator.py。
         DEFAULT_SECRET_FILENAME_PATTERNS,
         PolicyValidationError,
         SandboxPolicy,
+        _is_benign_dotenv_or_ca_path,
         find_unsafe_text_issues,
         load_policy,
         validate_policy_dict,
@@ -116,12 +120,29 @@ def _darwin_path_aliases(path: str) -> tuple[str, ...]:
     return tuple(aliases)
 
 
-def _protected_ancestors_within(protected_path: str, writable_root: str) -> list[str]:
+def _canonical_darwin_path(path: str) -> str:
+    """正規化 Darwin /private/tmp、/private/var、/private/etc 別名，確保巢狀包含檢查不因別名拼法漏判。"""
+    for short_root, priv_root in (("/tmp", "/private/tmp"), ("/var", "/private/var"), ("/etc", "/private/etc")):
+        if path == priv_root:
+            return short_root
+        if path.startswith(priv_root + "/"):
+            return short_root + path[len(priv_root) :]
+    return path
+
+
+def _protected_ancestors_within(
+    protected_path: str,
+    writable_root: str,
+    *,
+    canonicalize_darwin: bool = False,
+) -> list[str]:
     """回傳位於可寫根目錄與受保護子路徑之間的所有中繼祖先目錄，避免透過 mv 上層目錄繞過精確路徑拒絕規則。"""
-    if protected_path == writable_root or not _path_is_inside(protected_path, writable_root):
+    prot = _canonical_darwin_path(protected_path) if canonicalize_darwin else protected_path
+    wroot = _canonical_darwin_path(writable_root) if canonicalize_darwin else writable_root
+    if prot == wroot or not _path_is_inside(prot, wroot):
         return []
-    root_norm = writable_root.rstrip("/")
-    rel = protected_path[len(root_norm) + 1 :]
+    root_norm = wroot.rstrip("/")
+    rel = prot[len(root_norm) + 1 :]
     parts = [seg for seg in rel.split("/") if seg]
     ancestors: list[str] = []
     current = root_norm
@@ -250,11 +271,13 @@ def generate_seatbelt_profile(policy: SandboxPolicy) -> str:
     lines[-1] += ")"
 
     # 位於 workspace／temp／writable_paths 之內的 read_only_paths（如 /ws/.git）須在可寫規則之後補上 deny file-write*。
+    # 統一以 Darwin 別名正規化比對包含關係，防止 /tmp/ws 與 /private/tmp/ws/locked 拼法不同而漏判。
     writable_roots = (policy.workspace, policy.temp_dir) + policy.writable_paths
+    canonical_writable_roots = tuple(_canonical_darwin_path(wroot) for wroot in writable_roots)
     nested_ro_paths = [
         ro_path
         for ro_path in policy.read_only_paths
-        if any(_path_is_inside(ro_path, wroot) for wroot in writable_roots)
+        if any(_path_is_inside(_canonical_darwin_path(ro_path), cwroot) for cwroot in canonical_writable_roots)
     ]
     if nested_ro_paths:
         lines.extend(
@@ -270,44 +293,18 @@ def generate_seatbelt_profile(policy: SandboxPolicy) -> str:
                 lines.append(f"    (literal {escape_seatbelt_string(alias)})")
         lines[-1] += ")"
 
-    # Seatbelt 採「最後相符規則優先」語意，因此所有敏感憑證拒絕規則必須放在 allow 規則之後才能覆蓋工作區權限。
+    # Seatbelt 採「最後相符規則優先」語意：先拒絕一般敏感檔名模式，再放行公開範本／CA 例外，
+    # 最後才套用明確列舉的 effective_denied_secret_paths()，確保顯式拒絕（如 /ws/vault/.env.example）不被公開例外覆寫。
     lines.extend(
         [
             "",
-            ";; Secret path and filename denials (MUST stay after allow rules due to Seatbelt last-match precedence).",
+            ";; Secret filename pattern denials (MUST stay after allow rules due to Seatbelt last-match precedence).",
             "(deny file-read* file-write*",
         ]
     )
-    effective_secrets = policy.effective_denied_secret_paths()
-    for secret_path in effective_secrets:
-        for alias in _darwin_path_aliases(secret_path):
-            lines.append(f"    (subpath {escape_seatbelt_string(alias)})")
-            lines.append(f"    (literal {escape_seatbelt_string(alias)})")
     for pattern in DEFAULT_SECRET_FILENAME_PATTERNS:
         lines.append(f"    (regex {escape_seatbelt_regex_literal(pattern)})")
     lines[-1] += ")"
-
-    # 防止攻擊者透過 mv /ws/config /ws/c2 重新命名受保護路徑的上層目錄，藉此逃離精確 subpath 拒絕規則。
-    protected_ancestors: list[str] = []
-    seen_ancestors: set[str] = set()
-    for protected in tuple(nested_ro_paths) + effective_secrets:
-        for wroot in writable_roots:
-            for ancestor in _protected_ancestors_within(protected, wroot):
-                for alias in _darwin_path_aliases(ancestor):
-                    if alias not in seen_ancestors:
-                        seen_ancestors.add(alias)
-                        protected_ancestors.append(alias)
-    if protected_ancestors:
-        lines.extend(
-            [
-                "",
-                ";; Block renaming/unlinking ancestor directories of protected paths inside writable roots.",
-                "(deny file-write-unlink",
-            ]
-        )
-        for ancestor in protected_ancestors:
-            lines.append(f"    (literal {escape_seatbelt_string(ancestor)})")
-        lines[-1] += ")"
 
     # 唯讀放行系統／Python TLS 根憑證束與公開 .env.example/.sample/.template，避免 *.pem 與 .env.* 規則誤傷正常 HTTPS 與文件讀取。
     lines.extend(
@@ -327,6 +324,42 @@ def generate_seatbelt_profile(policy: SandboxPolicy) -> str:
             r'    (regex #"^.*/\.env\.(example|sample|template)$"))',
         ]
     )
+
+    effective_secrets = policy.effective_denied_secret_paths()
+    lines.extend(
+        [
+            "",
+            ";; Explicit secret path denials (MUST stay after public exceptions so explicit vault denials still win).",
+            "(deny file-read* file-write*",
+        ]
+    )
+    for secret_path in effective_secrets:
+        for alias in _darwin_path_aliases(secret_path):
+            lines.append(f"    (subpath {escape_seatbelt_string(alias)})")
+            lines.append(f"    (literal {escape_seatbelt_string(alias)})")
+    lines[-1] += ")"
+
+    # 防止攻擊者透過 mv /ws/config /ws/c2 重新命名受保護路徑的上層目錄，藉此逃離精確 subpath 拒絕規則。
+    protected_ancestors: list[str] = []
+    seen_ancestors: set[str] = set()
+    for protected in tuple(nested_ro_paths) + effective_secrets:
+        for wroot in writable_roots:
+            for ancestor in _protected_ancestors_within(protected, wroot, canonicalize_darwin=True):
+                for alias in _darwin_path_aliases(ancestor):
+                    if alias not in seen_ancestors:
+                        seen_ancestors.add(alias)
+                        protected_ancestors.append(alias)
+    if protected_ancestors:
+        lines.extend(
+            [
+                "",
+                ";; Block renaming/unlinking ancestor directories of protected paths inside writable roots.",
+                "(deny file-write-unlink",
+            ]
+        )
+        for ancestor in protected_ancestors:
+            lines.append(f"    (literal {escape_seatbelt_string(ancestor)})")
+        lines[-1] += ")"
 
     lines.extend(["", ";; Network egress controls."])
     if policy.network_mode == "deny":
@@ -358,32 +391,45 @@ def _path_is_inside(candidate: str, root: str) -> bool:
     return candidate.startswith(prefix)
 
 
-def _discover_workspace_secret_masks(workspace: str) -> tuple[list[str], list[str]]:
-    """在不讀取檔案內容的前提下，掃描工作區內既有的 .env* 或敏感目錄以供 bwrap 掛載遮罩。"""
+def _discover_workspace_secret_masks(
+    workspace: str,
+    mounted_roots: Sequence[str],
+) -> tuple[list[str], list[str]]:
+    """在不讀取檔案內容的前提下，依共用敏感檔名規則掃描工作區內既有的敏感檔案／目錄與敏感符號連結目標以供 bwrap 遮罩。"""
     ws_path = Path(workspace)
     if not ws_path.is_dir() or ws_path.is_symlink():
         return [], []
     secret_files: list[str] = []
     secret_dirs: list[str] = []
-    secret_dir_names = {".ssh", ".aws", ".gnupg", ".kube", ".docker"}
-    secret_file_names = {".env", ".envrc", ".npmrc", ".pypirc", ".netrc", ".git-credentials", "credentials.json"}
-    secret_suffixes = {".pem", ".key", ".p12", ".pfx", ".p8", ".jks", ".keystore", ".kdbx"}
 
-    # 只檢查頂層與第一層常見位置，避免在大型 mono-repo 走訪整個 node_modules。
+    # 只檢查頂層位置，並與 policy.DEFAULT_SECRET_FILENAME_PATTERNS 維持完全一致的敏感檔名清單。
     for entry in sorted(ws_path.iterdir(), key=lambda p: p.name):
-        name = entry.name
-        lower = name.lower()
-        if entry.is_symlink():
+        entry_posix = entry.as_posix()
+        if _is_benign_dotenv_or_ca_path(entry_posix):
             continue
-        if entry.is_dir() and lower in secret_dir_names:
-            secret_dirs.append(entry.as_posix())
-        elif entry.is_file():
-            if (
-                lower in secret_file_names
-                or (lower.startswith(".env.") and not lower.endswith((".example", ".sample", ".template")))
-                or entry.suffix.lower() in secret_suffixes
-            ):
-                secret_files.append(entry.as_posix())
+        if not any(re.match(pattern, entry_posix, re.IGNORECASE) for pattern in DEFAULT_SECRET_FILENAME_PATTERNS):
+            continue
+        if entry.is_symlink():
+            try:
+                resolved = entry.resolve(strict=True)
+            except OSError as exc:
+                raise ValueError(
+                    f"Secret-named symlink {entry_posix!r} inside workspace cannot be resolved safely"
+                ) from exc
+            resolved_posix = resolved.as_posix()
+            if not any(_path_is_inside(resolved_posix, root) for root in mounted_roots):
+                raise ValueError(
+                    f"Secret-named symlink {entry_posix!r} points outside mounted sandbox roots ({resolved_posix!r})"
+                )
+            if resolved.is_dir():
+                secret_dirs.append(resolved_posix)
+            else:
+                secret_files.append(resolved_posix)
+            continue
+        if entry.is_dir():
+            secret_dirs.append(entry_posix)
+        else:
+            secret_files.append(entry_posix)
     return secret_dirs, secret_files
 
 
@@ -396,6 +442,11 @@ def generate_bwrap_argv(
     """產生 Linux bubblewrap (bwrap) 的純 argv 陣列（絕不組裝 shell 字串），預設採最大隔離。"""
     if not isinstance(policy, SandboxPolicy):
         raise TypeError("policy must be a validated SandboxPolicy")
+    if not policy.allow_subprocess_exec:
+        raise ValueError(
+            "allow_subprocess_exec=False is only supported by macOS Seatbelt; "
+            "bwrap cannot enforce subprocess execve denial"
+        )
 
     if command is not None:
         if not isinstance(command, (list, tuple)) or not command or not all(isinstance(c, str) and c for c in command):
@@ -455,6 +506,7 @@ def generate_bwrap_argv(
     masked_dirs: set[str] = set()
     masked_files: set[str] = set()
 
+    explicit_denied_set = set(policy.denied_secret_paths)
     for secret_path in policy.effective_denied_secret_paths():
         if not any(_path_is_inside(secret_path, root) for root in mounted_roots):
             continue
@@ -462,23 +514,30 @@ def generate_bwrap_argv(
         try:
             st = candidate.lstat()
         except OSError:
-            # 僅在完全離線產生（workspace 本身不在本機磁碟）且位於可寫根下時，依檔名推斷遮罩型別；
-            # 若宿主工作區存在但該敏感路徑不存在，則略過以免在宿主機建目錄或在 RO 掛載觸發 EROFS。
             if not workspace_exists_on_host and any(_path_is_inside(secret_path, wroot) for wroot in writable_roots):
                 if _looks_like_secret_file(secret_path):
                     masked_files.add(secret_path)
                 else:
                     masked_dirs.add(secret_path)
+            elif (
+                workspace_exists_on_host
+                and secret_path in explicit_denied_set
+                and any(_path_is_inside(secret_path, wroot) for wroot in writable_roots)
+            ):
+                # 顯式拒絕路徑位於可寫宿主掛載內卻不存在時，必須 fail-closed，避免沙盒內自行建立該敏感檔落到宿主磁碟。
+                raise ValueError(
+                    f"Explicitly denied secret path {secret_path!r} does not exist under writable mount; "
+                    "create an empty placeholder on the host or remove it from denied_secret_paths"
+                )
             continue
-        import stat as _stat
 
-        if _stat.S_ISDIR(st.st_mode):
+        if stat.S_ISDIR(st.st_mode):
             masked_dirs.add(secret_path)
         else:
             masked_files.add(secret_path)
 
     if discover_workspace_secrets:
-        found_dirs, found_files = _discover_workspace_secret_masks(policy.workspace)
+        found_dirs, found_files = _discover_workspace_secret_masks(policy.workspace, mounted_roots)
         masked_dirs.update(found_dirs)
         masked_files.update(found_files)
 
@@ -590,13 +649,22 @@ def _add_policy_flags(parser: argparse.ArgumentParser) -> None:
     )
 
 
+class _CliArgumentParser(argparse.ArgumentParser):
+    """將 CLI 參數解析錯誤統一導向結束碼 1，避免與 classify 阻擋結果的結束碼 2 混淆。"""
+
+    def error(self, message: str) -> NoReturn:
+        self.print_usage(sys.stderr)
+        sys.stderr.write(f"{self.prog}: error: {message}\n")
+        self.exit(1)
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _CliArgumentParser(
         prog="python3 -m tools.sandbox",
         description="Read-only OS sandbox profile generator (Seatbelt/bwrap) and command risk classifier.",
         allow_abbrev=False,
     )
-    subparsers = parser.add_subparsers(dest="subcommand", required=True)
+    subparsers = parser.add_subparsers(dest="subcommand", required=True, parser_class=_CliArgumentParser)
 
     sb_parser = subparsers.add_parser("seatbelt", help="Emit a fail-closed macOS Seatbelt (.sb) profile to stdout.")
     _add_policy_flags(sb_parser)

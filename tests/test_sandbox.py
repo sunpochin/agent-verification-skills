@@ -348,7 +348,7 @@ class ProfileGeneratorTests(unittest.TestCase):
         sec_idx = argv.index("/Users/example/repo/config/secrets.yaml")
         self.assertEqual(argv[sec_idx - 2 : sec_idx], ["--ro-bind", "/dev/null"])
 
-    def test_bwrap_masks_existing_secret_files_with_devnull_and_skips_missing_host_paths(self):
+    def test_bwrap_masks_existing_secret_files_with_devnull_and_rejects_missing_explicit_paths(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             ws = Path(tmpdir).resolve() / "project"
             ws.mkdir()
@@ -358,18 +358,17 @@ class ProfileGeneratorTests(unittest.TestCase):
             secret_dir.mkdir()
             missing_secret = ws / "does_not_exist.env"
 
-            policy = load_policy(
+            policy_existing = load_policy(
                 {
                     "workspace": ws.as_posix(),
                     "denied_secret_paths": [
                         secret_file.as_posix(),
                         secret_dir.as_posix(),
-                        missing_secret.as_posix(),
                     ],
                 },
                 check_symlinks=True,
             )
-            argv = generate_bwrap_argv(policy, command=["python3", "-c", "x = 1\nprint(x)"])
+            argv = generate_bwrap_argv(policy_existing, command=["python3", "-c", "x = 1\nprint(x)"])
             ro_binds = [
                 (argv[i + 1], argv[i + 2])
                 for i in range(len(argv) - 2)
@@ -380,10 +379,19 @@ class ProfileGeneratorTests(unittest.TestCase):
             self.assertIn(("/dev/null", secret_file.as_posix()), ro_binds)
             self.assertNotIn(secret_file.as_posix(), tmpfs_targets)
             self.assertIn(secret_dir.as_posix(), tmpfs_targets)
-            # 不存在的路徑在真實宿主工作區上不應被掛載，避免 bwrap 觸發 ENOTDIR 或在宿主建立空目錄。
-            self.assertNotIn(missing_secret.as_posix(), argv)
             # 多行命令引數（含 \n）必須允許通過 bwrap argv 檢查。
             self.assertEqual(argv[-1], "x = 1\nprint(x)")
+
+            # 當宿主工作區存在且顯式拒絕路徑位於可寫根下卻不存在時，必須 fail-closed 拒絕產生。
+            policy_missing = load_policy(
+                {
+                    "workspace": ws.as_posix(),
+                    "denied_secret_paths": [missing_secret.as_posix()],
+                },
+                check_symlinks=True,
+            )
+            with self.assertRaises(ValueError):
+                generate_bwrap_argv(policy_missing)
 
     def test_seatbelt_profile_fail_closed_precedence_and_parens_in_path(self):
         # 含括號與空白的合法資料夾路徑不得破壞 S-expression 平衡。
@@ -861,6 +869,218 @@ class LiveKernelSandboxTests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertTrue(json.loads(proc.stdout)["ok"])
+
+
+class CodeRabbitSandboxHardeningTests(unittest.TestCase):
+    """迴歸驗證 CodeRabbit 審查針對分類器、Policy、Seatbelt、bwrap、Landlock 與 CLI 提出的全部修補。"""
+
+    def test_classifier_suffix_bypass_line_continuation_and_scaling(self):
+        # 1. 內嵌腳本結尾帶 .env.example 不得繞過真正 .env 讀取
+        res_suffix = classify_command("python3 -c 'print(open(\".env\").read()) # .env.example'")
+        self.assertFalse(res_suffix.allowed)
+        # 單純公開範本與系統憑證仍須放行
+        self.assertTrue(classify_command("cat .env.example").allowed)
+        self.assertTrue(classify_command("cat /usr/lib/python3/site-packages/certifi/cacert.pem").allowed)
+
+        # 2. POSIX 單引號外 \<newline> 續行不得拆字繞過
+        res_cont = classify_command("r\\\nm -rf /tmp/data")
+        self.assertFalse(res_cont.allowed)
+
+        # 3. 2000 個 $(:) 命令替換須維持線性 O(n) 速度（遠低於 0.5 秒）
+        import time
+
+        many_subs = "echo " + " ".join(["$(:)"] * 2000)
+        t0 = time.perf_counter()
+        res_scale = classify_command(many_subs)
+        elapsed = time.perf_counter() - t0
+        self.assertTrue(res_scale.allowed)
+        self.assertLess(elapsed, 0.5)
+
+    def test_classifier_sudo_n_global_options_git_clean_xargs_env_and_argv(self):
+        # sudo -n 為布林旗標，後方命令 rm 不可被吃掉
+        self.assertFalse(classify_command("sudo -n rm -rf /tmp/data").allowed)
+
+        # 8 個工具在全域旗標後的子命令必須全數命中
+        prefixed_dangerous = [
+            "git -C /tmp/repo reset --hard HEAD",
+            "kubectl -n production delete pods --all",
+            "docker -H tcp://127.0.0.1:2375 system prune -f",
+            "aws --profile prod s3 rb s3://bucket",
+            "terraform -chdir=/tmp/infra destroy",
+            "helm --namespace prod uninstall my-release",
+            "supabase --workdir /tmp/app db reset",
+            "gh -R org/repo repo delete org/repo",
+        ]
+        for cmd in prefixed_dangerous:
+            with self.subTest(cmd=cmd):
+                self.assertFalse(classify_command(cmd).allowed)
+
+        # git clean -f -n（分開旗標）等同 dry-run，須放行；無 -n 時須阻擋
+        self.assertTrue(classify_command("git clean -f -n").allowed)
+        self.assertFalse(classify_command("git clean -f -d").allowed)
+
+        # xargs 超深遞迴須在 argv 與 string 模式都以深度上限 fail-closed，不拋 RecursionError
+        res_xargs_argv = classify_command(["xargs"] * 1000 + ["echo"])
+        self.assertFalse(res_xargs_argv.allowed)
+        self.assertEqual(res_xargs_argv.findings[0].rule_id, "SANDBOX-BYPASS-NESTING-DEPTH")
+        res_xargs_str = classify_command(" ".join(["xargs"] * 1000 + ["echo"]))
+        self.assertFalse(res_xargs_str.allowed)
+        self.assertEqual(res_xargs_str.findings[0].rule_id, "SANDBOX-BYPASS-NESTING-DEPTH")
+
+        # 帶選項或賦值但無後續指令的 env 仍屬傾印環境變數；-i / --help 除外
+        for env_cmd in ("env -0", "env -u PATH", "env FOO=1"):
+            with self.subTest(env_cmd=env_cmd):
+                self.assertFalse(classify_command(env_cmd).allowed)
+        self.assertTrue(classify_command("env -i FOO=1").allowed)
+
+        # 結構化 argv 的字面引數不展開 $(...)，但 sh -c / eval 仍遞迴檢查
+        self.assertTrue(classify_command(["git", "commit", "-m", "literal $(rm -rf /)"]).allowed)
+        self.assertFalse(classify_command(["sh", "-c", "$(rm -rf /)"]).allowed)
+
+    def test_policy_checks_secret_dirs_before_benign_name_temp_dir_and_proxy_socket(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir).resolve()
+            ws = root / "ws"
+            ws.mkdir()
+            vault = root / "vault"
+            vault.mkdir()
+            fake_home = root / "home"
+            (fake_home / ".ssh").mkdir(parents=True)
+            regular_file = root / "not_a_socket.sock"
+            regular_file.write_text("x", encoding="utf-8")
+
+            # 受保護目錄內的 cacert.pem 不可因公開檔名繞過
+            _, errs_ca = validate_policy_dict(
+                {
+                    "workspace": ws.as_posix(),
+                    "home_dir": fake_home.as_posix(),
+                    "denied_secret_paths": [vault.as_posix()],
+                    "read_only_paths": [(vault / "cacert.pem").as_posix()],
+                },
+                check_symlinks=False,
+            )
+            self.assertTrue(errs_ca)
+
+            _, errs_ssh_ca = validate_policy_dict(
+                {
+                    "workspace": ws.as_posix(),
+                    "home_dir": fake_home.as_posix(),
+                    "read_only_paths": [(fake_home / ".ssh" / "cacert.pem").as_posix()],
+                },
+                check_symlinks=False,
+            )
+            self.assertTrue(errs_ssh_ca)
+
+            # temp_dir 不可等於 home_dir 或位於 .ssh 等敏感目錄
+            for bad_tmp in (fake_home.as_posix(), (fake_home / ".ssh").as_posix(), vault.as_posix()):
+                _, errs_tmp = validate_policy_dict(
+                    {
+                        "workspace": ws.as_posix(),
+                        "home_dir": fake_home.as_posix(),
+                        "temp_dir": bad_tmp,
+                        "denied_secret_paths": [vault.as_posix()],
+                    },
+                    check_symlinks=False,
+                )
+                self.assertTrue(errs_tmp)
+
+            # proxy_socket 不可省略 home_dir 而夾帶宿主真實 $HOME，也不可指向一般檔案或目錄
+            _, errs_host_home = validate_policy_dict(
+                {
+                    "workspace": "/home/example/ws",
+                    "network_mode": "proxy_only",
+                    "proxy_socket": Path.home().resolve().as_posix(),
+                },
+                check_symlinks=False,
+            )
+            self.assertTrue(errs_host_home)
+
+            _, errs_not_sock = validate_policy_dict(
+                {
+                    "workspace": ws.as_posix(),
+                    "network_mode": "proxy_only",
+                    "proxy_socket": regular_file.as_posix(),
+                },
+                check_symlinks=True,
+            )
+            self.assertTrue(errs_not_sock)
+
+    def test_seatbelt_darwin_alias_canonicalization_and_explicit_secret_precedence(self):
+        policy = load_policy(
+            {
+                "workspace": "/tmp/ws",
+                "read_only_paths": ["/private/tmp/ws/config/locked"],
+                "denied_secret_paths": ["/tmp/ws/vault"],
+                "network_mode": "deny",
+            },
+            check_symlinks=False,
+        )
+        profile = generate_seatbelt_profile(policy)
+        self.assertIn("(deny file-write*", profile)
+        self.assertIn('(subpath "/private/tmp/ws/config/locked")', profile)
+        self.assertIn("(deny file-write-unlink", profile)
+        self.assertIn('(literal "/tmp/ws/config")', profile)
+
+        # 顯式 vault 拒絕必須出現在 .env.example 公開例外之後（Seatbelt last-match wins）
+        allow_example_pos = profile.index(r'#"^.*/\.env\.(example|sample|template)$"')
+        vault_deny_pos = profile.index('(subpath "/tmp/ws/vault")')
+        self.assertGreater(vault_deny_pos, allow_example_pos)
+
+    def test_bwrap_discovers_all_secret_types_and_symlinks_and_rejects_deny_exec(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir).resolve()
+            ws = root / "ws"
+            ws.mkdir()
+            (ws / "id_rsa").write_text("SYNTH", encoding="utf-8")
+            (ws / "id_ed25519").write_text("SYNTH", encoding="utf-8")
+            (ws / "service-account-dev.json").write_text("{}", encoding="utf-8")
+            (ws / ".azure").mkdir()
+            real_secret = ws / "hidden.txt"
+            real_secret.write_text("SYNTH", encoding="utf-8")
+            (ws / ".env").symlink_to(real_secret)
+
+            policy = load_policy({"workspace": ws.as_posix()}, check_symlinks=True)
+            argv = generate_bwrap_argv(policy, discover_workspace_secrets=True)
+            for expected_file in (
+                (ws / "id_rsa").as_posix(),
+                (ws / "id_ed25519").as_posix(),
+                (ws / "service-account-dev.json").as_posix(),
+                real_secret.as_posix(),
+            ):
+                idx = argv.index(expected_file)
+                self.assertEqual(argv[idx - 2 : idx], ["--ro-bind", "/dev/null"])
+            az_idx = argv.index((ws / ".azure").as_posix())
+            self.assertEqual(argv[az_idx - 1], "--tmpfs")
+
+            # allow_subprocess_exec=False 在 bwrap 與 Landlock 皆須 fail-closed
+            deny_exec_policy = load_policy(
+                {"workspace": "/home/example/ws", "allow_subprocess_exec": False},
+                check_symlinks=False,
+            )
+            with self.assertRaises(ValueError):
+                generate_bwrap_argv(deny_exec_policy)
+            with self.assertRaises(ValueError):
+                build_landlock_plan(deny_exec_policy, abi_version=6)
+
+    def test_landlock_rejects_nested_readonly_and_cli_unknown_flag_exits_1(self):
+        nested_ro_policy = load_policy(
+            {
+                "workspace": "/home/example/ws",
+                "read_only_paths": ["/home/example/ws/locked"],
+            },
+            check_symlinks=False,
+        )
+        with self.assertRaises(ValueError):
+            build_landlock_plan(nested_ro_policy, abi_version=6)
+
+        proc = subprocess.run(
+            [sys.executable, "-m", "tools.sandbox", "classify", "--unknown-flag"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 1)
 
 
 if __name__ == "__main__":
