@@ -1122,8 +1122,9 @@ class CodeRabbitSandboxHardeningTests(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd, 0, stdout="written\n", stderr="")
             return subprocess.CompletedProcess(cmd, -9, stdout="", stderr="")
 
+        probe_dir = "/var/tmp" if Path("/var/tmp").is_dir() else None
         with (
-            tempfile.TemporaryDirectory() as td,
+            tempfile.TemporaryDirectory(dir=probe_dir) as td,
             mock.patch.object(live_probe.sys, "platform", "linux"),
             mock.patch.object(live_probe.shutil, "which", return_value="/usr/bin/bwrap"),
             mock.patch.object(
