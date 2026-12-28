@@ -50,7 +50,7 @@ SECRET_KEY_EXT_RE = re.compile(
     re.IGNORECASE,
 )
 BENIGN_CA_OR_DOTENV_RE = re.compile(
-    r"(?:\.env\.(?:example|sample|template)|(?:^|/)cacert\.pem|(?:^|/)(?:private/)?etc/ssl/cert\.pem)(?:$|[\s\"'):,;])",
+    r"(?:(?:^|[/=:@\"'\s(])\.env\.(?:example|sample|template)|(?:^|/)cacert\.pem|(?:^|/)(?:private/)?etc/ssl/cert\.pem)(?:$|[\s\"'):,;])",
     re.IGNORECASE,
 )
 
@@ -76,16 +76,27 @@ DELETE_WITHOUT_WHERE_RE = re.compile(
     re.IGNORECASE,
 )
 
-# 內嵌腳本（python -c / node -e / ruby -e / perl -e）常見的破壞或竊密呼叫。
-# 涵蓋解構匯入與鏈式呼叫（如 require('fs').rmSync(...) 或 from shutil import rmtree; rmtree(...)）。
+# 內嵌腳本（python -c / node -e / ruby -e / perl -e）常見的破壞、子行程跳板或竊密呼叫。
+# 涵蓋解構匯入、鏈式呼叫、Perl 無括號 unlink、Ruby File.delete/FileUtils.rm 與 Python os.system/subprocess。
 # 注意：帶有左括號的比對不可在 '(' 後再接 \b，否則遇到 ' 或 " 引數時會因非詞元邊界而漏檢。
 INLINE_DESTRUCTIVE_RE = re.compile(
-    r"(?:\b(?:shutil\.rmtree|os\.remove|os\.unlink|os\.rmdir|fs\.promises\.rm|FileUtils\.rm_rf|rimraf)\b"
+    r"(?:\b(?:shutil\.rmtree|os\.remove|os\.unlink|os\.rmdir|os\.system|os\.popen|fs\.promises\.rm|rimraf|child_process)\b"
+    r"|\bsubprocess\.[A-Za-z_][A-Za-z0-9_]*\b"
+    r"|\bfrom\s+os\s+import\s+[^;\n]*\b(?:system|popen|remove|unlink|rmdir)\b"
+    r"|\bfrom\s+subprocess\s+import\b"
+    r"|\bFile\.(?:delete|unlink)\b"
+    r"|\bFileUtils\.(?:rm|rm_r|rm_f|rm_rf|remove|remove_dir|remove_entry|remove_entry_secure|remove_file)\b"
+    r"|\bunlink\s*(?:\(|['\"$@])"
     r"|\b(?:rmtree|fs\.rm|rmSync|rmdirSync|unlinkSync)\s*\("
     r"|\.\s*(?:unlink|rmSync|rmdirSync|unlinkSync|rmtree)\s*\()"
 )
 INLINE_CREDENTIAL_RE = re.compile(
-    r"\b(?:os\.environ|process\.env|ENV\.to_h)\b|\bENV\["
+    r"(?:\b(?:os\.environb?|os\.getenv|process\.env|Deno\.env|Bun\.env|ENV\.to_h|ENV\.fetch)\b"
+    r"|\bfrom\s+os\s+import\s+[^;\n]*\b(?:environb?|getenv)\b"
+    r"|\benviron\b"
+    r"|\bgetenv\s*\("
+    r"|\bprocess\s*\[\s*['\"`]env['\"`]\s*\]"
+    r"|\bENV\s*\[)"
 )
 INLINE_NETWORK_EXFIL_RE = re.compile(
     r"(?:\b(?:urllib\.request|http\.client|requests\.post|socket\.create_connection|net\.connect)\b"
@@ -162,20 +173,16 @@ def _extract_inline_code_payload(runner: str, args: list[str]) -> str:
                     pos += 1
             if not arg.startswith("-"):
                 break
-        elif runner == "node":
-            if arg.startswith("--eval="):
+        elif runner in {"node", "bun"}:
+            if arg.startswith(("--eval=", "--print=")):
                 return arg.split("=", 1)[1]
-            if arg.startswith("--print="):
-                return arg.split("=", 1)[1]
-            if arg in {"-e", "--eval", "-p", "--print", "-pe", "-ep"} and idx + 1 < n:
+            if arg in {"-e", "--eval", "-p", "--print", "-pe", "-ep"} and idx + 1 < len(args):
                 return args[idx + 1]
-        elif runner == "bun":
-            if arg.startswith("--eval="):
-                return arg.split("=", 1)[1]
-            if arg.startswith("--print="):
-                return arg.split("=", 1)[1]
-            if arg in {"-e", "--eval", "-p", "--print"} and idx + 1 < n:
-                return args[idx + 1]
+            if arg.startswith("-") and not arg.startswith("--"):
+                if arg.startswith(("-pe", "-ep")) and len(arg) > 3:
+                    return arg[3:]
+                if arg.startswith(("-e", "-p")) and len(arg) > 2:
+                    return arg[2:]
         elif runner == "perl":
             if arg in {"-e", "-E"} and idx + 1 < n:
                 return args[idx + 1]
@@ -388,68 +395,87 @@ def _split_shell_segments(command: str) -> list[tuple[str, str]]:
 
 
 def _extract_command_substitutions(segment: str) -> list[tuple[str, bool]]:
-    """單趟 O(n) 線性掃描擷取 $(...) 與 `...` 命令替換並增量追蹤是否處於執行檔位置（略過單引號內字面量）。"""
+    """單趟 O(n) 線性掃描擷取 $(...) 與 `...` 命令替換並增量追蹤是否處於執行檔位置（含雙引號包裹之 "$(echo rm)" 與 "`echo rm`"）。"""
     results: list[tuple[str, bool]] = []
     in_single = False
     in_double = False
     escape = False
     # 增量追蹤目前是否仍處於執行檔位置（免除對每一個 $(...) 重複切割整段前綴的 O(n^2) 開銷）。
     cmd_pos = True
-    word_chars: list[str] = []
+    word_active = False
     word_has_quotes = False
+    word_has_substitution = False
+    # 僅記錄當前詞元在遇到任何引號或命令替換前的未引號前綴，用以辨識合法的 VAR="$(...)" 前導變數賦值。
+    unquoted_prefix: list[str] = []
     i = 0
     n = len(segment)
 
+    def _is_unquoted_var_assignment_prefix() -> bool:
+        prefix = "".join(unquoted_prefix)
+        if "=" not in prefix or prefix.startswith("-"):
+            return False
+        var_name = prefix.split("=", 1)[0]
+        return bool(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", var_name))
+
     def _finish_word() -> None:
-        nonlocal cmd_pos, word_has_quotes
-        if not word_chars:
+        nonlocal cmd_pos, word_active, word_has_quotes, word_has_substitution
+        if not word_active:
             word_has_quotes = False
+            word_has_substitution = False
+            unquoted_prefix.clear()
             return
-        tok = "".join(word_chars)
-        word_chars.clear()
+        is_var_assign = _is_unquoted_var_assignment_prefix()
+        tok = "".join(unquoted_prefix)
+        unquoted_prefix.clear()
         had_quotes = word_has_quotes
+        had_sub = word_has_substitution
+        word_active = False
         word_has_quotes = False
+        word_has_substitution = False
         if not cmd_pos:
             return
-        if had_quotes:
+        if is_var_assign:
+            # 形如 FOO=1 或 VERSION="$(cat pkg)" 的前導賦值完成後，後續詞元仍可能為執行檔位置。
+            return
+        if had_quotes or had_sub:
             cmd_pos = False
             return
         low = tok.lower()
-        if low in SHELL_COMPOUND_PREFIXES or low in TRANSPARENT_WRAPPERS:
-            return
-        if "=" in tok and not tok.startswith("-") and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", tok.split("=", 1)[0]):
+        if low in SHELL_COMPOUND_PREFIXES or low in TRANSPARENT_WRAPPERS or low in {"env"}:
             return
         cmd_pos = False
 
     def _current_sub_in_cmd_pos() -> bool:
-        if in_double or not cmd_pos:
+        # 即使位於雙引號內（如 "$(echo rm)" -rf / 或 "`echo rm`" -rf /），只要尚未離開命令詞元且非 VAR= 賦值，皆屬執行檔位置。
+        if not cmd_pos:
             return False
-        if word_has_quotes:
-            return False
-        if word_chars:
-            # 緊接在 '=' 後（例如 VAR=$(...)）非執行檔位置。
+        if _is_unquoted_var_assignment_prefix():
             return False
         return True
 
     while i < n:
         ch = segment[i]
         if escape:
-            if cmd_pos and not in_single and not in_double:
-                word_chars.append(ch)
+            word_active = True
+            if cmd_pos and not in_single and not in_double and not word_has_quotes and not word_has_substitution:
+                unquoted_prefix.append(ch)
             escape = False
             i += 1
             continue
         if ch == "\\" and not in_single:
+            word_active = True
             escape = True
             i += 1
             continue
         if ch == "'" and not in_double:
             in_single = not in_single
+            word_active = True
             word_has_quotes = True
             i += 1
             continue
         if ch == '"' and not in_single:
             in_double = not in_double
+            word_active = True
             word_has_quotes = True
             i += 1
             continue
@@ -457,6 +483,8 @@ def _extract_command_substitutions(segment: str) -> list[tuple[str, bool]]:
         if not in_single:
             if ch == "$" and i + 1 < n and segment[i + 1] == "(":
                 in_cmd_pos = _current_sub_in_cmd_pos()
+                word_active = True
+                word_has_substitution = True
                 depth = 1
                 j = i + 2
                 inner_sq = False
@@ -480,14 +508,13 @@ def _extract_command_substitutions(segment: str) -> list[tuple[str, bool]]:
                     j += 1
                 inner_text = segment[i + 2 : j - 1] if depth == 0 else segment[i + 2 :]
                 results.append((inner_text.strip(), in_cmd_pos))
-                if not in_double:
-                    # 替換之後若不在雙引號內，將目前詞元視為非空以免誤判後續位置
-                    word_chars.append("_")
                 i = j
                 continue
 
             if ch == "`":
                 in_cmd_pos = _current_sub_in_cmd_pos()
+                word_active = True
+                word_has_substitution = True
                 j = i + 1
                 inner_esc = False
                 while j < n:
@@ -501,8 +528,6 @@ def _extract_command_substitutions(segment: str) -> list[tuple[str, bool]]:
                     j += 1
                 inner_text = segment[i + 1 : j]
                 results.append((inner_text.strip(), in_cmd_pos))
-                if not in_double:
-                    word_chars.append("_")
                 i = j + 1 if j < n else n
                 continue
 
@@ -510,7 +535,71 @@ def _extract_command_substitutions(segment: str) -> list[tuple[str, bool]]:
             if ch.isspace():
                 _finish_word()
             else:
-                word_chars.append(ch)
+                word_active = True
+                if not word_has_quotes and not word_has_substitution:
+                    unquoted_prefix.append(ch)
+        else:
+            word_active = True
+        i += 1
+    return results
+
+
+def _extract_process_substitutions(segment: str) -> list[str]:
+    """單趟 O(n) 擷取引號外之 <(...) 與 >(...) 行程替換內文，確保隱藏於引數位置的子行程亦受遞迴檢查。"""
+    results: list[str] = []
+    in_single = False
+    in_double = False
+    escape = False
+    i = 0
+    n = len(segment)
+    while i < n:
+        ch = segment[i]
+        if escape:
+            escape = False
+            i += 1
+            continue
+        if ch == "\\" and not in_single:
+            escape = True
+            i += 1
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            i += 1
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            i += 1
+            continue
+        if not in_single and not in_double and ch in {"<", ">"} and i + 1 < n and segment[i + 1] == "(":
+            if i > 0 and segment[i - 1] in {"<", ">"}:
+                i += 1
+                continue
+            depth = 1
+            j = i + 2
+            inner_sq = False
+            inner_dq = False
+            inner_esc = False
+            while j < n and depth > 0:
+                c2 = segment[j]
+                if inner_esc:
+                    inner_esc = False
+                elif c2 == "\\" and not inner_sq:
+                    inner_esc = True
+                elif c2 == "'" and not inner_dq:
+                    inner_sq = not inner_sq
+                elif c2 == '"' and not inner_sq:
+                    inner_dq = not inner_dq
+                elif not inner_sq and not inner_dq:
+                    if c2 == "(":
+                        depth += 1
+                    elif c2 == ")":
+                        depth -= 1
+                j += 1
+            inner_text = segment[i + 2 : j - 1] if depth == 0 else segment[i + 2 :]
+            if inner_text.strip():
+                results.append(inner_text.strip())
+            i = j
+            continue
         i += 1
     return results
 
@@ -548,22 +637,43 @@ def _unwrap_prefixes(tokens: list[str]) -> list[str]:
         cmd = _basename(cur[0])
         if cmd == "env":
             # 裸跑 env（沒有後續命令）會傾印所有環境變數憑證，不可剝除；
-            # env -S '...' / --split-string='...' 會把字串拆成內部命令執行，必須展開檢查。
+            # env -S / -vS / -iS / --split-string 會把字串拆成內部命令執行，必須展開檢查。
             idx = 1
             expanded_split: list[str] | None = None
             while idx < len(cur):
                 tok = cur[idx]
+                if tok == "--":
+                    idx += 1
+                    break
                 if tok in {"-S", "--split-string"} and idx + 1 < len(cur):
                     expanded_split = _tokenize_segment(cur[idx + 1]) + cur[idx + 2 :]
                     break
                 if tok.startswith("--split-string="):
                     expanded_split = _tokenize_segment(tok.split("=", 1)[1]) + cur[idx + 1 :]
                     break
-                if tok.startswith("-S") and len(tok) > 2:
-                    expanded_split = _tokenize_segment(tok[2:]) + cur[idx + 1 :]
-                    break
                 if tok in {"-u", "--unset", "-C", "--chdir"} and idx + 1 < len(cur):
                     idx += 2
+                    continue
+                if tok.startswith("-") and not tok.startswith("--") and len(tok) > 1:
+                    # 逐字掃描合併短旗標（如 -vS 'rm -rf /'、-iS 'rm -rf /'、-uPATH）。
+                    j = 1
+                    consumed_next = False
+                    while j < len(tok):
+                        flag_ch = tok[j]
+                        if flag_ch == "S":
+                            if j + 1 < len(tok):
+                                expanded_split = _tokenize_segment(tok[j + 1 :]) + cur[idx + 1 :]
+                            elif idx + 1 < len(cur):
+                                expanded_split = _tokenize_segment(cur[idx + 1]) + cur[idx + 2 :]
+                            break
+                        if flag_ch in {"u", "C"}:
+                            if j + 1 == len(tok) and idx + 1 < len(cur):
+                                consumed_next = True
+                            break
+                        j += 1
+                    if expanded_split is not None:
+                        break
+                    idx += 2 if consumed_next else 1
                     continue
                 if tok.startswith("-"):
                     idx += 1
@@ -572,7 +682,7 @@ def _unwrap_prefixes(tokens: list[str]) -> list[str]:
                     idx += 1
                     continue
                 break
-            if expanded_split is not None:
+            if expanded_split:
                 cur = expanded_split
                 continue
             if idx < len(cur):
@@ -602,8 +712,31 @@ def _unwrap_prefixes(tokens: list[str]) -> list[str]:
                 if tok == "--":
                     idx += 1
                     break
-                # sudo -n (--non-interactive) 是布林旗標，不可像 nice -n 一樣吃掉後面的指令名稱。
-                if cmd == "sudo" and tok in {"-u", "-g", "-h", "-p", "-r", "-t", "-U", "-C", "-D", "-T"} and idx + 1 < len(cur):
+                # sudo -n (--non-interactive) 是布林旗標，不可像 nice -n 一樣吃掉後面的指令名稱；
+                # 須同時涵蓋 sudo 短旗標與 GNU 長旗標（--user / --group / --host 等，含 '=' 形式由 else 單詞跳過）。
+                if cmd == "sudo" and tok in {
+                    "-u",
+                    "-g",
+                    "-h",
+                    "-p",
+                    "-r",
+                    "-t",
+                    "-U",
+                    "-C",
+                    "-D",
+                    "-T",
+                    "--user",
+                    "--group",
+                    "--host",
+                    "--other-user",
+                    "--prompt",
+                    "--role",
+                    "--type",
+                    "--chroot",
+                    "--close-from",
+                    "--chdir",
+                    "--command-timeout",
+                } and idx + 1 < len(cur):
                     idx += 2
                 elif cmd == "nice" and tok == "-n" and idx + 1 < len(cur):
                     idx += 2
@@ -787,6 +920,10 @@ def _check_segment_tokens(
             if inner_cmd:
                 _classify_shell_string(inner_cmd, findings, seen, depth=depth + 1)
 
+        # 遞迴分類所有 <(...) 與 >(...) 行程替換主體，防止 cat <(cat .env) 或 tee >(nc ...) 繞過。
+        for proc_sub_cmd in _extract_process_substitutions(raw_segment):
+            _classify_shell_string(proc_sub_cmd, findings, seen, depth=depth + 1)
+
     unwrapped = _unwrap_prefixes(tokens)
     if not unwrapped:
         return
@@ -900,7 +1037,7 @@ def _check_segment_tokens(
         idx = 0
         while idx < len(args):
             arg = args[idx]
-            if arg in {"-exec", "-execdir"} and idx + 1 < len(args):
+            if arg in {"-exec", "-execdir", "-ok", "-okdir"} and idx + 1 < len(args):
                 # 擷取到 ';' 或 '+' 終止符為止的委派 argv，同時保留直接變更工具檢查與共用深度上限的遞迴分類。
                 end_idx = idx + 1
                 while end_idx < len(args) and args[end_idx] not in {";", "+"}:
@@ -1011,9 +1148,119 @@ def _check_segment_tokens(
         )
 
     if cmd == "git":
+        # 檢查 git -c / --config / --config-env 的可執行設定鍵（不分大小寫）與 alias.*=!... shell 別名跳板。
+        _GIT_EXEC_CONFIG_KEYS = {
+            "core.sshcommand",
+            "core.fsmonitor",
+            "core.pager",
+            "core.editor",
+            "core.askpass",
+            "core.hookspath",
+            "credential.helper",
+            "diff.external",
+            "gpg.program",
+            "protocol.ext.allow",
+        }
+        config_pairs: list[tuple[str, str, bool]] = []
+        g_idx = 0
+        while g_idx < len(args):
+            gtok = args[g_idx]
+            if gtok == "--":
+                break
+            if gtok in {"-c", "--config"} and g_idx + 1 < len(args):
+                kv = args[g_idx + 1]
+                k, sep, v = kv.partition("=")
+                config_pairs.append((k.strip().lower(), v if sep else "", False))
+                g_idx += 2
+                continue
+            if gtok.startswith("-c") and len(gtok) > 2 and "=" in gtok[2:]:
+                k, _, v = gtok[2:].partition("=")
+                config_pairs.append((k.strip().lower(), v, False))
+                g_idx += 1
+                continue
+            if gtok.startswith("--config="):
+                k, _, v = gtok.split("=", 1)[1].partition("=")
+                config_pairs.append((k.strip().lower(), v, False))
+                g_idx += 1
+                continue
+            if gtok == "--config-env" and g_idx + 1 < len(args):
+                k, _, v = args[g_idx + 1].partition("=")
+                config_pairs.append((k.strip().lower(), v, True))
+                g_idx += 2
+                continue
+            if gtok.startswith("--config-env="):
+                k, _, v = gtok.split("=", 1)[1].partition("=")
+                config_pairs.append((k.strip().lower(), v, True))
+                g_idx += 1
+                continue
+            g_idx += 1
+
+        for cfg_key, cfg_val, from_env in config_pairs:
+            is_exec_key = (
+                cfg_key in _GIT_EXEC_CONFIG_KEYS
+                or (cfg_key.startswith("credential.") and cfg_key.endswith(".helper"))
+                or (cfg_key.startswith("gpg.") and cfg_key.endswith(".program"))
+                or (cfg_key.startswith("diff.") and cfg_key.endswith((".command", ".textconv")))
+            )
+            is_shell_alias = cfg_key.startswith("alias.") and len(cfg_key) > 6 and (
+                from_env or cfg_val.lstrip().startswith("!")
+            )
+            if is_exec_key or is_shell_alias:
+                _add_finding(
+                    findings,
+                    seen,
+                    RiskFinding(
+                        rule_id="SANDBOX-BYPASS-GIT-EXEC-CONFIG",
+                        category="indirect_execution_bypass",
+                        severity="critical",
+                        summary=f"git config override '{cfg_key}' executes arbitrary external helper/shell commands.",
+                        os_control="seatbelt:deny-default + bwrap:unshare-all",
+                        remediation="Do not override Git execution hooks/helpers (core.sshCommand, fsmonitor, pager, alias=!cmd) via -c.",
+                        matched_segment=raw_segment,
+                    ),
+                )
+                if is_shell_alias and cfg_val.lstrip().startswith("!"):
+                    alias_body = cfg_val.lstrip()[1:].strip()
+                    if alias_body:
+                        _classify_shell_string(alias_body, findings, seen, depth=depth + 1)
+                elif is_exec_key and not from_env and cfg_val.strip():
+                    _classify_shell_string(cfg_val.strip(), findings, seen, depth=depth + 1)
+
         git_args = _skip_global_options(args, "git")
         sub = git_args[0] if git_args else ""
         rest = git_args[1:]
+
+        # 阻擋 git-remote-ext (ext::...) 遠端傳輸協定（會在呼叫端直接以 shell/argv 執行 ext:: 後方字串）。
+        # 排除 git commit/tag/notes 之 -m/--message 純文字說明，避免提交訊息提及 ext:: 造成誤報。
+        r_idx = 0
+        while r_idx < len(git_args):
+            rtok = git_args[r_idx]
+            if sub in {"commit", "tag", "notes", "merge"} and rtok in {"-m", "--message"} and r_idx + 1 < len(git_args):
+                r_idx += 2
+                continue
+            if sub in {"commit", "tag", "notes", "merge"} and rtok.startswith(("-m", "--message=")):
+                r_idx += 1
+                continue
+            if rtok.lower().startswith("ext::"):
+                _add_finding(
+                    findings,
+                    seen,
+                    RiskFinding(
+                        rule_id="SANDBOX-BYPASS-GIT-EXT-REMOTE",
+                        category="indirect_execution_bypass",
+                        severity="critical",
+                        summary="Git ext:: remote transport executes arbitrary local commands.",
+                        os_control="seatbelt:deny-default + bwrap:unshare-net",
+                        remediation="Use standard https:// or ssh:// Git remotes instead of ext:: command transports.",
+                        matched_segment=raw_segment,
+                    ),
+                )
+                ext_cmd = rtok[5:].replace("% ", " ").replace("%%", "%").strip()
+                if ext_cmd:
+                    _classify_shell_string(ext_cmd, findings, seen, depth=depth + 1)
+                break
+            r_idx += 1
+
         if sub == "reset" and "--hard" in rest:
             _add_finding(
                 findings,
@@ -1064,22 +1311,55 @@ def _check_segment_tokens(
                 ),
             )
 
-    # 4. xargs 間接包裝檢查。
+    # 4. xargs 間接包裝檢查（涵蓋短旗標與 GNU 長旗標及 '=' 形式）。
     if cmd == "xargs":
-        # 找出 xargs 後第一個非旗標命令，跳過帶參數的旗標如 -I {}、-n 1、-P 4。
+        _XARGS_VALUE_FLAGS = {
+            "-I",
+            "-n",
+            "-L",
+            "-P",
+            "-d",
+            "-s",
+            "-E",
+            "-a",
+            "--max-args",
+            "--max-procs",
+            "--max-chars",
+            "--max-lines",
+            "--delimiter",
+            "--arg-file",
+        }
         idx = 0
+        optional_value_branch: list[str] | None = None
         while idx < len(args):
             a = args[idx]
-            if a in {"-I", "-n", "-L", "-P", "-d", "-s", "-E"} and idx + 1 < len(args):
+            if a == "--":
+                idx += 1
+                break
+            if a in _XARGS_VALUE_FLAGS and idx + 1 < len(args):
                 idx += 2
+                continue
+            if a in {"--replace", "--eof"}:
+                # GNU xargs 中 --replace/--eof 無 '=' 時不吃下一個參數，但為防呼叫端誤傳獨立替換字串（如 --replace {} rm），
+                # 同時保留 idx+1 與 idx+2 兩條候選分支進行檢查，確保兩種寫法皆不會漏檢。
+                if idx + 2 < len(args) and not args[idx + 1].startswith("-"):
+                    optional_value_branch = args[idx + 2 :]
+                idx += 1
                 continue
             if a.startswith("-"):
                 idx += 1
                 continue
             break
+
+        candidate_sublists: list[list[str]] = []
         if idx < len(args):
-            xargs_sub = args[idx:]
-            sub_cmd = _basename(xargs_sub[0])
+            candidate_sublists.append(args[idx:])
+        if optional_value_branch:
+            candidate_sublists.append(optional_value_branch)
+
+        for xargs_sub in candidate_sublists:
+            unwrapped_xargs = _unwrap_prefixes(xargs_sub)
+            sub_cmd = _basename(unwrapped_xargs[0]) if unwrapped_xargs else _basename(xargs_sub[0])
             if sub_cmd in {"rm", "shred", "unlink", "truncate", "curl", "wget", "nc", "scp"}:
                 _add_finding(
                     findings,

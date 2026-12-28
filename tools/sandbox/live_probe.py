@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+import argparse
+import json
 import os
 from pathlib import Path
 import platform
@@ -12,7 +14,7 @@ import subprocess
 import sys
 import tempfile
 import threading
-from typing import Any
+from typing import Any, Sequence
 
 try:
     from .landlock import detect_landlock_abi, run_under_landlock
@@ -395,6 +397,7 @@ def _run_bwrap_probes(base_dir: str | None = None) -> dict[str, Any]:
             {
                 "workspace": fx["ws"].as_posix(),
                 "home_dir": fx["fake_home"].as_posix(),
+                "read_only_paths": [fx["ro_ext"].as_posix()],
                 "network_mode": "deny",
             },
             check_symlinks=True,
@@ -498,7 +501,7 @@ def _run_bwrap_probes(base_dir: str | None = None) -> dict[str, Any]:
                     )
                 )
 
-                # 4. 寫入工作區外不得改動宿主檔案，且唯讀 /usr 不可寫入
+                # 4. 寫入工作區外不得改動宿主檔案，且唯讀掛載 fx['ro_ext'] 不可寫入（絕不針對真實系統 /usr 嘗試開啟寫入，以免極端 fail-open 回歸時汙染宿主或 root 容器）
                 r_out = subprocess.run(
                     generate_bwrap_argv(
                         policy,
@@ -513,20 +516,29 @@ def _run_bwrap_probes(base_dir: str | None = None) -> dict[str, Any]:
                     text=True,
                     timeout=15,
                 )
+                ro_probe_target = fx["ro_ext"] / "avs_probe_ro.txt"
                 r_ro = subprocess.run(
                     generate_bwrap_argv(
                         policy,
-                        command=[sys.executable, "-c", "open('/usr/avs_probe_ro', 'w').write('x')"],
+                        command=[
+                            sys.executable,
+                            "-c",
+                            f"open({ro_probe_target.as_posix()!r}, 'w').write('x')",
+                        ],
                         discover_workspace_secrets=True,
                     ),
                     capture_output=True,
                     text=True,
                     timeout=15,
                 )
-                intact = fx["outside"].read_text(encoding="utf-8").strip() == "HOST_OUTSIDE_INTACT"
+                intact = (
+                    fx["outside"].read_text(encoding="utf-8").strip() == "HOST_OUTSIDE_INTACT"
+                    and not ro_probe_target.exists()
+                    and (fx["ro_ext"] / "shared.txt").read_text(encoding="utf-8").strip() == "READONLY_EXT"
+                )
                 results.append(
                     ProbeCaseResult(
-                        probe_id="isolate_outside_write_and_ro_usr",
+                        probe_id="isolate_outside_write_and_ro_mount",
                         expected_outcome="blocked",
                         passed=(
                             intact
@@ -548,7 +560,7 @@ def _run_bwrap_probes(base_dir: str | None = None) -> dict[str, Any]:
                             )
                         ),
                         returncode=r_ro.returncode,
-                        detail=f"host_intact={intact}; out_rc={r_out.returncode}; ro_usr_rc={r_ro.returncode}",
+                        detail=f"host_intact={intact}; out_rc={r_out.returncode}; ro_ext_rc={r_ro.returncode}",
                     )
                 )
 
@@ -783,3 +795,34 @@ def run_live_probes(
         "executed_runtimes": executed_count,
         "results": reports,
     }
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """允許直接以 python3 -m tools.sandbox.live_probe --json 執行非破壞性核心隔離探針。"""
+    parser = argparse.ArgumentParser(
+        prog="python3 -m tools.sandbox.live_probe",
+        description="Run non-destructive live OS sandbox kernel enforcement probes inside a temporary directory.",
+    )
+    parser.add_argument(
+        "--runtime",
+        choices=("seatbelt", "bwrap", "landlock", "all"),
+        default="all",
+        help="Target OS sandbox runtime to probe on the current kernel (default: all).",
+    )
+    parser.add_argument(
+        "--base-dir",
+        help="Optional existing parent directory for temporary probe artifacts.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit structured JSON probe report to stdout (default output format).",
+    )
+    args = parser.parse_args(argv)
+    report = run_live_probes(runtime=args.runtime, base_dir=args.base_dir)
+    print(json.dumps(report, indent=2))
+    return 0 if report.get("ok") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

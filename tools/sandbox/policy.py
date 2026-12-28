@@ -105,7 +105,7 @@ PRIVILEGED_SOCKET_RE = re.compile(
 )
 
 # 合法公開範本與系統根憑證束（非私鑰），比對敏感路徑與 Seatbelt 例外放行時維持一致口徑。
-BENIGN_DOTENV_SUFFIXES: tuple[str, ...] = (".example", ".sample", ".template")
+BENIGN_DOTENV_BASENAME_RE = re.compile(r"^\.env\.(?:example|sample|template)$", re.IGNORECASE)
 SYSTEM_CA_BUNDLE_EXACT_PATHS: frozenset[str] = frozenset(
     {
         "/etc/ssl/cert.pem",
@@ -115,9 +115,19 @@ SYSTEM_CA_BUNDLE_EXACT_PATHS: frozenset[str] = frozenset(
     }
 )
 
-# 任何路徑中皆須拒絕的敏感檔名特徵（用於 Seatbelt regex 與 bwrap 遮罩）。
+# 任何層級一旦落入這些敏感目錄（含 .env* 目錄），內部即使命名為 cacert.pem 或 .env.example 也必須拒絕，
+# 防止攻擊者將私鑰偽裝成公開範本檔繞過例外規則。必須維持純 POSIX ERE 語法以供 Seatbelt 共用。
+DEFAULT_SECRET_DIRECTORY_PATTERNS: tuple[str, ...] = (
+    r"^.*/\.(ssh|aws|gnupg|kube|azure|docker)(/.*)?$",
+    r"^.*/\.config/(gh|gcloud)(/.*)?$",
+    r"^.*/Library/Keychains(/.*)?$",
+    r"^.*/\.local/share/keyrings(/.*)?$",
+    r"^.*/\.env(\.[^/]+)?/.*$",
+)
+
+# 任何路徑中皆須拒絕的敏感檔名特徵（用於 Seatbelt regex 與 bwrap 遮罩；維持純 POSIX ERE 語法，不放 (?i) 或 (?:...)）。
 DEFAULT_SECRET_FILENAME_PATTERNS: tuple[str, ...] = (
-    r"^.*/\.env(\.[^/]+)?$",
+    r"^.*/\.env(\.[^/]+)?(/.*)?$",
     r"^.*/\.envrc$",
     r"^.*/\.(npmrc|pypirc|netrc|git-credentials)$",
     r"^.*/(id_rsa|id_ed25519|id_ecdsa|id_dsa)$",
@@ -127,6 +137,15 @@ DEFAULT_SECRET_FILENAME_PATTERNS: tuple[str, ...] = (
     r"^.*/\.(ssh|aws|gnupg|kube|azure|docker)(/.*)?$",
     r"^.*/\.config/(gh|gcloud)(/.*)?$",
     r"^.*/Library/Keychains(/.*)?$",
+    r"^.*/\.local/share/keyrings(/.*)?$",
+)
+
+# macOS APFS 預設不分大小寫，Python 端一律以 IGNORECASE 預先編譯，避免 .ENV / SECRET.KEY / .SSH 繞過。
+_COMPILED_SECRET_DIRECTORY_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
+    re.compile(pattern, re.IGNORECASE) for pattern in DEFAULT_SECRET_DIRECTORY_PATTERNS
+)
+_COMPILED_SECRET_FILENAME_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
+    re.compile(pattern, re.IGNORECASE) for pattern in DEFAULT_SECRET_FILENAME_PATTERNS
 )
 
 # 以純 ASCII 跳脫表示控制字元、雙向排版與隱形字元，防止策略路徑或網域藏匿注入字元。
@@ -196,6 +215,17 @@ class SandboxPolicy:
     allow_subprocess_exec: bool = True
     block_secret_env_vars: bool = True
     schema_version: str = POLICY_SCHEMA_VERSION
+    # 記錄呼叫者是否顯式要求開啟本機 TCP proxy_port；當已設定 Unix proxy_socket 且未顯式要求 TCP 時，Seatbelt 不得額外打開 localhost:3128。
+    proxy_port_explicit: bool = False
+
+    def __post_init__(self) -> None:
+        if (
+            not self.proxy_port_explicit
+            and not isinstance(self.proxy_port, bool)
+            and isinstance(self.proxy_port, int)
+            and self.proxy_port != 3128
+        ):
+            object.__setattr__(self, "proxy_port_explicit", True)
 
     def effective_denied_secret_paths(self) -> tuple[str, ...]:
         """彙整系統敏感路徑、家目錄敏感子路徑與使用者自訂敏感路徑（去重且保序）。"""
@@ -310,10 +340,19 @@ def _is_path_within_or_equal(path: str, parent: str) -> bool:
     return path.startswith(prefix)
 
 
+def _is_in_secret_directory(path: str) -> bool:
+    """不分大小寫檢查路徑是否位於任何預設敏感目錄（如 .ssh、.aws、.config/gcloud、.env.d）之內。"""
+    return any(pattern.match(path) for pattern in _COMPILED_SECRET_DIRECTORY_PATTERNS)
+
+
 def _is_benign_dotenv_or_ca_path(path: str) -> bool:
-    lower = path.lower()
-    if lower.endswith(BENIGN_DOTENV_SUFFIXES) and "/.env." in lower:
+    # 必須先排除敏感目錄容器，避免 /opt/other/.ssh/cacert.pem 或 /ws/.ssh/.env.example 藉公開檔名獲放行。
+    if _is_in_secret_directory(path):
+        return False
+    basename = path.rsplit("/", 1)[-1]
+    if BENIGN_DOTENV_BASENAME_RE.fullmatch(basename):
         return True
+    lower = path.lower()
     if path in SYSTEM_CA_BUNDLE_EXACT_PATHS or lower.endswith("/cacert.pem"):
         return True
     return False
@@ -348,16 +387,18 @@ def _path_overlaps_secret(
     *,
     bidirectional: bool = False,
 ) -> bool:
-    """檢查路徑是否指向敏感目錄／檔案；必須先比對受保護目錄，再判斷公開檔名例外（避免 ~/.ssh/cacert.pem 繞過）。"""
+    """檢查路徑是否指向敏感目錄／檔案；必須先比對顯式與預設敏感目錄，再判斷公開檔名例外（避免 .ssh/cacert.pem 或 .env.d/my.env.example 繞過）。"""
     for secret in secret_paths:
         if _is_path_within_or_equal(path, secret):
             return True
         if bidirectional and _is_path_within_or_equal(secret, path):
             return True
+    if _is_in_secret_directory(path):
+        return True
     if _is_benign_dotenv_or_ca_path(path):
         return False
-    for pattern in DEFAULT_SECRET_FILENAME_PATTERNS:
-        if re.match(pattern, path):
+    for pattern in _COMPILED_SECRET_FILENAME_PATTERNS:
+        if pattern.match(path):
             return True
     return False
 
@@ -500,7 +541,8 @@ def validate_policy_dict(
     if network_mode == "deny" and allowed_domains:
         errors.append("allowed_domains: must be empty when network_mode is 'deny'")
 
-    proxy_port = data.get("proxy_port", 3128)
+    proxy_port_explicit = "proxy_port" in data
+    proxy_port = data["proxy_port"] if proxy_port_explicit else 3128
     # Python 中 bool 是 int 子類別，必須先排除 bool 以避免 True/False 被當成埠號 1/0。
     if isinstance(proxy_port, bool) or not isinstance(proxy_port, int) or not (1024 <= proxy_port <= 65535):
         errors.append("proxy_port: must be an integer between 1024 and 65535")
@@ -542,6 +584,7 @@ def validate_policy_dict(
         allow_subprocess_exec=allow_subprocess_exec,
         block_secret_env_vars=block_secret_env_vars,
         schema_version=schema_version,
+        proxy_port_explicit=proxy_port_explicit,
     )
 
     # 拒絕將敏感憑證目錄、宿主機特權 socket 或整層 $HOME 掛載成工作區或附加掛載路徑。

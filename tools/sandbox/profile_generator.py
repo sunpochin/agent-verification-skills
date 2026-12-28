@@ -15,25 +15,43 @@ try:
     from .classifier import classify_command
     from .landlock import build_landlock_plan, detect_landlock_abi
     from .policy import (
+        ALLOWED_NETWORK_MODES,
+        DEFAULT_SECRET_DIRECTORY_PATTERNS,
         DEFAULT_SECRET_FILENAME_PATTERNS,
+        FORBIDDEN_READ_ONLY_ROOTS,
+        MAX_ALLOWED_DOMAINS,
+        MAX_PATH_LIST_ITEMS,
+        POLICY_SCHEMA_VERSION,
         PolicyValidationError,
         SandboxPolicy,
         _is_benign_dotenv_or_ca_path,
+        _is_privileged_socket_path,
         find_unsafe_text_issues,
         load_policy,
+        validate_domain,
         validate_policy_dict,
+        validate_posix_path,
     )
 except ImportError:  # 支援直接執行 tools/sandbox/profile_generator.py。
     from classifier import classify_command
     from landlock import build_landlock_plan, detect_landlock_abi
     from policy import (
+        ALLOWED_NETWORK_MODES,
+        DEFAULT_SECRET_DIRECTORY_PATTERNS,
         DEFAULT_SECRET_FILENAME_PATTERNS,
+        FORBIDDEN_READ_ONLY_ROOTS,
+        MAX_ALLOWED_DOMAINS,
+        MAX_PATH_LIST_ITEMS,
+        POLICY_SCHEMA_VERSION,
         PolicyValidationError,
         SandboxPolicy,
         _is_benign_dotenv_or_ca_path,
+        _is_privileged_socket_path,
         find_unsafe_text_issues,
         load_policy,
+        validate_domain,
         validate_policy_dict,
+        validate_posix_path,
     )
 
 
@@ -190,10 +208,134 @@ def _looks_like_secret_file(path: str) -> bool:
     return name in secret_file_names or name.startswith(".env.") or name.endswith(secret_file_suffixes)
 
 
+def _posix_ere_case_insensitive(pattern: str) -> str:
+    """Darwin Seatbelt 使用 POSIX ERE 且不支援 (?i)；將跳脫與字元集外的 ASCII 字母轉為 [aA] 以封堵大小寫繞過。"""
+    out: list[str] = []
+    i = 0
+    n = len(pattern)
+    in_class = False
+    while i < n:
+        ch = pattern[i]
+        if in_class:
+            out.append(ch)
+            if ch == "[" and i + 1 < n and pattern[i + 1] == ":":
+                # 保留 POSIX 字元集如 [:alpha:] 直到對應 :]，避免提前把內層 ']' 當成字元集結尾。
+                end_col = pattern.find(":]", i + 2)
+                if end_col != -1:
+                    out.append(pattern[i + 1 : end_col + 2])
+                    i = end_col + 2
+                    continue
+            elif ch == "]":
+                in_class = False
+            i += 1
+            continue
+
+        if ch == "\\":
+            if i + 1 < n:
+                out.append(ch)
+                out.append(pattern[i + 1])
+                i += 2
+                continue
+            out.append(ch)
+            i += 1
+            continue
+
+        if ch == "[":
+            in_class = True
+            out.append(ch)
+            i += 1
+            if i < n and pattern[i] == "^":
+                out.append("^")
+                i += 1
+            if i < n and pattern[i] == "]":
+                out.append("]")
+                i += 1
+            continue
+
+        if ("a" <= ch <= "z") or ("A" <= ch <= "Z"):
+            out.append(f"[{ch.lower()}{ch.upper()}]")
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _revalidate_seatbelt_policy(policy: SandboxPolicy) -> None:
+    """即使呼叫者繞過 load_policy() 直接實例化 SandboxPolicy，仍強制重新驗證所有欄位以防 SBPL 註解或規則注入。"""
+    if not isinstance(policy.schema_version, str) or policy.schema_version != POLICY_SCHEMA_VERSION:
+        raise ValueError(f"schema_version must equal {POLICY_SCHEMA_VERSION!r}")
+    if not isinstance(policy.allow_subprocess_exec, bool):
+        raise ValueError("allow_subprocess_exec must be a boolean")
+    if not isinstance(policy.block_secret_env_vars, bool):
+        raise ValueError("block_secret_env_vars must be a boolean")
+    if not isinstance(policy.proxy_port_explicit, bool):
+        raise ValueError("proxy_port_explicit must be a boolean")
+
+    ws, ws_errs = validate_posix_path(policy.workspace, "workspace", forbid_system_roots=True, check_symlinks=False)
+    if ws_errs or ws is None or ws in {"/tmp", "/private/tmp"}:
+        raise ValueError("; ".join(ws_errs or ["workspace: invalid path"]))
+
+    tmp, tmp_errs = validate_posix_path(policy.temp_dir, "temp_dir", forbid_system_roots=True, check_symlinks=False)
+    if tmp_errs or tmp is None:
+        raise ValueError("; ".join(tmp_errs or ["temp_dir: invalid path"]))
+
+    if policy.home_dir is not None:
+        _, home_errs = validate_posix_path(policy.home_dir, "home_dir", forbid_system_roots=True, check_symlinks=False)
+        if home_errs:
+            raise ValueError("; ".join(home_errs))
+
+    for field_name, seq, forbid_roots in (
+        ("read_only_paths", policy.read_only_paths, False),
+        ("writable_paths", policy.writable_paths, True),
+        ("denied_secret_paths", policy.denied_secret_paths, False),
+    ):
+        if not isinstance(seq, (list, tuple)) or len(seq) > MAX_PATH_LIST_ITEMS:
+            raise ValueError(f"{field_name}: invalid path sequence")
+        for idx, item in enumerate(seq):
+            norm, item_errs = validate_posix_path(
+                item, f"{field_name}[{idx}]", forbid_system_roots=forbid_roots, check_symlinks=False
+            )
+            if item_errs or norm is None:
+                raise ValueError("; ".join(item_errs or [f"{field_name}[{idx}]: invalid path"]))
+            if field_name == "read_only_paths" and norm in FORBIDDEN_READ_ONLY_ROOTS:
+                raise ValueError(f"read_only_paths[{idx}]: forbidden broad root")
+            if field_name == "writable_paths" and norm in {"/tmp", "/private/tmp"}:
+                raise ValueError(f"writable_paths[{idx}]: shared /tmp is forbidden")
+
+    if not isinstance(policy.network_mode, str) or policy.network_mode not in ALLOWED_NETWORK_MODES:
+        raise ValueError(f"network_mode: must be one of {sorted(ALLOWED_NETWORK_MODES)}")
+
+    if not isinstance(policy.allowed_domains, (list, tuple)) or len(policy.allowed_domains) > MAX_ALLOWED_DOMAINS:
+        raise ValueError("allowed_domains: must be a bounded sequence of domain names")
+    for idx, dom in enumerate(policy.allowed_domains):
+        _, dom_errs = validate_domain(dom, f"allowed_domains[{idx}]")
+        if dom_errs:
+            raise ValueError("; ".join(dom_errs))
+    if policy.network_mode == "allowlist" and not policy.allowed_domains:
+        raise ValueError("allowed_domains: must be non-empty when network_mode is 'allowlist'")
+    if policy.network_mode == "deny" and policy.allowed_domains:
+        raise ValueError("allowed_domains: must be empty when network_mode is 'deny'")
+
+    if isinstance(policy.proxy_port, bool) or not isinstance(policy.proxy_port, int) or not (1024 <= policy.proxy_port <= 65535):
+        raise ValueError("proxy_port: must be an integer between 1024 and 65535")
+
+    if policy.proxy_socket is not None:
+        _, sock_errs = validate_posix_path(
+            policy.proxy_socket, "proxy_socket", forbid_system_roots=True, check_symlinks=False
+        )
+        if sock_errs:
+            raise ValueError("; ".join(sock_errs))
+        if policy.network_mode == "deny":
+            raise ValueError("proxy_socket: must not be set when network_mode is 'deny'")
+        if _is_privileged_socket_path(policy.proxy_socket):
+            raise ValueError("proxy_socket: privileged daemon socket is forbidden")
+
+
 def generate_seatbelt_profile(policy: SandboxPolicy) -> str:
     """產生純確定性、fail-closed 的 macOS Seatbelt (.sb) 設定檔文字。"""
     if not isinstance(policy, SandboxPolicy):
         raise TypeError("policy must be a validated SandboxPolicy")
+    _revalidate_seatbelt_policy(policy)
 
     lines: list[str] = [
         ";; Generated by tools/sandbox/profile_generator.py (schema " + policy.schema_version + ")",
@@ -303,7 +445,8 @@ def generate_seatbelt_profile(policy: SandboxPolicy) -> str:
         ]
     )
     for pattern in DEFAULT_SECRET_FILENAME_PATTERNS:
-        lines.append(f"    (regex {escape_seatbelt_regex_literal(pattern)})")
+        ci_pattern = _posix_ere_case_insensitive(pattern)
+        lines.append(f"    (regex {escape_seatbelt_regex_literal(ci_pattern)})")
     lines[-1] += ")"
 
     # 唯讀放行系統／Python TLS 根憑證束與公開 .env.example/.sample/.template，避免 *.pem 與 .env.* 規則誤傷正常 HTTPS 與文件讀取。
@@ -321,18 +464,24 @@ def generate_seatbelt_profile(policy: SandboxPolicy) -> str:
             r'    (regex #"^/Library/Frameworks/.*cacert\.pem$")',
             r'    (regex #"^/System/Library/.*\.pem$")',
             r'    (regex #"^.*/site-packages/certifi/cacert\.pem$")',
-            r'    (regex #"^.*/\.env\.(example|sample|template)$"))',
+            r'    (regex #"^.*/\.env\.(example|sample|template)$")',
+            f'    (regex {escape_seatbelt_regex_literal(_posix_ere_case_insensitive(r"^.*/\.env\.(example|sample|template)$"))}))',
         ]
     )
 
+    # 在公開例外之後重新封鎖所有敏感目錄模式（如 .ssh/.env.example、.aws/cacert.pem、.env.d/.env.example）與顯式敏感路徑，
+    # 確保 Seatbelt last-match 優先序下任何落入敏感目錄的檔案絕不會被公開檔名重新打開。
     effective_secrets = policy.effective_denied_secret_paths()
     lines.extend(
         [
             "",
-            ";; Explicit secret path denials (MUST stay after public exceptions so explicit vault denials still win).",
+            ";; Explicit secret directory and secret path denials (MUST stay after public exceptions so secret dirs always win).",
             "(deny file-read* file-write*",
         ]
     )
+    for dir_pattern in DEFAULT_SECRET_DIRECTORY_PATTERNS:
+        ci_dir_pattern = _posix_ere_case_insensitive(dir_pattern)
+        lines.append(f"    (regex {escape_seatbelt_regex_literal(ci_dir_pattern)})")
     for secret_path in effective_secrets:
         for alias in _darwin_path_aliases(secret_path):
             lines.append(f"    (subpath {escape_seatbelt_string(alias)})")
@@ -365,20 +514,23 @@ def generate_seatbelt_profile(policy: SandboxPolicy) -> str:
     if policy.network_mode == "deny":
         lines.append("(deny network*)")
     else:
-        # Seatbelt 無法在 syscall 層可靠過濾 HTTPS SNI 網域；直接封鎖外部連線，只開放本機代理埠由代理器執行白名單。
+        # Seatbelt 無法在 syscall 層可靠過濾 HTTPS SNI 網域；直接封鎖外部連線，只開放本機代理端點由代理器執行白名單。
         lines.append("(deny network*)")
         if policy.network_mode == "allowlist":
             lines.append(
                 ";; Allowed domains enforced by host egress proxy (not raw Seatbelt DNS/SNI): "
                 + ", ".join(policy.allowed_domains)
             )
-        lines.append(
-            f'(allow network-outbound (remote ip "localhost:{policy.proxy_port}"))'
-        )
-        if policy.proxy_socket is not None:
+        # 當已指定 Unix proxy_socket 時，除非呼叫者顯式要求 TCP proxy_port，否則不開放 localhost:3128 以免連上無關本機服務。
+        if policy.proxy_socket is None or policy.proxy_port_explicit:
             lines.append(
-                f"(allow network-outbound (remote unix-socket (path-literal {escape_seatbelt_string(policy.proxy_socket)})))"
+                f'(allow network-outbound (remote ip "localhost:{policy.proxy_port}"))'
             )
+        if policy.proxy_socket is not None:
+            for sock_alias in _darwin_path_aliases(policy.proxy_socket):
+                lines.append(
+                    f"(allow network-outbound (remote unix-socket (path-literal {escape_seatbelt_string(sock_alias)})))"
+                )
 
     lines.append("")
     return "\n".join(lines)
@@ -389,6 +541,38 @@ def _path_is_inside(candidate: str, root: str) -> bool:
         return True
     prefix = "/" if root == "/" else root.rstrip("/") + "/"
     return candidate.startswith(prefix)
+
+
+def _resolve_mounted_secret_target(candidate: Path, mounted_roots: Sequence[str]) -> tuple[str, bool]:
+    """解析敏感路徑／符號連結真實目標，拒絕跳出掛載根目錄或指向掛載根本身（防範 ln -s . .env 將整座工作區以 tmpfs 抹空之 DoS）。"""
+    candidate_posix = candidate.as_posix()
+    try:
+        resolved = candidate.resolve(strict=True)
+    except OSError as exc:
+        raise ValueError(
+            f"Secret path or symlink {candidate_posix!r} inside sandbox roots cannot be resolved safely"
+        ) from exc
+
+    resolved_posix = resolved.as_posix()
+    resolved_roots: list[str] = []
+    for root in mounted_roots:
+        root_path = Path(root)
+        try:
+            norm_root = root_path.resolve().as_posix() if root_path.exists() else root
+        except OSError:
+            norm_root = root
+        if norm_root not in resolved_roots:
+            resolved_roots.append(norm_root)
+
+    if not any(_path_is_inside(resolved_posix, root) for root in resolved_roots):
+        raise ValueError(
+            f"Secret path or symlink {candidate_posix!r} resolves outside mounted sandbox roots ({resolved_posix!r})"
+        )
+    if any(_path_is_inside(root, resolved_posix) for root in resolved_roots):
+        raise ValueError(
+            f"Secret symlink {candidate_posix!r} resolves to mounted sandbox root ({resolved_posix!r})"
+        )
+    return resolved_posix, resolved.is_dir()
 
 
 def _discover_workspace_secret_masks(
@@ -410,21 +594,11 @@ def _discover_workspace_secret_masks(
         if not any(re.match(pattern, entry_posix, re.IGNORECASE) for pattern in DEFAULT_SECRET_FILENAME_PATTERNS):
             continue
         if entry.is_symlink():
-            try:
-                resolved = entry.resolve(strict=True)
-            except OSError as exc:
-                raise ValueError(
-                    f"Secret-named symlink {entry_posix!r} inside workspace cannot be resolved safely"
-                ) from exc
-            resolved_posix = resolved.as_posix()
-            if not any(_path_is_inside(resolved_posix, root) for root in mounted_roots):
-                raise ValueError(
-                    f"Secret-named symlink {entry_posix!r} points outside mounted sandbox roots ({resolved_posix!r})"
-                )
-            if resolved.is_dir():
-                secret_dirs.append(resolved_posix)
+            target_posix, is_dir = _resolve_mounted_secret_target(entry, mounted_roots)
+            if is_dir:
+                secret_dirs.append(target_posix)
             else:
-                secret_files.append(resolved_posix)
+                secret_files.append(target_posix)
             continue
         if entry.is_dir():
             secret_dirs.append(entry_posix)
@@ -531,10 +705,21 @@ def generate_bwrap_argv(
                 )
             continue
 
-        if stat.S_ISDIR(st.st_mode):
-            masked_dirs.add(secret_path)
+        if stat.S_ISLNK(st.st_mode):
+            # 顯式敏感路徑若為符號連結，須嚴格驗證目標仍在掛載根之內且非根本身，拒絕外部連結、斷裂連結或指向 '.' 之 DoS。
+            target_posix, target_is_dir = _resolve_mounted_secret_target(candidate, mounted_roots)
+            if target_is_dir:
+                masked_dirs.add(target_posix)
+            else:
+                masked_files.add(target_posix)
+            continue
+
+        # 同步防範中繼父目錄含符號連結而跳出掛載根邊界。
+        target_posix, target_is_dir = _resolve_mounted_secret_target(candidate, mounted_roots)
+        if target_is_dir or stat.S_ISDIR(st.st_mode):
+            masked_dirs.add(target_posix)
         else:
-            masked_files.add(secret_path)
+            masked_files.add(target_posix)
 
     if discover_workspace_secrets:
         found_dirs, found_files = _discover_workspace_secret_masks(policy.workspace, mounted_roots)
@@ -583,11 +768,12 @@ def generate_bwrap_argv(
 
 def build_proxy_manifest(policy: SandboxPolicy) -> dict[str, Any]:
     """輸出提供給外連代理器的確定性設定摘要，說明允許網域與本機橋接端點。"""
+    tcp_enabled = policy.network_mode != "deny" and (policy.proxy_socket is None or policy.proxy_port_explicit)
     return {
         "schema_version": policy.schema_version,
         "network_mode": policy.network_mode,
         "allowed_domains": list(policy.allowed_domains),
-        "proxy_port": policy.proxy_port if policy.network_mode != "deny" else None,
+        "proxy_port": policy.proxy_port if tcp_enabled else None,
         "proxy_socket": policy.proxy_socket,
         "note": (
             "OS sandboxes (Seatbelt/bwrap) enforce default-deny network egress; "
@@ -612,10 +798,11 @@ def _policy_dict_from_args(args: argparse.Namespace) -> dict[str, Any]:
         "denied_secret_paths": list(args.deny_secret or []),
         "network_mode": args.network_mode,
         "allowed_domains": list(args.allow_domain or []),
-        "proxy_port": args.proxy_port,
         "allow_subprocess_exec": not args.deny_exec,
         "block_secret_env_vars": not args.keep_env,
     }
+    if args.proxy_port is not None:
+        payload["proxy_port"] = args.proxy_port
     if args.home is not None:
         payload["home_dir"] = args.home
     if args.proxy_socket is not None:
@@ -638,7 +825,12 @@ def _add_policy_flags(parser: argparse.ArgumentParser) -> None:
         help="Network policy mode (default: deny).",
     )
     parser.add_argument("--allow-domain", action="append", default=[], help="Allowed egress domain (repeatable).")
-    parser.add_argument("--proxy-port", type=int, default=3128, help="Local egress proxy port (default: 3128).")
+    parser.add_argument(
+        "--proxy-port",
+        type=int,
+        default=None,
+        help="Local egress proxy TCP port (default: 3128 when --proxy-socket is unset).",
+    )
     parser.add_argument("--proxy-socket", help="Optional Unix socket path for bwrap proxy bridge.")
     parser.add_argument("--deny-exec", action="store_true", help="Deny subprocess execution in Seatbelt.")
     parser.add_argument("--keep-env", action="store_true", help="Skip --clearenv in bwrap argv.")

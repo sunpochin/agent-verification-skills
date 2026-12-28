@@ -5,10 +5,12 @@ from __future__ import annotations
 import argparse
 import ctypes
 from dataclasses import asdict, dataclass
+import errno
 import json
 import os
 from pathlib import Path
 import platform
+import stat
 import subprocess
 import sys
 import tempfile
@@ -288,10 +290,11 @@ def build_landlock_plan(
     )
 
 
-def _access_for_path(path: Path, *, writable: bool, handled_fs: int) -> int:
+def _access_for_mode(st_mode: int, *, writable: bool, handled_fs: int) -> int:
     # Landlock 嚴格區分目錄與一般檔案的存取旗標：對一般檔案傳入 READ_DIR 或 MAKE_* 會觸發 EINVAL。
+    # 必須直接依據已開啟 fd 之 os.fstat(fd).st_mode 判斷是否為目錄，避免 path.is_dir() 發生 TOCTOU 競態。
     # 永遠不授權 LANDLOCK_ACCESS_FS_IOCTL_DEV（將其保留在 handled_access_fs 內即代表全域拒絕裝置 ioctl）。
-    is_dir = path.is_dir()
+    is_dir = stat.S_ISDIR(st_mode)
     if writable:
         access = _FS_RW_FILE_BASE | (LANDLOCK_ACCESS_FS_TRUNCATE & handled_fs)
         if is_dir:
@@ -301,6 +304,32 @@ def _access_for_path(path: Path, *, writable: bool, handled_fs: int) -> int:
         if is_dir:
             access |= _FS_RO_DIR_EXTRA
     return access & handled_fs
+
+
+def _open_policy_path_nofollow(raw_path: str, base_flags: int) -> tuple[int, os.stat_result]:
+    """逐層以 O_PATH | O_CLOEXEC | O_NOFOLLOW 開啟使用者策略路徑並以 fstat 驗證，封堵中繼或末端目錄在驗證後被掉包成 symlink 之 TOCTOU。"""
+    flags = base_flags | getattr(os, "O_NOFOLLOW", 0)
+    parts = [seg for seg in raw_path.split("/") if seg]
+    cur_fd = os.open("/", flags)
+    try:
+        cur_st = os.fstat(cur_fd)
+        if stat.S_ISLNK(cur_st.st_mode):
+            raise OSError(errno.ELOOP, f"Symlink root is not allowed for Landlock policy path: {raw_path}")
+        for seg in parts:
+            next_fd = os.open(seg, flags, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = next_fd
+            cur_st = os.fstat(cur_fd)
+            # Linux O_PATH | O_NOFOLLOW 遇到末端 symlink 時會回傳 S_IFLNK fd 而非拋出 ELOOP，必須以 fstat 顯式拒絕。
+            if stat.S_ISLNK(cur_st.st_mode):
+                raise OSError(
+                    errno.ELOOP,
+                    f"Symlink component {seg!r} is not allowed in Landlock policy path: {raw_path}",
+                )
+        return cur_fd, cur_st
+    except BaseException:
+        os.close(cur_fd)
+        raise
 
 
 def apply_landlock_rules(
@@ -345,15 +374,44 @@ def apply_landlock_rules(
         raise OSError(err, f"landlock_create_ruleset failed: {os.strerror(err)}")
 
     o_path = getattr(os, "O_PATH", 0x200000) | os.O_CLOEXEC
+    user_policy_paths: set[str] = {
+        policy.workspace,
+        policy.temp_dir,
+        *policy.read_only_paths,
+        *policy.writable_paths,
+    }
+    active_proxy_socket: str | None = (
+        policy.proxy_socket
+        if policy.network_mode in {"proxy_only", "allowlist"} and policy.proxy_socket is not None
+        else None
+    )
+    if active_proxy_socket is not None:
+        user_policy_paths.add(active_proxy_socket)
+
     try:
         for writable, path_list in ((False, plan.read_only_paths), (True, plan.read_write_paths)):
             for raw_p in path_list:
-                p = Path(raw_p)
-                if not p.exists():
-                    continue
-                fd = os.open(p.as_posix(), o_path)
+                if raw_p in user_policy_paths:
+                    fd, st = _open_policy_path_nofollow(raw_p, o_path)
+                else:
+                    # 系統路徑（如 usr-merge 的 /bin -> /usr/bin 或 /proc/self）允許系統自身符號連結；若該發行版不存在（如 /lib64）則以 ENOENT 安全略過，不先呼叫 p.exists() 以免競態。
+                    try:
+                        fd = os.open(raw_p, o_path)
+                    except FileNotFoundError:
+                        continue
+                    try:
+                        st = os.fstat(fd)
+                    except BaseException:
+                        os.close(fd)
+                        raise
+
                 try:
-                    access = _access_for_path(p, writable=writable, handled_fs=plan.handled_access_fs)
+                    if active_proxy_socket is not None and raw_p == active_proxy_socket:
+                        if not stat.S_ISSOCK(st.st_mode):
+                            raise PermissionError(
+                                f"Landlock proxy_socket must be a Unix domain socket (verified via fstat): {raw_p}"
+                            )
+                    access = _access_for_mode(st.st_mode, writable=writable, handled_fs=plan.handled_access_fs)
                     rule = _LandlockPathBeneathAttr(allowed_access=access, parent_fd=fd)
                     rc = int(
                         libc.syscall(
@@ -443,10 +501,12 @@ def run_under_landlock(
             "--",
             *list(command),
         ]
-        # 使用獨立行程 + pass_fds + start_new_session=True：避免多執行緒 fork+preexec_fn 死鎖，並切斷控制終端防 TIOCSTI。
+        # 使用獨立行程 + pass_fds + start_new_session=True + 預先淨化的最小環境變數：
+        # 避免多執行緒 fork+preexec_fn 死鎖、切斷控制終端防 TIOCSTI，並確保 helper 啟動期間亦不繼承宿主機憑證或 LD_PRELOAD。
         return subprocess.run(
             helper_argv,
             cwd=policy.workspace,
+            env=_build_child_env(policy),
             capture_output=True,
             text=True,
             timeout=timeout,
