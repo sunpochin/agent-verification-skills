@@ -190,14 +190,18 @@ def _display_rel(path: Path, base: Path) -> str:
         return path.as_posix()
 
 
-def _has_symlink_ancestor_within(path: Path, root: Path) -> bool:
-    current = path
-    while True:
-        if current.is_symlink():
+def _has_symlink_component_under_base(raw_arg: str, base_dir: Path) -> bool:
+    """僅檢查使用者傳入之相對路徑在 base_dir 下的各層級是否含符號連結，避免在 macOS 向上攀升誤觸系統 /var -> /private/var。"""
+    rel = Path(raw_arg)
+    if rel.is_absolute():
+        return rel.is_symlink()
+    cursor = base_dir
+    for part in rel.parts:
+        if part in ("", "."):
+            continue
+        cursor = cursor / part
+        if cursor.is_symlink():
             return True
-        if current == root or current.parent == current:
-            break
-        current = current.parent
     return False
 
 
@@ -655,8 +659,8 @@ def _snippet_at(lines: list[str], lineno: int) -> str:
 
 def _analyze_workspace(
     *,
-    scan_dirs: list[Path],
-    explicit_files: list[Path],
+    scan_dirs: list[tuple[Path, bool]],
+    explicit_files: list[tuple[Path, bool]],
     display_base: Path,
     tracked_symbols: set[str],
     require_caller_review_in_diff: bool,
@@ -668,9 +672,10 @@ def _analyze_workspace(
     violations: list[ViolationRecord] = []
     discovered: list[tuple[Path, Path]] = []
     seen_real_paths: set[Path] = set()
+    resolved_display_base = display_base.resolve()
 
-    for sdir in scan_dirs:
-        if _has_symlink_ancestor_within(sdir, display_base) or sdir.is_symlink():
+    for sdir, had_rel_symlink in scan_dirs:
+        if had_rel_symlink or sdir.is_symlink():
             rel = _display_rel(sdir, display_base)
             skipped_symlinks.append(rel)
             violations.append(
@@ -684,7 +689,9 @@ def _analyze_workspace(
                 )
             )
             continue
-        for root_str, dirnames, filenames in os.walk(sdir, followlinks=False):
+        # 確認目標目錄本身非符號連結後正規化系統前綴（如 macOS /var -> /private/var），確保 relative_to(resolved_display_base) 一致。
+        clean_sdir = sdir.resolve()
+        for root_str, dirnames, filenames in os.walk(clean_sdir, followlinks=False):
             root_path = Path(root_str)
             kept_dirs: list[str] = []
             for dname in sorted(dirnames):
@@ -692,7 +699,7 @@ def _analyze_workspace(
                     continue
                 dpath = root_path / dname
                 if dpath.is_symlink():
-                    rel = _display_rel(dpath, display_base)
+                    rel = _display_rel(dpath, resolved_display_base)
                     skipped_symlinks.append(rel)
                     violations.append(
                         ViolationRecord(
@@ -713,7 +720,7 @@ def _analyze_workspace(
                     continue
                 fpath = root_path / fname
                 if fpath.is_symlink():
-                    rel = _display_rel(fpath, display_base)
+                    rel = _display_rel(fpath, resolved_display_base)
                     skipped_symlinks.append(rel)
                     violations.append(
                         ViolationRecord(
@@ -729,10 +736,10 @@ def _analyze_workspace(
                 resolved = fpath.resolve()
                 if resolved not in seen_real_paths:
                     seen_real_paths.add(resolved)
-                    discovered.append((fpath, sdir))
+                    discovered.append((resolved, clean_sdir))
 
-    for fpath in explicit_files:
-        if _has_symlink_ancestor_within(fpath, display_base) or fpath.is_symlink():
+    for fpath, had_rel_symlink in explicit_files:
+        if had_rel_symlink or fpath.is_symlink():
             rel = _display_rel(fpath, display_base)
             skipped_symlinks.append(rel)
             violations.append(
@@ -749,18 +756,18 @@ def _analyze_workspace(
         resolved = fpath.resolve()
         if resolved not in seen_real_paths:
             seen_real_paths.add(resolved)
-            discovered.append((fpath, fpath.parent))
+            discovered.append((resolved, resolved.parent))
 
     modules: dict[str, ModuleInfo] = {}
     checked_files = 0
     for fpath, sroot in discovered:
         checked_files += 1
-        rel = _display_rel(fpath, display_base)
+        rel = _display_rel(fpath, resolved_display_base)
         try:
             raw = fpath.read_bytes()
             text = _decode_python_bytes(raw)
             tree = ast.parse(text, filename=rel)
-        except (SyntaxError, UnicodeDecodeError, ValueError) as exc:
+        except (SyntaxError, UnicodeDecodeError, ValueError, RecursionError, MemoryError) as exc:
             lineno = getattr(exc, "lineno", 1) or 1
             col = (getattr(exc, "offset", 1) or 1)
             violations.append(
@@ -809,6 +816,16 @@ def _analyze_workspace(
                     )
                 )
 
+        def visit_ast_container(node: ast.AST, shadowed: set[str], enclosing_class: str | None) -> None:
+            # 走訪 ast.withitem、ast.ExceptHandler、ast.match_case、ast.keyword 等非 stmt/expr 中繼容器節點。
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, ast.stmt):
+                    visit_block([child], shadowed, enclosing_class)
+                elif isinstance(child, ast.expr):
+                    visit_expr(child, shadowed, enclosing_class)
+                else:
+                    visit_ast_container(child, shadowed, enclosing_class)
+
         # 2. 遞迴走訪語句與呼叫點，追蹤區域遮蔽變數。
         def visit_block(nodes: list[ast.stmt], shadowed: set[str], enclosing_class: str | None) -> None:
             for stmt in nodes:
@@ -829,11 +846,7 @@ def _analyze_workspace(
                         visit_expr(base, shadowed, enclosing_class)
                     visit_block(stmt.body, shadowed, stmt.name)
                 else:
-                    for child in ast.iter_child_nodes(stmt):
-                        if isinstance(child, ast.stmt):
-                            visit_block([child], shadowed, enclosing_class)
-                        elif isinstance(child, ast.expr):
-                            visit_expr(child, shadowed, enclosing_class)
+                    visit_ast_container(stmt, shadowed, enclosing_class)
 
         def resolve_call_target(
             func_expr: ast.expr,
@@ -1007,6 +1020,8 @@ def _analyze_workspace(
             for child in ast.iter_child_nodes(expr):
                 if isinstance(child, ast.expr):
                     visit_expr(child, shadowed, enclosing_class)
+                elif isinstance(child, ast.keyword):
+                    visit_expr(child.value, shadowed, enclosing_class)
                 elif isinstance(child, ast.comprehension):
                     comp_shadow = set(shadowed)
                     _collect_assigned_names(child.target, comp_shadow)
@@ -1014,7 +1029,19 @@ def _analyze_workspace(
                     for if_expr in child.ifs:
                         visit_expr(if_expr, comp_shadow, enclosing_class)
 
-        visit_block(info.tree.body, set(), None)
+        try:
+            visit_block(info.tree.body, set(), None)
+        except (RecursionError, MemoryError) as exc:
+            violations.append(
+                ViolationRecord(
+                    rule="syntax-error",
+                    file=info.file_rel,
+                    line=1,
+                    column=1,
+                    message=f"AST call-graph walk aborted safely ({exc.__class__.__name__}).",
+                    remediation=REMEDIATION_SYNTAX,
+                )
+            )
 
     # 3. 若啟用 --require-caller-review-in-diff，確認受追蹤符號的所有直接呼叫端與字串 mock 皆已在 diff 或 --verified-caller 清單中審查。
     if require_caller_review_in_diff and tracked_symbols:
@@ -1107,6 +1134,7 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="py-call-graph-impact.py",
         description="Zero-dependency static AST Python call-graph, arity, re-export, and mock-target verifier.",
         add_help=False,
+        allow_abbrev=False,
     )
     parser.add_argument("-h", "--help", action="store_true", help="Show this help message and exit.")
     parser.add_argument("--scan-dir", action="append", default=[], help="Python package/source root directory to index (repeatable).")
@@ -1367,12 +1395,13 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
-    scan_dirs: list[Path] = []
+    scan_dirs: list[tuple[Path, bool]] = []
     for raw_dir in scan_dir_strs:
+        had_sym = _has_symlink_component_under_base(raw_dir, config_base)
         p = Path(raw_dir)
         if not p.is_absolute():
             p = config_base / p
-        if not p.exists() and not p.is_symlink():
+        if not p.exists() and not p.is_symlink() and not had_sym:
             _emit_report(
                 as_json=as_json,
                 ok=False,
@@ -1382,7 +1411,7 @@ def main(argv: list[str] | None = None) -> int:
                 config_error=f"Scan directory does not exist: {raw_dir}",
             )
             return 2
-        if not p.is_symlink() and not p.is_dir():
+        if not had_sym and not p.is_symlink() and not p.is_dir():
             _emit_report(
                 as_json=as_json,
                 ok=False,
@@ -1392,14 +1421,15 @@ def main(argv: list[str] | None = None) -> int:
                 config_error=f"`--scan-dir` target is not a directory: {raw_dir}",
             )
             return 2
-        scan_dirs.append(p)
+        scan_dirs.append((p, had_sym))
 
-    explicit_files: list[Path] = []
+    explicit_files: list[tuple[Path, bool]] = []
     for raw_file in file_strs:
+        had_sym = _has_symlink_component_under_base(raw_file, config_base)
         p = Path(raw_file)
         if not p.is_absolute():
             p = config_base / p
-        if not p.exists() and not p.is_symlink():
+        if not p.exists() and not p.is_symlink() and not had_sym:
             _emit_report(
                 as_json=as_json,
                 ok=False,
@@ -1409,7 +1439,7 @@ def main(argv: list[str] | None = None) -> int:
                 config_error=f"Target Python file does not exist: {raw_file}",
             )
             return 2
-        if not p.is_symlink() and not p.is_file():
+        if not had_sym and not p.is_symlink() and not p.is_file():
             _emit_report(
                 as_json=as_json,
                 ok=False,
@@ -1419,7 +1449,7 @@ def main(argv: list[str] | None = None) -> int:
                 config_error=f"`--file` target is not a regular file: {raw_file}",
             )
             return 2
-        explicit_files.append(p)
+        explicit_files.append((p, had_sym))
 
     verified_norm = {Path(v).as_posix() for v in verified_caller_strs}
     checked_files, skipped_symlinks, violations, call_graph = _analyze_workspace(
