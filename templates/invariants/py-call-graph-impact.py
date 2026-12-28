@@ -34,8 +34,12 @@ ALLOWED_CONFIG_KEYS = {
     "checkDecorated",
 }
 
-DIFF_HEADER_PLUS_RE = re.compile(r"^\+\+\+\s+(?:b/)?(.+)$")
+DIFF_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 MOCK_DOTTED_TARGET_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+$")
+
+
+class ModuleNameCollisionError(ValueError):
+    """多個掃描根目錄映射出相同 Python 模組名稱時拋出，強制 fail-closed 回傳 exit 2。"""
 
 REMEDIATION_ARITY = (
     "Align the call site with the target callable's current parameter signature (positional count, "
@@ -590,6 +594,9 @@ def _collect_local_scope_bindings(scope_node: ast.FunctionDef | ast.AsyncFunctio
         if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             bound.add(cur.name)
             continue
+        if isinstance(cur, ast.Lambda):
+            # 巢狀 lambda 內的參數與海象運算子（`:=`）屬於 lambda 自身作用域，不會綁定至外層函式。
+            continue
         if isinstance(cur, ast.Assign):
             for t in cur.targets:
                 _collect_assigned_names(t, bound)
@@ -598,8 +605,6 @@ def _collect_local_scope_bindings(scope_node: ast.FunctionDef | ast.AsyncFunctio
         elif isinstance(cur, ast.NamedExpr):
             _collect_assigned_names(cur.target, bound)
         elif isinstance(cur, (ast.For, ast.AsyncFor)):
-            _collect_assigned_names(cur.target, bound)
-        elif isinstance(cur, ast.comprehension):
             _collect_assigned_names(cur.target, bound)
         elif isinstance(cur, (ast.With, ast.AsyncWith)):
             for item in cur.items:
@@ -611,6 +616,7 @@ def _collect_local_scope_bindings(scope_node: ast.FunctionDef | ast.AsyncFunctio
             for alias in cur.names:
                 if alias.name != "*":
                     bound.add(alias.asname or alias.name.split(".")[0])
+        # 注意：Python 3 推導式的 `comprehension.target` 僅活在推導式子作用域，不得收錄至外層函式（但仍向下走訪以捕捉推導式內的 `:=` 海象運算子）。
         stack.extend(ast.iter_child_nodes(cur))
     return bound
 
@@ -639,15 +645,133 @@ def _is_mock_patch_call(dotted: list[str]) -> bool:
     return False
 
 
+def _parse_git_diff_header_path(raw_after_prefix: str, *, strip_b_prefix: bool) -> str:
+    """解碼 Git `core.quotepath` 的 C 風格八進位／十六進位 UTF-8 路徑，並剝除未加引號標頭尾端的 `\\t<timestamp>`。"""
+    trimmed = raw_after_prefix.lstrip(" ")
+    if not trimmed.startswith('"'):
+        decoded = trimmed.split("\t", 1)[0].strip()
+    else:
+        raw_bytes = bytearray()
+        i = 1
+        closed = False
+        single_escapes = {
+            "a": 0x07,
+            "b": 0x08,
+            "f": 0x0C,
+            "n": 0x0A,
+            "r": 0x0D,
+            "t": 0x09,
+            "v": 0x0B,
+            "\\": 0x5C,
+            '"': 0x22,
+        }
+        while i < len(trimmed):
+            ch = trimmed[i]
+            if ch == '"':
+                closed = True
+                i += 1
+                break
+            if ch != "\\":
+                raw_bytes.extend(ch.encode("utf-8"))
+                i += 1
+                continue
+
+            i += 1
+            if i >= len(trimmed):
+                raise ValueError(f"Malformed escape in diff path header: {raw_after_prefix}")
+            esc = trimmed[i]
+            if "0" <= esc <= "7":
+                oct_digits = esc
+                i += 1
+                while len(oct_digits) < 3 and i < len(trimmed) and "0" <= trimmed[i] <= "7":
+                    oct_digits += trimmed[i]
+                    i += 1
+                val = int(oct_digits, 8)
+                if val > 255:
+                    raise ValueError(f"Octal escape out of byte range in diff path: \\{oct_digits}")
+                raw_bytes.append(val)
+                continue
+            if esc == "x":
+                hex_digits = trimmed[i + 1 : i + 3]
+                if len(hex_digits) != 2 or not all(c in "0123456789abcdefABCDEF" for c in hex_digits):
+                    raise ValueError(f"Malformed hex escape in diff path header: {raw_after_prefix}")
+                raw_bytes.append(int(hex_digits, 16))
+                i += 3
+                continue
+            if esc in single_escapes:
+                raw_bytes.append(single_escapes[esc])
+                i += 1
+                continue
+            raise ValueError(f"Unsupported escape \\{esc} in diff path header: {raw_after_prefix}")
+
+        if not closed:
+            raise ValueError(f"Unterminated quoted path in diff header: {raw_after_prefix}")
+        rest = trimmed[i:]
+        if rest and rest[0] not in (" ", "\t"):
+            raise ValueError(f"Unexpected trailing characters after quoted diff path: {raw_after_prefix}")
+        try:
+            decoded = bytes(raw_bytes).decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"Invalid UTF-8 bytes in quoted diff path header: {raw_after_prefix}") from exc
+
+    if strip_b_prefix and decoded != "/dev/null" and decoded.startswith("b/"):
+        decoded = decoded[2:]
+    return decoded
+
+
 def _parse_changed_files_from_diff(diff_text: str) -> set[str]:
+    """依據 `@@ -old,count +new,count @@` 精確追蹤 hunk 剩餘行數，防止新增程式碼偽造 `+++ b/...` 標頭，同時支援 C-quoted UTF-8 與純重新命名。"""
     changed: set[str] = set()
-    for line in diff_text.splitlines():
-        m = DIFF_HEADER_PLUS_RE.match(line)
-        if not m:
+    raw_lines = diff_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    remaining_old = 0
+    remaining_new = 0
+    in_hunk = False
+
+    for raw_line in raw_lines:
+        if raw_line.startswith("\\ No newline at end of file"):
             continue
-        raw = m.group(1).strip()
-        if raw and raw != "/dev/null":
-            changed.add(Path(raw).as_posix())
+
+        if in_hunk and (remaining_old > 0 or remaining_new > 0):
+            if raw_line.startswith("+") and remaining_new > 0:
+                remaining_new -= 1
+                continue
+            if raw_line.startswith("-") and remaining_old > 0:
+                remaining_old -= 1
+                continue
+            if (raw_line.startswith(" ") or raw_line == "") and remaining_old > 0 and remaining_new > 0:
+                remaining_old -= 1
+                remaining_new -= 1
+                continue
+
+        in_hunk = False
+        if raw_line.startswith("diff --git ") or raw_line.startswith("--- "):
+            continue
+
+        if raw_line.startswith("+++ "):
+            parsed = _parse_git_diff_header_path(raw_line[4:], strip_b_prefix=True)
+            if parsed and parsed != "/dev/null":
+                changed.add(Path(parsed).as_posix())
+            continue
+
+        if raw_line.startswith("rename to "):
+            parsed = _parse_git_diff_header_path(raw_line[len("rename to ") :], strip_b_prefix=False)
+            if parsed and parsed != "/dev/null":
+                changed.add(Path(parsed).as_posix())
+            continue
+
+        if raw_line.startswith("copy to "):
+            parsed = _parse_git_diff_header_path(raw_line[len("copy to ") :], strip_b_prefix=False)
+            if parsed and parsed != "/dev/null":
+                changed.add(Path(parsed).as_posix())
+            continue
+
+        hunk_match = DIFF_HUNK_HEADER_RE.match(raw_line)
+        if hunk_match:
+            remaining_old = int(hunk_match.group(2)) if hunk_match.group(2) is not None else 1
+            remaining_new = int(hunk_match.group(4)) if hunk_match.group(4) is not None else 1
+            in_hunk = True
+            continue
+
     return changed
 
 
@@ -799,6 +923,12 @@ def _analyze_workspace(
             continue
 
         mod_name, is_pkg_init = _module_name_for_file(fpath, sroot)
+        if mod_name in modules:
+            existing = modules[mod_name]
+            raise ModuleNameCollisionError(
+                f"Duplicate module name `{mod_name}` mapped by `{existing.file_rel}` and `{rel}`; "
+                "adjust `--scan-dir` roots so every indexed Python module has a unique dotted name."
+            )
         info = ModuleInfo(
             module_name=mod_name,
             file_path=fpath,
@@ -860,6 +990,8 @@ def _analyze_workspace(
                         visit_expr(dec, shadowed, enclosing_class)
                     for base in stmt.bases:
                         visit_expr(base, shadowed, enclosing_class)
+                    for kw in stmt.keywords:
+                        visit_expr(kw.value, shadowed, enclosing_class)
                     visit_block(stmt.body, shadowed, stmt.name)
                 else:
                     visit_ast_container(stmt, shadowed, enclosing_class)
@@ -1025,6 +1157,11 @@ def _analyze_workspace(
                             )
 
             if isinstance(expr, ast.Lambda):
+                for dflt in expr.args.defaults:
+                    visit_expr(dflt, shadowed, enclosing_class)
+                for kwd in expr.args.kw_defaults:
+                    if kwd is not None:
+                        visit_expr(kwd, shadowed, enclosing_class)
                 lam_shadow = shadowed | {a.arg for a in expr.args.posonlyargs + expr.args.args + expr.args.kwonlyargs}
                 if expr.args.vararg:
                     lam_shadow.add(expr.args.vararg.arg)
@@ -1033,17 +1170,27 @@ def _analyze_workspace(
                 visit_expr(expr.body, lam_shadow, enclosing_class)
                 return
 
+            if isinstance(expr, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
+                # Python 3 推導式首個 generator.iter 在外層作用域求值，而 generator.target 僅在後續 ifs、次級 generators 與主體運算式內生效。
+                comp_shadow = set(shadowed)
+                for idx, gen in enumerate(expr.generators):
+                    iter_shadow = shadowed if idx == 0 else comp_shadow
+                    visit_expr(gen.iter, iter_shadow, enclosing_class)
+                    _collect_assigned_names(gen.target, comp_shadow)
+                    for if_expr in gen.ifs:
+                        visit_expr(if_expr, comp_shadow, enclosing_class)
+                if isinstance(expr, ast.DictComp):
+                    visit_expr(expr.key, comp_shadow, enclosing_class)
+                    visit_expr(expr.value, comp_shadow, enclosing_class)
+                else:
+                    visit_expr(expr.elt, comp_shadow, enclosing_class)
+                return
+
             for child in ast.iter_child_nodes(expr):
                 if isinstance(child, ast.expr):
                     visit_expr(child, shadowed, enclosing_class)
                 elif isinstance(child, ast.keyword):
                     visit_expr(child.value, shadowed, enclosing_class)
-                elif isinstance(child, ast.comprehension):
-                    comp_shadow = set(shadowed)
-                    _collect_assigned_names(child.target, comp_shadow)
-                    visit_expr(child.iter, shadowed, enclosing_class)
-                    for if_expr in child.ifs:
-                        visit_expr(if_expr, comp_shadow, enclosing_class)
 
         try:
             visit_block(info.tree.body, set(), None)
@@ -1380,51 +1527,62 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     changed_files: set[str] = set()
-    if diff_path_entry is not None:
-        raw_diff_path, diff_base = diff_path_entry
-        dpath = Path(raw_diff_path)
-        if not dpath.is_absolute():
-            dpath = diff_base / dpath
-        if dpath.is_symlink():
-            rel_d = _display_rel(dpath, cwd)
-            _emit_report(
-                as_json=as_json,
-                ok=False,
-                checked_files=0,
-                skipped_symlinks=[rel_d],
-                violations=[
-                    ViolationRecord(
-                        rule="symlink-rejected",
-                        file=rel_d,
-                        line=1,
-                        column=1,
-                        message=f"Refusing to read symlinked diff file `{rel_d}`.",
-                        remediation=REMEDIATION_SYMLINK,
-                    )
-                ],
-            )
-            return 1
-        if not dpath.is_file():
+    try:
+        if diff_path_entry is not None:
+            raw_diff_path, diff_base = diff_path_entry
+            dpath = Path(raw_diff_path)
+            if not dpath.is_absolute():
+                dpath = diff_base / dpath
+            if dpath.is_symlink():
+                rel_d = _display_rel(dpath, cwd)
+                _emit_report(
+                    as_json=as_json,
+                    ok=False,
+                    checked_files=0,
+                    skipped_symlinks=[rel_d],
+                    violations=[
+                        ViolationRecord(
+                            rule="symlink-rejected",
+                            file=rel_d,
+                            line=1,
+                            column=1,
+                            message=f"Refusing to read symlinked diff file `{rel_d}`.",
+                            remediation=REMEDIATION_SYMLINK,
+                        )
+                    ],
+                )
+                return 1
+            if not dpath.is_file():
+                _emit_report(
+                    as_json=as_json,
+                    ok=False,
+                    checked_files=0,
+                    skipped_symlinks=[],
+                    violations=[],
+                    config_error=f"Diff file does not exist: {raw_diff_path}",
+                )
+                return 2
+            changed_files = _parse_changed_files_from_diff(dpath.read_text(encoding="utf-8", errors="replace"))
+        elif args.stdin_diff:
+            changed_files = _parse_changed_files_from_diff(sys.stdin.read())
+        elif require_review:
             _emit_report(
                 as_json=as_json,
                 ok=False,
                 checked_files=0,
                 skipped_symlinks=[],
                 violations=[],
-                config_error=f"Diff file does not exist: {raw_diff_path}",
+                config_error="`--require-caller-review-in-diff` requires `--diff <path>` or `--stdin-diff`.",
             )
             return 2
-        changed_files = _parse_changed_files_from_diff(dpath.read_text(encoding="utf-8", errors="replace"))
-    elif args.stdin_diff:
-        changed_files = _parse_changed_files_from_diff(sys.stdin.read())
-    elif require_review:
+    except ValueError as exc:
         _emit_report(
             as_json=as_json,
             ok=False,
             checked_files=0,
             skipped_symlinks=[],
             violations=[],
-            config_error="`--require-caller-review-in-diff` requires `--diff <path>` or `--stdin-diff`.",
+            config_error=str(exc),
         )
         return 2
 
@@ -1485,16 +1643,27 @@ def main(argv: list[str] | None = None) -> int:
         explicit_files.append((p, had_sym))
 
     verified_norm = {Path(v).as_posix() for v in verified_caller_strs}
-    checked_files, skipped_symlinks, violations, call_graph = _analyze_workspace(
-        scan_dirs=scan_dirs,
-        explicit_files=explicit_files,
-        display_base=cwd,
-        tracked_symbols=set(symbol_strs),
-        require_caller_review_in_diff=require_review,
-        changed_files=changed_files,
-        verified_callers=verified_norm,
-        check_decorated=check_decorated,
-    )
+    try:
+        checked_files, skipped_symlinks, violations, call_graph = _analyze_workspace(
+            scan_dirs=scan_dirs,
+            explicit_files=explicit_files,
+            display_base=cwd,
+            tracked_symbols=set(symbol_strs),
+            require_caller_review_in_diff=require_review,
+            changed_files=changed_files,
+            verified_callers=verified_norm,
+            check_decorated=check_decorated,
+        )
+    except ModuleNameCollisionError as exc:
+        _emit_report(
+            as_json=as_json,
+            ok=False,
+            checked_files=0,
+            skipped_symlinks=[],
+            violations=[],
+            config_error=str(exc),
+        )
+        return 2
 
     ok = len(violations) == 0
     _emit_report(

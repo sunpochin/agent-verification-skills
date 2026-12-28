@@ -39,12 +39,20 @@ function toPosixRelative(targetPath, baseDir) {
   return rel.split(path.sep).join('/');
 }
 
-// 逐層以 lstatSync 檢查自 baseDir 至 targetPath 的每一段是否包含符號連結，且確認不逃逸 baseDir 邊界。
+function isPathOutsideBase(relPath) {
+  return (
+    relPath === '..' ||
+    relPath.startsWith(`..${path.sep}`) ||
+    path.isAbsolute(relPath)
+  );
+}
+
+// 逐層以 lstatSync 檢查自 baseDir 至 targetPath 的每一段是否包含符號連結，且確認不逃逸 baseDir 邊界（同時放行如 `..data` 等合法前綴名稱）。
 function inspectBoundaryPath(targetPath, baseDir) {
   const resolvedBase = fs.realpathSync(baseDir);
   const absTarget = path.resolve(baseDir, targetPath);
   const relToAbsBase = path.relative(path.resolve(baseDir), absTarget);
-  if (relToAbsBase.startsWith('..') || path.isAbsolute(relToAbsBase)) {
+  if (isPathOutsideBase(relToAbsBase)) {
     return { kind: 'escaped', display: toPosixRelative(absTarget, baseDir), absPath: absTarget };
   }
 
@@ -71,7 +79,7 @@ function inspectBoundaryPath(targetPath, baseDir) {
   const finalStat = fs.lstatSync(absTarget);
   const realTarget = fs.realpathSync(absTarget);
   const realRel = path.relative(resolvedBase, realTarget);
-  if (realRel.startsWith('..') || path.isAbsolute(realRel)) {
+  if (isPathOutsideBase(realRel)) {
     return { kind: 'escaped', display: toPosixRelative(absTarget, baseDir), absPath: absTarget };
   }
   return {

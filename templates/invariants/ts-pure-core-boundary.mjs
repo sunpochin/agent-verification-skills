@@ -91,6 +91,7 @@ const ALLOWED_CONFIG_KEYS = new Set([
   "pureDirs",
   "pureFiles",
   "forbiddenImports",
+  "allowedImports",
   "forbiddenGlobals",
   "disallowParentEscape",
   "useDefaults",
@@ -105,6 +106,52 @@ const METHOD_MODIFIERS = new Set([
   "abstract",
   "override",
   "readonly",
+  "get",
+  "set",
+  "declare",
+]);
+
+const CONTROL_HEADER_KEYWORDS = new Set(["if", "while", "for", "with"]);
+const OBJECT_EXPR_PRECEDING_PUNCT = new Set([
+  "(",
+  "[",
+  ",",
+  "?",
+  "=",
+  "+",
+  "-",
+  "*",
+  "/",
+  "%",
+  "&&",
+  "||",
+  "??",
+  "==",
+  "===",
+  "!=",
+  "!==",
+  "<",
+  "<=",
+  ">=",
+  "&",
+  "|",
+  "^",
+  "~",
+  "!",
+]);
+const OBJECT_EXPR_PRECEDING_KEYWORDS = new Set([
+  "return",
+  "throw",
+  "case",
+  "typeof",
+  "void",
+  "delete",
+  "in",
+  "instanceof",
+  "new",
+  "await",
+  "yield",
+  "of",
 ]);
 
 const REGEX_PRECEDING_KEYWORDS = new Set([
@@ -136,27 +183,98 @@ const REMEDIATION_RELATIVE_ESCAPE =
   "Do not import parent/outer modules from inside `--pure-dir`: dependency arrows must point inward (outer shells import the pure core, never the reverse). Move shared pure types or helpers inside the pure directory.";
 
 const REMEDIATION_FORBIDDEN_GLOBAL =
-  "Remove ambient global I/O, dynamic code evaluation, or runtime state references from the pure core: pass pre-fetched responses, timestamps, or explicit configuration fields as function arguments instead of referencing `fetch`, `process`, `require`, `eval`, `Function`, `Bun`, `Deno`, or indexing `globalThis[...]`.";
+  "Remove ambient global I/O, dynamic code evaluation, or runtime state references from the pure core: pass pre-fetched responses, timestamps, or explicit configuration fields as function arguments instead of referencing `fetch`, `process`, `require`, `eval`, `Function`, `Bun`, `Deno`, or aliasing/destructuring/indexing `globalThis`.";
+
+const REMEDIATION_MALFORMED_ESCAPE =
+  "Replace malformed or non-identifier Unicode backslash escapes with valid UTF-8 TypeScript/ESM identifiers so static pure-boundary verification can tokenize every symbol unambiguously.";
 
 const REMEDIATION_SYMLINK =
   "Replace the symlink inside the pure boundary with a real tracked source file so boundary checks cannot be bypassed via filesystem indirection.";
 
-function readIdentCharWidth(source, idx, isStart) {
-  const code = source.charCodeAt(idx);
-  if (code < 128) {
-    const ok =
-      (code >= 97 && code <= 122) ||
-      (code >= 65 && code <= 90) ||
-      code === 95 ||
-      code === 36 ||
-      (!isStart && code >= 48 && code <= 57);
-    return ok ? 1 : 0;
+function isValidIdentSymbol(sym, isStart) {
+  if (sym.length === 1) {
+    const code = sym.charCodeAt(0);
+    if (code < 128) {
+      return (
+        (code >= 97 && code <= 122) ||
+        (code >= 65 && code <= 90) ||
+        code === 95 ||
+        code === 36 ||
+        (!isStart && code >= 48 && code <= 57)
+      );
+    }
   }
+  const re = isStart ? UNICODE_ID_START_RE : UNICODE_ID_PART_RE;
+  return re.test(sym);
+}
+
+function readIdentCharWidth(source, idx, isStart) {
   const cp = source.codePointAt(idx);
   if (cp === undefined) return 0;
   const sym = String.fromCodePoint(cp);
-  const re = isStart ? UNICODE_ID_START_RE : UNICODE_ID_PART_RE;
-  return re.test(sym) ? sym.length : 0;
+  return isValidIdentSymbol(sym, isStart) ? sym.length : 0;
+}
+
+/**
+ * 解碼 ECMAScript 識別字中的 `\uXXXX` 與 `\u{...}` Unicode 跳脫，
+ * 攔截 `\u0066etch`、`\u0070rocess`、`globalThis.\u0070rocess` 等詞法繞過；遇到損壞跳脫回傳 `ok: false` 以 fail-closed 舉報違規。
+ */
+function readIdentUnit(source, idx, isStart) {
+  if (source[idx] !== "\\") {
+    const cp = source.codePointAt(idx);
+    if (cp === undefined) return null;
+    const sym = String.fromCodePoint(cp);
+    return isValidIdentSymbol(sym, isStart)
+      ? { ok: true, char: sym, width: sym.length, escaped: false }
+      : null;
+  }
+
+  const n = source.length;
+  if (source[idx + 1] !== "u") {
+    const step = idx + 1 < n && source[idx + 1] !== "\n" && source[idx + 1] !== "\r" ? 2 : 1;
+    return { ok: false, width: step };
+  }
+
+  if (source[idx + 2] === "{") {
+    let k = idx + 3;
+    while (k < n && source[k] !== "}" && source[k] !== "\n" && source[k] !== "\r") {
+      k += 1;
+    }
+    if (k >= n || source[k] !== "}") {
+      return { ok: false, width: Math.max(3, k - idx) };
+    }
+    const hex = source.slice(idx + 3, k);
+    if (!/^[0-9a-fA-F]+$/.test(hex)) {
+      return { ok: false, width: k + 1 - idx };
+    }
+    const cp = Number.parseInt(hex, 16);
+    if (cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+      return { ok: false, width: k + 1 - idx };
+    }
+    const sym = String.fromCodePoint(cp);
+    if (!isValidIdentSymbol(sym, isStart)) {
+      return { ok: false, width: k + 1 - idx };
+    }
+    return { ok: true, char: sym, width: k + 1 - idx, escaped: true };
+  }
+
+  let end = idx + 2;
+  while (end < Math.min(n, idx + 6) && source[end] !== "\n" && source[end] !== "\r") {
+    end += 1;
+  }
+  const hex = source.slice(idx + 2, end);
+  if (hex.length !== 4 || !/^[0-9a-fA-F]{4}$/.test(hex)) {
+    return { ok: false, width: Math.max(2, end - idx) };
+  }
+  const cp = Number.parseInt(hex, 16);
+  if (cp >= 0xd800 && cp <= 0xdfff) {
+    return { ok: false, width: 6 };
+  }
+  const sym = String.fromCodePoint(cp);
+  if (!isValidIdentSymbol(sym, isStart)) {
+    return { ok: false, width: 6 };
+  }
+  return { ok: true, char: sym, width: 6, escaped: true };
 }
 
 function canEndExpression(tokens, idx) {
@@ -170,7 +288,11 @@ function canEndExpression(tokens, idx) {
   ) {
     return true;
   }
-  if (tok.type === "punct") return EXPR_END_PUNCT.has(tok.value);
+  if (tok.type === "punct") {
+    if (tok.value === ")" && tok.closesControlHeader) return false;
+    if (tok.value === "}" && tok.closesNonExprBlock) return false;
+    return EXPR_END_PUNCT.has(tok.value);
+  }
   if (tok.type === "ident") {
     const prev = tokens[idx - 1];
     if (
@@ -182,6 +304,18 @@ function canEndExpression(tokens, idx) {
     return !REGEX_PRECEDING_KEYWORDS.has(tok.value);
   }
   return false;
+}
+
+function canPrecedeRegex(tokens, prevIdx) {
+  const prev = tokens[prevIdx];
+  if (!prev) return true;
+  if (prev.type === "punct" && prev.value === ")" && prev.closesControlHeader) {
+    return true;
+  }
+  if (prev.type === "punct" && prev.value === "}" && prev.closesNonExprBlock) {
+    return true;
+  }
+  return !canEndExpression(tokens, prevIdx);
 }
 
 function scanRegexEnd(source, slashIdx) {
@@ -300,14 +434,265 @@ export function decodeJsStringLiteral(raw) {
   return out;
 }
 
+function isModuleSpecifierBraceAt(tokens, prevIdx) {
+  const isUnescapedKw = (idx, kw) => {
+    const t = tokens[idx];
+    const before = tokens[idx - 1];
+    return (
+      t?.type === "ident" &&
+      !t.escaped &&
+      t.value === kw &&
+      before?.value !== "." &&
+      before?.value !== "?."
+    );
+  };
+  if (isUnescapedKw(prevIdx, "import") || isUnescapedKw(prevIdx, "export")) {
+    return true;
+  }
+  if (
+    tokens[prevIdx]?.type === "ident" &&
+    !tokens[prevIdx].escaped &&
+    tokens[prevIdx].value === "type" &&
+    (isUnescapedKw(prevIdx - 1, "import") || isUnescapedKw(prevIdx - 1, "export"))
+  ) {
+    return true;
+  }
+  if (
+    tokens[prevIdx]?.type === "punct" &&
+    tokens[prevIdx].value === "," &&
+    tokens[prevIdx - 1]?.type === "ident" &&
+    isUnescapedKw(prevIdx - 2, "import")
+  ) {
+    return true;
+  }
+  if (
+    tokens[prevIdx]?.type === "ident" &&
+    !tokens[prevIdx].escaped &&
+    tokens[prevIdx].value === "type" &&
+    tokens[prevIdx - 1]?.type === "punct" &&
+    tokens[prevIdx - 1].value === "," &&
+    tokens[prevIdx - 2]?.type === "ident" &&
+    isUnescapedKw(prevIdx - 3, "import")
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isClassHeaderBeforeBrace(tokens, prevIdx) {
+  let depthParen = 0;
+  let depthBracket = 0;
+  let depthAngle = 0;
+  for (let k = prevIdx; k >= 0; k -= 1) {
+    const t = tokens[k];
+    if (t.type === "punct") {
+      if (t.value === ")") depthParen += 1;
+      else if (t.value === "(") {
+        if (depthParen === 0) return false;
+        depthParen -= 1;
+      } else if (t.value === "]") depthBracket += 1;
+      else if (t.value === "[") {
+        if (depthBracket === 0) return false;
+        depthBracket -= 1;
+      } else if (t.value === ">") depthAngle += 1;
+      else if (t.value === "<") {
+        if (depthAngle > 0) depthAngle -= 1;
+      } else if (
+        depthParen === 0 &&
+        depthBracket === 0 &&
+        depthAngle === 0 &&
+        (t.value === ";" || t.value === "{" || t.value === "}")
+      ) {
+        return false;
+      }
+      continue;
+    }
+    if (
+      depthParen === 0 &&
+      depthBracket === 0 &&
+      depthAngle === 0 &&
+      t.type === "ident" &&
+      !t.escaped
+    ) {
+      if (
+        t.value === "class" &&
+        tokens[k - 1]?.value !== "." &&
+        tokens[k - 1]?.value !== "?."
+      ) {
+        return true;
+      }
+      if (
+        t.value === "function" ||
+        t.value === "interface" ||
+        t.value === "enum" ||
+        t.value === "const" ||
+        t.value === "let" ||
+        t.value === "var" ||
+        t.value === "return"
+      ) {
+        return false;
+      }
+    }
+  }
+  return false;
+}
+
+function isTypeAliasEqualsBeforeBrace(tokens, prevIdx) {
+  if (tokens[prevIdx]?.type !== "punct" || tokens[prevIdx].value !== "=") {
+    return false;
+  }
+  let k = prevIdx - 1;
+  if (tokens[k]?.type === "punct" && tokens[k].value === ">") {
+    let depth = 1;
+    k -= 1;
+    while (k >= 0 && depth > 0) {
+      if (tokens[k].type === "punct" && tokens[k].value === ">") depth += 1;
+      else if (tokens[k].type === "punct" && tokens[k].value === "<") depth -= 1;
+      k -= 1;
+    }
+  }
+  const nameTok = tokens[k];
+  const typeKw = tokens[k - 1];
+  return (
+    nameTok?.type === "ident" &&
+    typeKw?.type === "ident" &&
+    !typeKw.escaped &&
+    typeKw.value === "type" &&
+    nameTok.line === typeKw.line &&
+    tokens[k - 2]?.value !== "." &&
+    tokens[k - 2]?.value !== "?."
+  );
+}
+
+function classifyOpenBrace(tokens, enclosingBraceKind, isTernaryColon) {
+  const prevIdx = tokens.length - 1;
+  const prev = tokens[prevIdx];
+  if (!prev) return "statement_block";
+
+  if (enclosingBraceKind === "type_body") return "type_body";
+  if (isModuleSpecifierBraceAt(tokens, prevIdx)) return "module_specifiers";
+  if (isTypeAliasEqualsBeforeBrace(tokens, prevIdx)) return "type_body";
+  if (isClassHeaderBeforeBrace(tokens, prevIdx)) return "class_body";
+
+  const beforePrev = tokens[prevIdx - 1];
+  const prevIsKeyword =
+    prev.type === "ident" &&
+    !prev.escaped &&
+    beforePrev?.value !== "." &&
+    beforePrev?.value !== "?.";
+
+  if (
+    prevIsKeyword &&
+    (prev.value === "as" || prev.value === "satisfies" || prev.value === "extends")
+  ) {
+    return "type_body";
+  }
+
+  if (
+    prev.type === "punct" &&
+    prev.value === "<" &&
+    (beforePrev?.type === "ident" || beforePrev?.value === ">")
+  ) {
+    return "type_body";
+  }
+
+  if (prev.type === "punct" && prev.value === ":") {
+    if (enclosingBraceKind === "object_literal" || isTernaryColon) {
+      return "object_literal";
+    }
+    if (beforePrev?.type === "ident" && !beforePrev.escaped && beforePrev.value === "default") {
+      return "statement_block";
+    }
+    for (let k = prevIdx - 1; k >= 0; k -= 1) {
+      const t = tokens[k];
+      if (t.type === "punct" && (t.value === ";" || t.value === "{" || t.value === "}")) {
+        break;
+      }
+      if (t.type === "ident" && !t.escaped && t.value === "case") {
+        return "statement_block";
+      }
+    }
+    if (
+      beforePrev?.type === "ident" &&
+      (enclosingBraceKind === null || enclosingBraceKind === "statement_block")
+    ) {
+      const beforeLabel = tokens[prevIdx - 2];
+      if (
+        !beforeLabel ||
+        (beforeLabel.type === "punct" &&
+          (beforeLabel.value === ";" ||
+            beforeLabel.value === "{" ||
+            beforeLabel.value === "}"))
+      ) {
+        return "statement_block";
+      }
+    }
+    return "type_body";
+  }
+
+  if (prev.type === "tpl_head") return "object_literal";
+  if (prev.type === "punct" && OBJECT_EXPR_PRECEDING_PUNCT.has(prev.value)) {
+    return "object_literal";
+  }
+  if (prevIsKeyword && OBJECT_EXPR_PRECEDING_KEYWORDS.has(prev.value)) {
+    return "object_literal";
+  }
+  if (
+    prevIsKeyword &&
+    prev.value === "default" &&
+    beforePrev?.type === "ident" &&
+    !beforePrev.escaped &&
+    beforePrev.value === "export"
+  ) {
+    return "object_literal";
+  }
+  return "statement_block";
+}
+
 export function tokenizeModule(source) {
   const tokens = [];
   const templateBraceDepths = [];
+  const parenStack = [];
+  const bracketGroupStack = [];
+  const braceKindStack = [];
   const n = source.length;
   let i = 0;
   let line = 1;
   let col = 1;
   let braceDepth = 0;
+
+  let groupSeq = 0;
+  let rootTernaryCount = 0;
+  const currentGroupTop = () => {
+    const pTop = parenStack[parenStack.length - 1];
+    const bTop = bracketGroupStack[bracketGroupStack.length - 1];
+    const cTop = braceKindStack[braceKindStack.length - 1];
+    let best = null;
+    for (const cand of [pTop, bTop, cTop]) {
+      if (cand && (!best || cand.seq > best.seq)) best = cand;
+    }
+    return best;
+  };
+  const incTernary = () => {
+    const g = currentGroupTop();
+    if (g) g.ternaryCount += 1;
+    else rootTernaryCount += 1;
+  };
+  const consumeTernary = () => {
+    const g = currentGroupTop();
+    if (g) {
+      if (g.ternaryCount > 0) {
+        g.ternaryCount -= 1;
+        return true;
+      }
+      return false;
+    }
+    if (rootTernaryCount > 0) {
+      rootTernaryCount -= 1;
+      return true;
+    }
+    return false;
+  };
 
   const advanceUnits = (units) => {
     const end = Math.min(n, i + units);
@@ -346,6 +731,7 @@ export function tokenizeModule(source) {
             startType === "tpl_start" ? decodeJsStringLiteral(raw) : null,
           line: startLine,
           column: startCol,
+          endLine: line,
         });
         return;
       }
@@ -358,6 +744,7 @@ export function tokenizeModule(source) {
           literalValue: null,
           line: startLine,
           column: startCol,
+          endLine: line,
         });
         return;
       }
@@ -369,6 +756,7 @@ export function tokenizeModule(source) {
       literalValue: null,
       line: startLine,
       column: startCol,
+      endLine: line,
     });
   };
 
@@ -415,6 +803,7 @@ export function tokenizeModule(source) {
         literalValue: decodeJsStringLiteral(raw),
         line: startLine,
         column: startCol,
+        endLine: line,
       });
       continue;
     }
@@ -432,7 +821,7 @@ export function tokenizeModule(source) {
       continue;
     }
     if (ch === "/") {
-      if (!canEndExpression(tokens, tokens.length - 1)) {
+      if (canPrecedeRegex(tokens, tokens.length - 1)) {
         const regexEnd = scanRegexEnd(source, i);
         if (regexEnd !== -1) {
           const startLine = line;
@@ -444,6 +833,7 @@ export function tokenizeModule(source) {
             value: raw,
             line: startLine,
             column: startCol,
+            endLine: line,
           });
           continue;
         }
@@ -471,25 +861,62 @@ export function tokenizeModule(source) {
         value: source.slice(startIdx, i),
         line: startLine,
         column: startCol,
+        endLine: line,
       });
       continue;
     }
-    const startWidth = readIdentCharWidth(source, i, true);
-    if (startWidth > 0) {
+
+    const identStart = readIdentUnit(source, i, true);
+    if (identStart !== null) {
       const startLine = line;
       const startCol = col;
+      if (!identStart.ok) {
+        const rawBad = source.slice(i, i + identStart.width);
+        advanceUnits(identStart.width);
+        tokens.push({
+          type: "malformed_escape",
+          value: rawBad,
+          line: startLine,
+          column: startCol,
+          endLine: line,
+        });
+        continue;
+      }
+
+      let decoded = identStart.char;
+      let hasEscape = identStart.escaped;
+      let malformed = false;
       const startIdx = i;
-      advanceUnits(startWidth);
+      advanceUnits(identStart.width);
       while (i < n) {
-        const partWidth = readIdentCharWidth(source, i, false);
-        if (partWidth === 0) break;
-        advanceUnits(partWidth);
+        const part = readIdentUnit(source, i, false);
+        if (part === null) break;
+        if (!part.ok) {
+          advanceUnits(part.width);
+          malformed = true;
+          break;
+        }
+        decoded += part.char;
+        if (part.escaped) hasEscape = true;
+        advanceUnits(part.width);
+      }
+      if (malformed) {
+        tokens.push({
+          type: "malformed_escape",
+          value: source.slice(startIdx, i),
+          line: startLine,
+          column: startCol,
+          endLine: line,
+        });
+        continue;
       }
       tokens.push({
         type: "ident",
-        value: source.slice(startIdx, i),
+        value: decoded,
+        escaped: hasEscape,
         line: startLine,
         column: startCol,
+        endLine: line,
       });
       continue;
     }
@@ -497,24 +924,171 @@ export function tokenizeModule(source) {
     const startLine = line;
     const startCol = col;
     const two = source.slice(i, i + 2);
-    if (two === "?." || two === "=>" || two === "++" || two === "--") {
+    const three = source.slice(i, i + 3);
+    if (three === "..." || three === "===" || three === "!==") {
+      advanceUnits(3);
+      tokens.push({
+        type: "punct",
+        value: three,
+        line: startLine,
+        column: startCol,
+        endLine: line,
+      });
+      continue;
+    }
+    if (
+      two === "?." ||
+      two === "=>" ||
+      two === "++" ||
+      two === "--" ||
+      two === "==" ||
+      two === "!=" ||
+      two === "<=" ||
+      two === ">=" ||
+      two === "&&" ||
+      two === "||" ||
+      two === "??"
+    ) {
       advanceUnits(2);
       tokens.push({
         type: "punct",
         value: two,
         line: startLine,
         column: startCol,
+        endLine: line,
       });
       continue;
     }
-    if (ch === "{") braceDepth += 1;
-    else if (ch === "}" && braceDepth > 0) braceDepth -= 1;
+
+    const prevTok = tokens[tokens.length - 1];
+    const prevPrevTok = tokens[tokens.length - 2];
+    let lastColonWasTernary = false;
+    if (ch === "?") {
+      let look = i + 1;
+      while (look < n && (source[look] === " " || source[look] === "\t")) look += 1;
+      if (source[look] !== ":") {
+        incTernary();
+      }
+    } else if (ch === ":") {
+      lastColonWasTernary = consumeTernary();
+    }
+
+    if (ch === "(") {
+      const prevIsControlKw =
+        prevTok?.type === "ident" &&
+        !prevTok.escaped &&
+        prevPrevTok?.value !== "." &&
+        prevPrevTok?.value !== "?." &&
+        (CONTROL_HEADER_KEYWORDS.has(prevTok.value) ||
+          (prevTok.value === "await" &&
+            prevPrevTok?.type === "ident" &&
+            !prevPrevTok.escaped &&
+            prevPrevTok.value === "for" &&
+            tokens[tokens.length - 3]?.value !== "." &&
+            tokens[tokens.length - 3]?.value !== "?."));
+      groupSeq += 1;
+      parenStack.push({
+        isControlHeader: prevIsControlKw,
+        ternaryCount: 0,
+        seq: groupSeq,
+      });
+      advanceUnits(1);
+      tokens.push({
+        type: "punct",
+        value: "(",
+        line: startLine,
+        column: startCol,
+        endLine: line,
+      });
+      continue;
+    }
+
+    if (ch === ")") {
+      const poppedParen = parenStack.pop();
+      advanceUnits(1);
+      tokens.push({
+        type: "punct",
+        value: ")",
+        closesControlHeader: poppedParen?.isControlHeader === true,
+        line: startLine,
+        column: startCol,
+        endLine: line,
+      });
+      continue;
+    }
+
+    if (ch === "[") {
+      groupSeq += 1;
+      bracketGroupStack.push({ ternaryCount: 0, seq: groupSeq });
+      advanceUnits(1);
+      tokens.push({
+        type: "punct",
+        value: "[",
+        line: startLine,
+        column: startCol,
+        endLine: line,
+      });
+      continue;
+    }
+
+    if (ch === "]") {
+      bracketGroupStack.pop();
+      advanceUnits(1);
+      tokens.push({
+        type: "punct",
+        value: "]",
+        line: startLine,
+        column: startCol,
+        endLine: line,
+      });
+      continue;
+    }
+
+    if (ch === "{") {
+      const enclosingKind =
+        braceKindStack.length > 0
+          ? braceKindStack[braceKindStack.length - 1].kind
+          : null;
+      const braceKind = classifyOpenBrace(tokens, enclosingKind, lastColonWasTernary);
+      braceDepth += 1;
+      groupSeq += 1;
+      braceKindStack.push({ kind: braceKind, ternaryCount: 0, seq: groupSeq });
+      advanceUnits(1);
+      tokens.push({
+        type: "punct",
+        value: "{",
+        braceKind,
+        line: startLine,
+        column: startCol,
+        endLine: line,
+      });
+      continue;
+    }
+
+    if (ch === "}") {
+      if (braceDepth > 0) braceDepth -= 1;
+      const poppedBrace = braceKindStack.pop();
+      const closesNonExprBlock =
+        poppedBrace !== undefined && poppedBrace.kind !== "object_literal";
+      advanceUnits(1);
+      tokens.push({
+        type: "punct",
+        value: "}",
+        closesNonExprBlock,
+        line: startLine,
+        column: startCol,
+        endLine: line,
+      });
+      continue;
+    }
+
     advanceUnits(1);
     tokens.push({
       type: "punct",
       value: ch,
       line: startLine,
       column: startCol,
+      endLine: line,
     });
   }
 
@@ -553,12 +1127,36 @@ function stripKnownSourceExt(p) {
   return SOURCE_EXTENSIONS.has(ext) ? p.slice(0, -ext.length) : p;
 }
 
+function matchesAllowedImport(trimmedSpec, allowedPatterns) {
+  const slashSpec = trimmedSpec.replace(/\\/g, "/");
+  for (const rawAllow of allowedPatterns) {
+    const allow = rawAllow.trim().replace(/\\/g, "/");
+    if (!allow) continue;
+    if (slashSpec === allow || slashSpec.startsWith(`${allow}/`)) {
+      return true;
+    }
+    if (
+      allow.endsWith(":") &&
+      slashSpec.toLowerCase().startsWith(allow.toLowerCase())
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function matchesForbiddenImport(
   specifier,
   forbiddenPatterns,
-  { filePath = null, boundaryRoot = null } = {}
+  { allowedPatterns = [], filePath = null, boundaryRoot = null } = {}
 ) {
-  const slashSpec = specifier.replace(/\\/g, "/");
+  // WHATWG URL 解析會先剝除前後 C0 控制字元與空白（如 `" data:text/javascript,..."`），必須以剝除後字串檢查 URL scheme。
+  const urlTrimmed = specifier.replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/g, "");
+  if (matchesAllowedImport(urlTrimmed, allowedPatterns)) {
+    return null;
+  }
+
+  const slashSpec = urlTrimmed.replace(/\\/g, "/");
   const normalizedSpec = slashSpec.startsWith(".")
     ? path.posix.normalize(slashSpec)
     : slashSpec;
@@ -623,6 +1221,15 @@ function matchesForbiddenImport(
       return rawPattern;
     }
   }
+
+  // 預設拒絕所有非 `node:` 的 URI scheme 模組路徑（如 `data:`、`file:`、`http:`、`https:`、`blob:`、`bun:`，含大小寫與前導空白變體）。
+  const schemeMatch = urlTrimmed.match(/^([A-Za-z][A-Za-z0-9+.-]*):/);
+  if (schemeMatch) {
+    const scheme = schemeMatch[1].toLowerCase();
+    if (scheme !== "node" || !specifier.startsWith("node:")) {
+      return `${scheme}:`;
+    }
+  }
   return null;
 }
 
@@ -637,21 +1244,36 @@ function escapesPureBoundary(filePath, specifier, boundaryRoot) {
   return isPathOutsideRoot(resolvedRoot, resolvedTarget);
 }
 
+function isGlobalReceiverChain(tokens, receiverIdx) {
+  let cur = receiverIdx;
+  while (cur >= 0) {
+    const tok = tokens[cur];
+    if (tok?.type !== "ident" || !GLOBAL_RECEIVERS.has(tok.value)) {
+      return false;
+    }
+    const before = tokens[cur - 1];
+    if (
+      before?.type === "punct" &&
+      (before.value === "." || before.value === "?.")
+    ) {
+      cur -= 2;
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
 function isAmbientGlobalReference(tokens, idx) {
   const prev = tokens[idx - 1];
-  const prevPrev = tokens[idx - 2];
   const next = tokens[idx + 1];
 
   if (prev?.type === "punct" && (prev.value === "." || prev.value === "?.")) {
-    return (
-      prevPrev?.type === "ident" &&
-      GLOBAL_RECEIVERS.has(prevPrev.value) &&
-      tokens[idx - 3]?.value !== "." &&
-      tokens[idx - 3]?.value !== "?."
-    );
+    return isGlobalReceiverChain(tokens, idx - 2);
   }
   if (
     prev?.type === "ident" &&
+    !prev.escaped &&
     (prev.value === "function" ||
       prev.value === "const" ||
       prev.value === "let" ||
@@ -771,37 +1393,152 @@ function matchesDottedSegments(tokens, startIdx, segments) {
   return cursor;
 }
 
+function canPrecedeInterfaceDeclaration(tokens, ifaceIdx, enclosingBraceKind) {
+  if (
+    enclosingBraceKind === "object_literal" ||
+    enclosingBraceKind === "class_body" ||
+    enclosingBraceKind === "module_specifiers"
+  ) {
+    return false;
+  }
+  const tok = tokens[ifaceIdx];
+  const prev = tokens[ifaceIdx - 1];
+  if (!prev) return true;
+  if (
+    prev.type === "punct" &&
+    (prev.value === ";" || prev.value === "{" || prev.value === "}")
+  ) {
+    return true;
+  }
+  if (
+    prev.type === "ident" &&
+    !prev.escaped &&
+    (prev.value === "export" || prev.value === "declare")
+  ) {
+    return canPrecedeInterfaceDeclaration(tokens, ifaceIdx - 1, enclosingBraceKind);
+  }
+  // ASI 換行語句邊界（前一行必須已結束完整語句，不可為 `.`、`=`、`(` 等未完運算子）。
+  if (prev.endLine < tok.line) {
+    if (
+      prev.type === "punct" &&
+      (prev.value === "." ||
+        prev.value === "?." ||
+        OBJECT_EXPR_PRECEDING_PUNCT.has(prev.value) ||
+        prev.value === ":")
+    ) {
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
+
 /**
- * 建立位於 `interface Name { ... }`、`import type { ... }` 或 `export type { ... }` 內部的 token 索引集合，
+ * 驗證 `interface` 後方是否為合法的 TypeScript 介面宣告標頭 `interface <Ident>[<...>][extends ...] {`，
+ * 若成功則回傳介面本體 `{` 的索引，否則回傳 -1（阻擋 `{ interface: ... }` 與 `class C { interface = ... }` 誤吞執行期程式碼）。
+ */
+function findInterfaceBodyOpenBrace(tokens, ifaceIdx) {
+  const ifaceTok = tokens[ifaceIdx];
+  const nameTok = tokens[ifaceIdx + 1];
+  if (
+    nameTok?.type !== "ident" ||
+    nameTok.line !== ifaceTok.line ||
+    nameTok.value === "in" ||
+    nameTok.value === "instanceof"
+  ) {
+    return -1;
+  }
+
+  let angleDepth = 0;
+  let bracketDepth = 0;
+  let sawExtends = false;
+  for (let k = ifaceIdx + 2; k < tokens.length; k += 1) {
+    const cur = tokens[k];
+    if (cur.type === "punct") {
+      if (cur.value === "<") {
+        angleDepth += 1;
+        continue;
+      }
+      if (cur.value === ">") {
+        if (angleDepth === 0) return -1;
+        angleDepth -= 1;
+        continue;
+      }
+      if (angleDepth > 0) continue;
+
+      if (cur.value === "[") {
+        if (!sawExtends) return -1;
+        bracketDepth += 1;
+        continue;
+      }
+      if (cur.value === "]") {
+        if (bracketDepth === 0) return -1;
+        bracketDepth -= 1;
+        continue;
+      }
+      if (bracketDepth > 0) continue;
+
+      if (cur.value === "{") {
+        return k;
+      }
+      if (sawExtends && (cur.value === "." || cur.value === ",")) {
+        continue;
+      }
+      return -1;
+    }
+
+    if (angleDepth > 0 || bracketDepth > 0) continue;
+    if (cur.type === "ident") {
+      if (!cur.escaped && cur.value === "extends") {
+        if (sawExtends) return -1;
+        sawExtends = true;
+        continue;
+      }
+      if (sawExtends) continue;
+    }
+    return -1;
+  }
+  return -1;
+}
+
+/**
+ * 建立位於 `interface Name { ... }`、`import ... from "..."` 或 `export ... from "..."` 內部的 token 索引集合，
  * 避免純型別介面欄位（如 `interface Port { process: string }`）被誤判為讀取執行期全域變數。
  */
 function computeTypeOnlyTokenIndices(tokens) {
   const typeOnly = new Set();
+  const braceStack = [];
 
   for (let i = 0; i < tokens.length; i += 1) {
     const tok = tokens[i];
     const prev = tokens[i - 1];
 
-    // `interface Foo ... { ... }`
+    if (tok.type === "punct" && tok.value === "{") {
+      braceStack.push(tok.braceKind ?? "statement_block");
+      continue;
+    }
+    if (tok.type === "punct" && tok.value === "}") {
+      if (braceStack.length > 0) braceStack.pop();
+      continue;
+    }
+
+    const enclosingBraceKind =
+      braceStack.length > 0 ? braceStack[braceStack.length - 1] : null;
+
+    // `interface Foo ... { ... }`（僅限語句／export／declare 位置且緊接合法介面名稱與標頭）
     if (
       tok.type === "ident" &&
+      !tok.escaped &&
       tok.value === "interface" &&
-      prev?.value !== "." &&
-      prev?.value !== "?."
+      canPrecedeInterfaceDeclaration(tokens, i, enclosingBraceKind)
     ) {
-      let k = i + 1;
-      while (
-        k < tokens.length &&
-        !(tokens[k].type === "punct" && tokens[k].value === "{") &&
-        !(tokens[k].type === "punct" && tokens[k].value === ";")
-      ) {
-        typeOnly.add(k);
-        k += 1;
-      }
-      if (tokens[k]?.type === "punct" && tokens[k].value === "{") {
+      const openBraceIdx = findInterfaceBodyOpenBrace(tokens, i);
+      if (openBraceIdx !== -1) {
+        for (let h = i + 1; h <= openBraceIdx; h += 1) {
+          typeOnly.add(h);
+        }
         let depth = 1;
-        typeOnly.add(k);
-        k += 1;
+        let k = openBraceIdx + 1;
         while (k < tokens.length && depth > 0) {
           if (tokens[k].type === "punct" && tokens[k].value === "{") depth += 1;
           else if (tokens[k].type === "punct" && tokens[k].value === "}") {
@@ -816,6 +1553,7 @@ function computeTypeOnlyTokenIndices(tokens) {
     // `import ... from "..."` 或 `export ... from "..."` 的匯入／轉出子句標頭（避免 `import { fetch } from "./pure.js"` 被誤判為全域 `fetch`，但保留無 `from` 的 `export { fetch };` 檢查）
     if (
       tok.type === "ident" &&
+      !tok.escaped &&
       (tok.value === "import" || tok.value === "export") &&
       prev?.value !== "." &&
       prev?.value !== "?." &&
@@ -868,6 +1606,7 @@ export function scanPureBoundarySource(
   filePath,
   {
     forbiddenImports = DEFAULT_FORBIDDEN_IMPORTS,
+    allowedImports = [],
     forbiddenGlobals = DEFAULT_FORBIDDEN_GLOBALS,
     boundaryRoot = null,
     disallowParentEscape = false,
@@ -912,6 +1651,7 @@ export function scanPureBoundarySource(
     }
 
     const matchedRule = matchesForbiddenImport(specifier, forbiddenImports, {
+      allowedPatterns: allowedImports,
       filePath,
       boundaryRoot,
     });
@@ -934,27 +1674,56 @@ export function scanPureBoundarySource(
     const prevPrev = tokens[i - 2];
     const next = tokens[i + 1];
 
-    // 0. 阻擋 `globalThis[...]`、`global?.[...]` 等計算屬性反射繞過。
+    if (tok.type === "malformed_escape") {
+      violations.push({
+        rule: "malformed-identifier-escape",
+        file: filePath,
+        line: tok.line,
+        column: tok.column,
+        snippet: snippetAt(tok.line),
+        message: `Malformed Unicode escape sequence \`${tok.value}\` in pure module token stream.`,
+        remediation: REMEDIATION_MALFORMED_ESCAPE,
+      });
+      continue;
+    }
+
+    // 0. 阻擋 `globalThis[...]` 計算屬性反射，以及 `const { fetch: f } = globalThis` / `const g = globalThis` 等全域物件解構與別名繞過；
+    // 僅在直接靜態點號存取（如 `globalThis.Math` 或 `globalThis.fetch`）時交由後方屬性 token 判定。
     if (
       tok.type === "ident" &&
       GLOBAL_RECEIVERS.has(tok.value) &&
-      prev?.value !== "." &&
-      prev?.value !== "?."
+      !typeOnlyIndices.has(i) &&
+      isAmbientGlobalReference(tokens, i)
     ) {
-      const bracketAfterGlobal =
-        (next?.type === "punct" && next.value === "[") ||
-        (next?.type === "punct" &&
-          next.value === "?." &&
-          tokens[i + 2]?.type === "punct" &&
-          tokens[i + 2].value === "[");
-      if (bracketAfterGlobal) {
+      const callParenIdx = findCallParenIndex(tokens, i);
+      if (
+        callParenIdx !== -1 &&
+        isMethodSignatureOrDefinition(tokens, i, callParenIdx)
+      ) {
+        continue;
+      }
+
+      const isDirectStaticPropAccess =
+        next?.type === "punct" &&
+        (next.value === "." || next.value === "?.") &&
+        tokens[i + 2]?.type === "ident";
+
+      if (!isDirectStaticPropAccess) {
+        const bracketAfterGlobal =
+          (next?.type === "punct" && next.value === "[") ||
+          (next?.type === "punct" &&
+            next.value === "?." &&
+            tokens[i + 2]?.type === "punct" &&
+            tokens[i + 2].value === "[");
         violations.push({
           rule: "forbidden-global",
           file: filePath,
           line: tok.line,
           column: tok.column,
           snippet: snippetAt(tok.line),
-          message: `Computed bracket access on global object \`${tok.value}[...]\` cannot be statically verified pure.`,
+          message: bracketAfterGlobal
+            ? `Computed bracket access on global object \`${tok.value}[...]\` cannot be statically verified pure.`
+            : `Aliasing, destructuring, or passing global object \`${tok.value}\` as a value cannot be statically verified pure.`,
           remediation: REMEDIATION_FORBIDDEN_GLOBAL,
         });
         continue;
@@ -1261,6 +2030,7 @@ function parseArgs(argv) {
     pureDirs: [],
     pureFiles: [],
     forbiddenImports: [],
+    allowedImports: [],
     forbiddenGlobals: [],
     noDefaults: false,
     disallowParentEscape: false,
@@ -1300,6 +2070,13 @@ function parseArgs(argv) {
       opts.forbiddenImports.push(
         ...splitListArg(arg.slice("--forbidden-imports=".length))
       );
+    } else if (arg === "--allowed-imports") {
+      opts.allowedImports.push(...splitListArg(readVal(i, arg)));
+      i += 1;
+    } else if (arg.startsWith("--allowed-imports=")) {
+      opts.allowedImports.push(
+        ...splitListArg(arg.slice("--allowed-imports=".length))
+      );
     } else if (arg === "--forbidden-globals") {
       opts.forbiddenGlobals.push(...splitListArg(readVal(i, arg)));
       i += 1;
@@ -1338,6 +2115,7 @@ function loadConfig(opts) {
   const pureDirs = [...opts.pureDirs];
   const pureFiles = [...opts.pureFiles];
   const extraImports = [...opts.forbiddenImports];
+  const allowedImports = [...opts.allowedImports];
   const extraGlobals = [...opts.forbiddenGlobals];
 
   if (opts.configPath) {
@@ -1379,6 +2157,10 @@ function loadConfig(opts) {
       assertStringArray(raw.forbiddenImports, "forbiddenImports");
       extraImports.push(...raw.forbiddenImports);
     }
+    if (raw.allowedImports !== undefined) {
+      assertStringArray(raw.allowedImports, "allowedImports");
+      allowedImports.push(...raw.allowedImports);
+    }
     if (raw.forbiddenGlobals !== undefined) {
       assertStringArray(raw.forbiddenGlobals, "forbiddenGlobals");
       extraGlobals.push(...raw.forbiddenGlobals);
@@ -1389,6 +2171,7 @@ function loadConfig(opts) {
     pureDirs,
     pureFiles,
     disallowParentEscape,
+    allowedImports,
     forbiddenImports: [
       ...(useDefaults ? DEFAULT_FORBIDDEN_IMPORTS : []),
       ...extraImports,
@@ -1431,6 +2214,7 @@ function printHelp() {
       "  --pure-dir <dirs>            Comma-separated or repeatable pure directories",
       "  --pure-files <files>         Comma-separated or repeatable pure file paths",
       "  --forbidden-imports <list>   Additional forbidden module specifiers or prefixes",
+      "  --allowed-imports <list>     Explicitly allowed module specifiers or scheme prefixes",
       "  --forbidden-globals <list>   Additional forbidden globals (e.g. fetch, process, Date.now()",
       "  --disallow-parent-escape     Reject relative imports escaping --pure-dir",
       "  --no-defaults                Use only explicitly configured import/global rules",
@@ -1484,6 +2268,7 @@ function main() {
       violations.push(
         ...scanPureBoundarySource(source, entry.file, {
           forbiddenImports: cfg.forbiddenImports,
+          allowedImports: cfg.allowedImports,
           forbiddenGlobals: cfg.forbiddenGlobals,
           boundaryRoot: entry.boundaryRoot,
           disallowParentEscape: cfg.disallowParentEscape,

@@ -142,12 +142,18 @@ REMEDIATION_SYNTAX = (
 
 class _LexicalScope:
     # 使用原生 __slots__ 取代 @dataclass + PEP 563 字串型別註記，避免 Python 3.10–3.12 在 importlib 動態載入但未註冊 sys.modules 時存取 None.__dict__。
-    __slots__ = ("locals", "aliases", "globals_declared")
+    __slots__ = ("locals", "aliases", "restricted_aliases", "globals_declared", "scope_kind")
 
-    def __init__(self) -> None:
+    def __init__(self, scope_kind: str = "module") -> None:
         self.locals: set[str] = set()
         self.aliases: dict[str, str] = {}
+        self.restricted_aliases: set[str] = set()
         self.globals_declared: set[str] = set()
+        self.scope_kind = scope_kind
+
+    @property
+    def is_class_scope(self) -> bool:
+        return self.scope_kind == "class"
 
 
 def _split_csv_items(values: list[str]) -> list[str]:
@@ -229,23 +235,27 @@ def _collect_store_names(target: ast.AST) -> list[str]:
 
 def _resolve_identifier(
     ident: str, scope_chain: list[_LexicalScope]
-) -> tuple[str, str | None]:
-    """回傳 ('alias', target) | ('local', None) | ('ambient', None)。"""
+) -> tuple[str, str | None, bool]:
+    """回傳 ('alias', target, is_restricted) | ('local', None, False) | ('ambient', None, False)。"""
     top = scope_chain[-1]
     if ident in top.globals_declared:
         mod_scope = scope_chain[0]
         if ident in mod_scope.aliases:
-            return ("alias", mod_scope.aliases[ident])
+            return ("alias", mod_scope.aliases[ident], ident in mod_scope.restricted_aliases)
         if ident in mod_scope.locals:
-            return ("local", None)
-        return ("ambient", None)
+            return ("local", None, False)
+        return ("ambient", None, False)
 
-    for scope in reversed(scope_chain):
+    for idx in range(len(scope_chain) - 1, -1, -1):
+        scope = scope_chain[idx]
+        # Python 類別區塊（ClassDef）的綁定不會延伸至方法、lambda、巢狀類別或推導式主體作用域，避免 `def open(self)` 遮蔽內建 `open`。
+        if scope.is_class_scope and idx != len(scope_chain) - 1:
+            continue
         if ident in scope.aliases:
-            return ("alias", scope.aliases[ident])
+            return ("alias", scope.aliases[ident], ident in scope.restricted_aliases)
         if ident in scope.locals:
-            return ("local", None)
-    return ("ambient", None)
+            return ("local", None, False)
+    return ("ambient", None, False)
 
 
 def _bind_local(name: str, scope_chain: list[_LexicalScope]) -> None:
@@ -254,13 +264,24 @@ def _bind_local(name: str, scope_chain: list[_LexicalScope]) -> None:
     )
     target_scope.locals.add(name)
     target_scope.aliases.pop(name, None)
+    target_scope.restricted_aliases.discard(name)
 
 
-def _bind_alias(name: str, resolved: str, scope_chain: list[_LexicalScope]) -> None:
+def _bind_alias(
+    name: str,
+    resolved: str,
+    scope_chain: list[_LexicalScope],
+    *,
+    restricted: bool = False,
+) -> None:
     target_scope = (
         scope_chain[0] if name in scope_chain[-1].globals_declared else scope_chain[-1]
     )
     target_scope.aliases[name] = resolved
+    if restricted:
+        target_scope.restricted_aliases.add(name)
+    else:
+        target_scope.restricted_aliases.discard(name)
     target_scope.locals.discard(name)
 
 
@@ -316,7 +337,7 @@ def scan_python_bytes(
             return False
 
         head, dot, tail = raw_callee.partition(".")
-        kind, alias_target = _resolve_identifier(head, scope_chain)
+        kind, alias_target, _ = _resolve_identifier(head, scope_chain)
 
         if kind == "local":
             return isinstance(node.func, ast.Name)
@@ -366,10 +387,30 @@ def scan_python_bytes(
 
     def check_load_name(node: ast.Name, scope_chain: list[_LexicalScope]) -> None:
         ident = node.id
-        kind, alias_target = _resolve_identifier(ident, scope_chain)
+        kind, alias_target, is_restricted = _resolve_identifier(ident, scope_chain)
         if kind == "local":
             return
         if kind == "alias" and alias_target is not None:
+            if is_restricted:
+                matched_mod = _matches_module_rule(
+                    alias_target, forbidden_modules, allowed_mod_set
+                )
+                if matched_mod is not None:
+                    violations.append(
+                        {
+                            "rule": "forbidden-import",
+                            "file": reported_file,
+                            "line": node.lineno,
+                            "column": (node.col_offset or 0) + 1,
+                            "snippet": snippet_at(node.lineno),
+                            "message": (
+                                f"Pure module references restricted root module `{ident}` "
+                                f"(resolved to forbidden module `{alias_target}`, matched rule `{matched_mod}`)."
+                            ),
+                            "remediation": REMEDIATION_FORBIDDEN_IMPORT,
+                        }
+                    )
+                    return
             stripped = (
                 alias_target.split(".", 1)[1]
                 if alias_target.startswith(("builtins.", "__builtins__."))
@@ -444,8 +485,20 @@ def scan_python_bytes(
                 for alias in node.names:
                     local_name = alias.asname or alias.name.split(".", 1)[0]
                     bound_target = alias.name if alias.asname else alias.name.split(".", 1)[0]
-                    _bind_alias(local_name, bound_target, scopes)
                     matched = _matches_module_rule(alias.name, forbidden_modules, allowed_mod_set)
+                    # 當 `import os.path` 搭配 `--allow-module os.path` 放行時，Python 仍會將根模組 `os` 綁定至區域空間；
+                    # 標記為受限根模組別名以放行 `os.path.*`，同時攔截 `os.system(...)`、`os.environ` 與 `f = os`。
+                    root_matched = (
+                        _matches_module_rule(bound_target, forbidden_modules, allowed_mod_set)
+                        if matched is None and alias.asname is None and "." in alias.name
+                        else None
+                    )
+                    _bind_alias(
+                        local_name,
+                        bound_target,
+                        scopes,
+                        restricted=root_matched is not None,
+                    )
                     if matched:
                         violations.append(
                             {
@@ -529,7 +582,7 @@ def scan_python_bytes(
                 continue
 
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-                fn_scope = _LexicalScope()
+                fn_scope = _LexicalScope("function")
                 all_args = [
                     *node.args.posonlyargs,
                     *node.args.args,
@@ -566,7 +619,7 @@ def scan_python_bytes(
                 continue
 
             if isinstance(node, ast.ClassDef):
-                cls_scope = _LexicalScope()
+                cls_scope = _LexicalScope("class")
                 inner_scopes = [*scopes, cls_scope]
                 work_stack.append(("bind_names", [node.name], scopes))
                 for stmt in reversed(node.body):
@@ -592,7 +645,18 @@ def scan_python_bytes(
 
             if isinstance(node, ast.AnnAssign):
                 bound = _collect_store_names(node.target)
-                work_stack.append(("bind_names", bound, scopes))
+                # 模組與類別層級的裸型別註記（如 `open: object`）不會建立變數綁定，不得遮蔽後續對內建 `open` 的呼叫。
+                top_scope = scopes[-1]
+                if node.value is not None:
+                    bound_to_record = bound
+                elif top_scope.scope_kind == "function" and isinstance(node.target, ast.Name):
+                    bound_to_record = [
+                        name for name in bound if name not in top_scope.globals_declared
+                    ]
+                else:
+                    bound_to_record = []
+                if bound_to_record:
+                    work_stack.append(("bind_names", bound_to_record, scopes))
                 work_stack.append(("node", node.target, scopes))
                 if node.annotation:
                     work_stack.append(("node", node.annotation, scopes))
@@ -619,7 +683,7 @@ def scan_python_bytes(
                 continue
 
             if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
-                comp_scope = _LexicalScope()
+                comp_scope = _LexicalScope("comprehension")
                 comp_scopes = [*scopes, comp_scope]
                 if isinstance(node, ast.DictComp):
                     work_stack.append(("node", node.value, comp_scopes))
@@ -645,6 +709,34 @@ def scan_python_bytes(
                 if not (skip_func_bare_name and isinstance(node.func, ast.Name)):
                     work_stack.append(("node", node.func, scopes))
                 continue
+
+            if isinstance(node, ast.Attribute):
+                dotted = _dotted_expr_name(node)
+                if dotted is not None:
+                    head, _, tail = dotted.partition(".")
+                    kind, alias_target, is_restricted = _resolve_identifier(head, scopes)
+                    if kind == "alias" and alias_target is not None and is_restricted:
+                        resolved_dotted = f"{alias_target}.{tail}"
+                        matched_mod = _matches_module_rule(
+                            resolved_dotted, forbidden_modules, allowed_mod_set
+                        )
+                        if matched_mod is not None:
+                            violations.append(
+                                {
+                                    "rule": "forbidden-import",
+                                    "file": reported_file,
+                                    "line": node.lineno,
+                                    "column": (node.col_offset or 0) + 1,
+                                    "snippet": snippet_at(node.lineno),
+                                    "message": (
+                                        f"Pure module accesses forbidden module member `{resolved_dotted}` "
+                                        f"via restricted root import `{head}` (matched rule `{matched_mod}`)."
+                                    ),
+                                    "remediation": REMEDIATION_FORBIDDEN_IMPORT,
+                                }
+                            )
+                        # 已對完整點號存取鏈完成受限根模組驗證，不拆解內層屬性鏈以免誤報 `os.path.join` 的根名 `os`。
+                        continue
 
             if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
                 check_load_name(node, scopes)
