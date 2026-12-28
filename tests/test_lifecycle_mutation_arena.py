@@ -319,6 +319,16 @@ class LifecycleMutationArenaTests(unittest.TestCase):
         self.assertNotIn("LINE2_SECRET", out_anchored)
         self.assertEqual(out_anchored, f"[REDACTED_PRIVATE_KEY]\n{pub_hdr}\nPUBLIC_BODY")
 
+    def test_inclusive_kill_totals_match_disjoint_buckets(self) -> None:
+        # 驗證變異測試的聯集總擊殺數（含混沌與對照共同擊殺）與互斥分桶總和一致，避免指標誤等於 single-only。
+        results_path = ARENA_DIR / "results.json"
+        data = json.loads(results_path.read_text(encoding="utf-8"))
+        m = data["mutation_testing"]
+        self.assertEqual(m["killed_by_chaos"], m["chaos_only"] + m["killed_by_both"])
+        self.assertEqual(m["killed_by_control"], m["control_only"] + m["killed_by_both"])
+        self.assertEqual(m["killed_total"], m["chaos_only"] + m["control_only"] + m["killed_by_both"])
+        self.assertEqual(m["killed_by_control"], 105)
+
 
 if __name__ == "__main__":
     unittest.main()

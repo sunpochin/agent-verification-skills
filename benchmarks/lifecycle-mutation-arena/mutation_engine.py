@@ -434,6 +434,8 @@ def run_mutation_suite(traces: list[dict[str, Any]] | None = None) -> dict[str, 
             if sem_chaos and sem_control:
                 killed_by_both += 1
                 killed_by_chaos += 1
+                # 同時被混沌與對照軌跡殺死的變異體也必須計入對照總擊殺數，避免與 control_only 混淆。
+                killed_by_control += 1
             elif sem_chaos:
                 chaos_only += 1
                 killed_by_chaos += 1

@@ -36,7 +36,7 @@
     "killed_by_both": 62,
     "control_only": 43,
     "killed_by_chaos": 152,
-    "killed_by_control": 43,
+    "killed_by_control": 105,
     "exception_only_killed": 0,
     "survived_count": 0,
     "mutation_kill_score_pct": 100.0,
