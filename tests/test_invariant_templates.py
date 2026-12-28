@@ -1207,6 +1207,61 @@ class RunInvariantsRunnerTemplateTests(unittest.TestCase):
         )
         self.assertEqual(violations[0]["rule"], "symlink-rejected")
 
+    def test_py_call_graph_subdir_config_preserves_cli_cwd_and_diff_matching(self) -> None:
+        # --config 位於子目錄 (scripts/invariants/callgraph.json) 時，CLI --scan-dir 與 --diff 仍應相對於 cwd 解析且呼叫端匹配 git diff 相對路徑
+        (self.repo_dir / "pkg" / "core.py").write_text(
+            "def add(a: int, b: int) -> int:\n    return a + b\n",
+            encoding="utf-8",
+        )
+        (self.repo_dir / "pkg" / "caller.py").write_text(
+            "from core import add\n\ndef compute() -> int:\n    return add(1, 2)\n",
+            encoding="utf-8",
+        )
+        cfg_file = self.inv_dir / "callgraph.json"
+        cfg_file.write_text(
+            json.dumps(
+                {
+                    "symbols": ["core:add"],
+                    "requireCallerReviewInDiff": True,
+                }
+            ),
+            encoding="utf-8",
+        )
+        diff_file = self.repo_dir / "changes.diff"
+        diff_file.write_text(
+            "diff --git a/pkg/caller.py b/pkg/caller.py\n"
+            "--- a/pkg/caller.py\n"
+            "+++ b/pkg/caller.py\n",
+            encoding="utf-8",
+        )
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(self.inv_dir / "py-call-graph-impact.py"),
+                "--config",
+                "scripts/invariants/callgraph.json",
+                "--scan-dir",
+                "pkg",
+                "--diff",
+                "changes.diff",
+                "--json",
+            ],
+            cwd=self.repo_dir,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        payload = json.loads(proc.stdout)
+        assert_valid_json_report(
+            self,
+            payload,
+            expected_invariant="py-call-graph-impact",
+            expected_ok=True,
+        )
+        self.assertEqual(payload.get("checkedFiles"), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

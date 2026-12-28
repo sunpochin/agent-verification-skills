@@ -1199,14 +1199,14 @@ def main(argv: list[str] | None = None) -> int:
 
     as_json = bool(args.json)
     cwd = Path.cwd()
-    scan_dir_strs: list[str] = list(args.scan_dir)
-    file_strs: list[str] = list(args.file)
+    # 區分 CLI 與設定檔的相對路徑基準：CLI 參數永遠相對於 cwd，config 內路徑相對於設定檔目錄；diff 顯示基準維持 repo cwd。
+    scan_dir_entries: list[tuple[str, Path]] = [(p, cwd) for p in args.scan_dir]
+    file_entries: list[tuple[str, Path]] = [(p, cwd) for p in args.file]
     symbol_strs: list[str] = _split_csv(list(args.symbol))
     verified_caller_strs: list[str] = _split_csv(list(args.verified_caller))
-    diff_path_str: str | None = args.diff
+    diff_path_entry: tuple[str, Path] | None = (args.diff, cwd) if args.diff is not None else None
     require_review = bool(args.require_caller_review_in_diff)
     check_decorated = bool(args.check_decorated)
-    config_base = cwd
 
     if args.config is not None:
         cfg_path = Path(args.config)
@@ -1265,9 +1265,25 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         config_base = cfg_path.parent
 
+        for list_key, entry_dest in (
+            ("scanDirs", scan_dir_entries),
+            ("files", file_entries),
+        ):
+            if list_key in cfg_obj:
+                val = cfg_obj[list_key]
+                if not isinstance(val, list) or not all(isinstance(x, str) and x.strip() for x in val):
+                    _emit_report(
+                        as_json=as_json,
+                        ok=False,
+                        checked_files=0,
+                        skipped_symlinks=[],
+                        violations=[],
+                        config_error=f"Config `{list_key}` must be an array of non-empty strings.",
+                    )
+                    return 2
+                entry_dest.extend((x.strip(), config_base) for x in val)
+
         for list_key, dest in (
-            ("scanDirs", scan_dir_strs),
-            ("files", file_strs),
             ("symbols", symbol_strs),
             ("verifiedCallers", verified_caller_strs),
         ):
@@ -1311,10 +1327,10 @@ def main(argv: list[str] | None = None) -> int:
                     config_error="Config `diffFile` must be a non-empty string.",
                 )
                 return 2
-            if diff_path_str is None:
-                diff_path_str = cfg_obj["diffFile"].strip()
+            if diff_path_entry is None:
+                diff_path_entry = (cfg_obj["diffFile"].strip(), config_base)
 
-    if not scan_dir_strs and not file_strs:
+    if not scan_dir_entries and not file_entries:
         _emit_report(
             as_json=as_json,
             ok=False,
@@ -1336,7 +1352,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
-    if diff_path_str is not None and args.stdin_diff:
+    if diff_path_entry is not None and args.stdin_diff:
         _emit_report(
             as_json=as_json,
             ok=False,
@@ -1348,12 +1364,13 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     changed_files: set[str] = set()
-    if diff_path_str is not None:
-        dpath = Path(diff_path_str)
+    if diff_path_entry is not None:
+        raw_diff_path, diff_base = diff_path_entry
+        dpath = Path(raw_diff_path)
         if not dpath.is_absolute():
-            dpath = config_base / dpath
+            dpath = diff_base / dpath
         if dpath.is_symlink():
-            rel_d = _display_rel(dpath, config_base)
+            rel_d = _display_rel(dpath, cwd)
             _emit_report(
                 as_json=as_json,
                 ok=False,
@@ -1378,7 +1395,7 @@ def main(argv: list[str] | None = None) -> int:
                 checked_files=0,
                 skipped_symlinks=[],
                 violations=[],
-                config_error=f"Diff file does not exist: {diff_path_str}",
+                config_error=f"Diff file does not exist: {raw_diff_path}",
             )
             return 2
         changed_files = _parse_changed_files_from_diff(dpath.read_text(encoding="utf-8", errors="replace"))
@@ -1396,11 +1413,11 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     scan_dirs: list[tuple[Path, bool]] = []
-    for raw_dir in scan_dir_strs:
-        had_sym = _has_symlink_component_under_base(raw_dir, config_base)
+    for raw_dir, dir_base in scan_dir_entries:
+        had_sym = _has_symlink_component_under_base(raw_dir, dir_base)
         p = Path(raw_dir)
         if not p.is_absolute():
-            p = config_base / p
+            p = dir_base / p
         if not p.exists() and not p.is_symlink() and not had_sym:
             _emit_report(
                 as_json=as_json,
@@ -1424,11 +1441,11 @@ def main(argv: list[str] | None = None) -> int:
         scan_dirs.append((p, had_sym))
 
     explicit_files: list[tuple[Path, bool]] = []
-    for raw_file in file_strs:
-        had_sym = _has_symlink_component_under_base(raw_file, config_base)
+    for raw_file, file_base in file_entries:
+        had_sym = _has_symlink_component_under_base(raw_file, file_base)
         p = Path(raw_file)
         if not p.is_absolute():
-            p = config_base / p
+            p = file_base / p
         if not p.exists() and not p.is_symlink() and not had_sym:
             _emit_report(
                 as_json=as_json,
@@ -1455,7 +1472,7 @@ def main(argv: list[str] | None = None) -> int:
     checked_files, skipped_symlinks, violations, call_graph = _analyze_workspace(
         scan_dirs=scan_dirs,
         explicit_files=explicit_files,
-        display_base=config_base,
+        display_base=cwd,
         tracked_symbols=set(symbol_strs),
         require_caller_review_in_diff=require_review,
         changed_files=changed_files,
