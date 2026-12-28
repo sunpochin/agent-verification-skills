@@ -691,7 +691,23 @@ def _analyze_workspace(
             continue
         # 確認目標目錄本身非符號連結後正規化系統前綴（如 macOS /var -> /private/var），確保 relative_to(resolved_display_base) 一致。
         clean_sdir = sdir.resolve()
-        for root_str, dirnames, filenames in os.walk(clean_sdir, followlinks=False):
+
+        # 目錄走訪遇 PermissionError/OSError 必須 fail-closed 回報 unreadable-directory，絕不靜默跳過導致 checkedFiles=0 假通過。
+        def handle_walk_error(err: OSError) -> None:
+            err_path = Path(err.filename) if err.filename else clean_sdir
+            rel_err = _display_rel(err_path, resolved_display_base)
+            violations.append(
+                ViolationRecord(
+                    rule="unreadable-directory",
+                    file=rel_err,
+                    line=1,
+                    column=1,
+                    message=f"Unable to inspect directory `{rel_err}` during call-graph scan: {err.strerror or err}.",
+                    remediation="Ensure target directories are readable before verifying call-graph impact.",
+                )
+            )
+
+        for root_str, dirnames, filenames in os.walk(clean_sdir, followlinks=False, onerror=handle_walk_error):
             root_path = Path(root_str)
             kept_dirs: list[str] = []
             for dname in sorted(dirnames):

@@ -6,6 +6,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -1261,6 +1262,44 @@ class RunInvariantsRunnerTemplateTests(unittest.TestCase):
             expected_ok=True,
         )
         self.assertEqual(payload.get("checkedFiles"), 2)
+
+    def test_python_templates_fail_closed_on_unreadable_directory(self) -> None:
+        # os.walk 遭遇不可讀目錄 (PermissionError) 時，py-import-boundary 與 py-call-graph-impact 皆須 fail-closed
+        blocked = self.repo_dir / "pkg" / "unreadable"
+        blocked.mkdir(parents=True, exist_ok=True)
+        (blocked / "secret.py").write_text("import subprocess\n", encoding="utf-8")
+        os.chmod(blocked, 0o000)
+        try:
+            # 確認目前執行身分確實受權限限制（例如非 root 容器）
+            try:
+                list(blocked.iterdir())
+                return
+            except PermissionError:
+                pass
+
+            for script_name, flag, expected_inv in (
+                ("py-import-boundary.py", "--pure-dir", "py-import-boundary"),
+                ("py-call-graph-impact.py", "--scan-dir", "py-call-graph-impact"),
+            ):
+                with self.subTest(script=script_name):
+                    proc = subprocess.run(
+                        [sys.executable, str(self.inv_dir / script_name), flag, "pkg", "--json"],
+                        cwd=self.repo_dir,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(proc.returncode, 1, proc.stderr + proc.stdout)
+                    payload = json.loads(proc.stdout)
+                    violations = assert_valid_json_report(
+                        self,
+                        payload,
+                        expected_invariant=expected_inv,
+                        expected_ok=False,
+                    )
+                    self.assertEqual(violations[0]["rule"], "unreadable-directory")
+        finally:
+            os.chmod(blocked, 0o700)
 
 
 if __name__ == "__main__":

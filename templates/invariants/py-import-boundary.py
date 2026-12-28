@@ -727,7 +727,22 @@ def collect_python_targets(
         if not pure_dir.is_dir():
             raise NotADirectoryError(f"Target --pure-dir is not a directory: {pure_dir}")
 
-        for current_root, dirnames, filenames in os.walk(pure_dir, followlinks=False):
+        # 目錄走訪遇 PermissionError/OSError 必須 fail-closed 回報 unreadable-directory，絕不靜默略過。
+        def handle_walk_error(err: OSError) -> None:
+            err_path = err.filename if err.filename else str(pure_dir)
+            violations.append(
+                {
+                    "rule": "unreadable-directory",
+                    "file": str(err_path),
+                    "line": 1,
+                    "column": 1,
+                    "snippet": "",
+                    "message": f"Unable to inspect directory `{err_path}` during boundary scan: {err.strerror or err}.",
+                    "remediation": "Ensure target directories are readable or remove unreadable entries before verifying invariants.",
+                }
+            )
+
+        for current_root, dirnames, filenames in os.walk(pure_dir, followlinks=False, onerror=handle_walk_error):
             root_path = Path(current_root)
             kept_dirs: list[str] = []
             for dname in sorted(dirnames):
