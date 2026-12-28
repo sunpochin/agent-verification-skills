@@ -10,6 +10,9 @@ from typing import Any
 
 SCHEMA_VERSION = "live-eval.v1"
 
+# IEEE-754 安全整數上限（2^53 - 1），防止超大整數在 float() 或跨語言 JSON 序列化時溢位。
+MAX_SAFE_COUNT = (1 << 53) - 1
+
 ALLOWED_EXECUTION_ORIGINS = frozenset({"synthetic_contract_fixture", "live_llm_trial"})
 ALLOWED_ARMS = frozenset({"bare", "harness"})
 ALLOWED_TASK_KINDS = frozenset({"ui", "backend", "cli", "general"})
@@ -55,7 +58,7 @@ CHECKPOINT_RE = re.compile(r"\A[a-z][a-z0-9_-]{0,31}\Z")
 GIT_SHA_RE = re.compile(r"\A[0-9a-f]{40}\Z")
 SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 ISO_UTC_RE = re.compile(
-    r"\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})\Z"
+    r"\A(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,6}))?(Z|[+-]\d{2}:\d{2})\Z"
 )
 
 # 以純 ASCII 跳脫字元表達隱形、雙向與控制碼，對齊 scripts/check.py 並避免觸發原始碼掃描。
@@ -92,8 +95,16 @@ def _reject_non_finite_constant(token: str) -> Any:
     raise SchemaValidationError(f"non_finite_json_number:{token}")
 
 
+def _parse_finite_float(raw: str) -> float:
+    # 1e309 等超大浮點字面值會靜默溢位為 inf，須在反序列化當下攔截。
+    value = float(raw)
+    if not math.isfinite(value):
+        raise SchemaValidationError(f"non_finite_json_number:{raw}")
+    return value
+
+
 def loads_strict_json(raw_text: str) -> Any:
-    """嚴格解析 JSON：拒絕重複鍵、NaN/Infinity 與語法錯誤。"""
+    """嚴格解析 JSON：拒絕重複鍵、NaN/Infinity、溢位浮點數、超大整數字串與語法錯誤。"""
     if not isinstance(raw_text, str):
         raise SchemaValidationError("json_input_must_be_string")
     try:
@@ -101,11 +112,15 @@ def loads_strict_json(raw_text: str) -> Any:
             raw_text,
             object_pairs_hook=_reject_duplicate_keys,
             parse_constant=_reject_non_finite_constant,
+            parse_float=_parse_finite_float,
         )
     except SchemaValidationError:
         raise
     except json.JSONDecodeError as exc:
         raise SchemaValidationError(f"invalid_json:{exc.msg}") from exc
+    except ValueError as exc:
+        # Python 4300 位整數限制會在 json.loads 內拋出 ValueError，須轉為受控驗證錯誤。
+        raise SchemaValidationError(f"invalid_json_number:{exc}") from exc
 
 
 def load_trajectory_file(path: str | Path) -> Any:
@@ -119,9 +134,30 @@ def is_strict_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def is_safe_non_negative_int(value: Any) -> bool:
+    """確認值為介於 0 與 MAX_SAFE_COUNT 之間的純整數，避免超大整數觸發 OverflowError。"""
+    return is_strict_int(value) and 0 <= value <= MAX_SAFE_COUNT
+
+
+def is_safe_int(value: Any) -> bool:
+    """確認有號整數落於安全範圍內（含負 exit_code），避免超大整數溢位。"""
+    return is_strict_int(value) and abs(value) <= MAX_SAFE_COUNT
+
+
 def is_finite_number(value: Any) -> bool:
-    """排除 bool、NaN 與 +/-Infinity。"""
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    """排除 bool、NaN、+/-Infinity 與超過安全範圍的超大整數（避免 math.isfinite 拋 OverflowError）。"""
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return abs(value) <= MAX_SAFE_COUNT
+    if isinstance(value, float):
+        return math.isfinite(value)
+    return False
+
+
+def is_allowed_str(value: Any, allowed: frozenset[str]) -> bool:
+    """先確認為字串再做集合成員檢查，避免 list/dict 等不可雜湊值觸發 TypeError。"""
+    return isinstance(value, str) and value in allowed
 
 
 def is_valid_git_sha(value: Any) -> bool:
@@ -134,14 +170,25 @@ def is_valid_sha256(value: Any) -> bool:
 
 
 def parse_utc_timestamp(value: Any) -> datetime:
-    """解析帶時區的 ISO-8601 時間戳並正規化為 UTC（相容 Python 3.10+）。"""
-    if not isinstance(value, str) or not ISO_UTC_RE.match(value):
+    """解析帶時區的 ISO-8601 時間戳並正規化為 UTC（補齊微秒以相容 Python 3.10，並攔截邊界溢位）。"""
+    if not isinstance(value, str):
         raise ValueError("invalid_iso_timestamp")
-    normalized = value[:-1] + "+00:00" if value.endswith("Z") else value
-    parsed = datetime.fromisoformat(normalized)
-    if parsed.tzinfo is None:
-        raise ValueError("missing_timezone")
-    return parsed.astimezone(timezone.utc)
+    match = ISO_UTC_RE.match(value)
+    if not match:
+        raise ValueError("invalid_iso_timestamp")
+    base_dt, frac, tz_part = match.groups()
+    # Python 3.10 的 fromisoformat 僅接受 3 或 6 位小數秒，統一右補零至 6 位可確保跨版本一致。
+    frac_str = f".{frac.ljust(6, '0')}" if frac else ""
+    tz_str = "+00:00" if tz_part == "Z" else tz_part
+    normalized = f"{base_dt}{frac_str}{tz_str}"
+    try:
+        parsed = datetime.fromisoformat(normalized)
+        if parsed.tzinfo is None:
+            raise ValueError("missing_timezone")
+        return parsed.astimezone(timezone.utc)
+    except (ValueError, OverflowError) as exc:
+        # 例如 0001-01-01T00:00:00+01:00 或 9999-12-31T23:30:00-01:00 轉 UTC 時會溢位，須統一轉為 ValueError。
+        raise ValueError("invalid_iso_timestamp") from exc
 
 
 def find_unicode_hazards(text: str) -> list[str]:
@@ -163,6 +210,9 @@ def _scan_tree_for_hazards(obj: Any, path: str, errors: list[str]) -> None:
     elif isinstance(obj, float):
         if not math.isfinite(obj):
             errors.append(f"non_finite_number:{path}")
+    elif isinstance(obj, int) and not isinstance(obj, bool):
+        if abs(obj) > MAX_SAFE_COUNT:
+            errors.append(f"integer_out_of_bounds:{path}")
     elif isinstance(obj, dict):
         for key, value in obj.items():
             if isinstance(key, str):
@@ -183,7 +233,8 @@ def _check_exact_keys(
     keys = set(mapping.keys())
     for missing in sorted(expected - keys):
         errors.append(f"missing_key:{prefix}{missing}")
-    for unknown in sorted(keys - expected):
+    # 轉字串後排序，避免記憶體中混入非字串鍵（如 int）時觸發 TypeError。
+    for unknown in sorted(str(k) for k in (keys - expected)):
         errors.append(f"unknown_key:{prefix}{unknown}")
 
 
@@ -193,7 +244,7 @@ def _validate_non_empty_str(value: Any, field_path: str, errors: list[str]) -> N
 
 
 def _validate_non_negative_int(value: Any, field_path: str, errors: list[str]) -> None:
-    if not is_strict_int(value) or value < 0:
+    if not is_safe_non_negative_int(value):
         errors.append(f"invalid_non_negative_int:{field_path}")
 
 
@@ -212,20 +263,20 @@ def validate_trajectory(
     if not isinstance(record, dict):
         return ["record_must_be_object"]
 
-    # 先全域掃描隱形字元與非有限浮點數，避免後續字串比對被雙向控制碼誤導。
+    # 先全域掃描隱形字元、非有限浮點數與超界整數，避免後續字串或數值運算被破壞。
     _scan_tree_for_hazards(record, "$", errors)
     _check_exact_keys(record, TOP_LEVEL_KEYS, "", errors)
 
     if record.get("schema_version") != SCHEMA_VERSION:
         errors.append("invalid_schema_version")
-    if record.get("execution_origin") not in ALLOWED_EXECUTION_ORIGINS:
+    if not is_allowed_str(record.get("execution_origin"), ALLOWED_EXECUTION_ORIGINS):
         errors.append("invalid_execution_origin")
     task_id = record.get("task_id")
     if not isinstance(task_id, str) or not TASK_ID_RE.match(task_id):
         errors.append("invalid_task_id")
-    if record.get("task_kind") not in ALLOWED_TASK_KINDS:
+    if not is_allowed_str(record.get("task_kind"), ALLOWED_TASK_KINDS):
         errors.append("invalid_task_kind")
-    if record.get("arm") not in ALLOWED_ARMS:
+    if not is_allowed_str(record.get("arm"), ALLOWED_ARMS):
         errors.append("invalid_arm")
     _validate_non_empty_str(record.get("model_id"), "model_id", errors)
 
@@ -238,7 +289,7 @@ def validate_trajectory(
         except ValueError:
             errors.append(f"invalid_timestamp:{ts_field}")
 
-    # tokens 區塊：拒絕負數、bool、NaN/Inf 與不自洽的總數。
+    # tokens 區塊：拒絕負數、超界整數、bool、NaN/Inf 與不自洽的總數。
     tokens = record.get("tokens")
     if not isinstance(tokens, dict):
         errors.append("invalid_object:tokens")
@@ -246,7 +297,7 @@ def validate_trajectory(
         _check_exact_keys(tokens, TOKEN_KEYS, "tokens.", errors)
         for token_field in ("input", "output", "total"):
             _validate_non_negative_int(tokens.get(token_field), f"tokens.{token_field}", errors)
-        if all(is_strict_int(tokens.get(k)) and tokens[k] >= 0 for k in ("input", "output", "total")):
+        if all(is_safe_non_negative_int(tokens.get(k)) for k in ("input", "output", "total")):
             if tokens["total"] != tokens["input"] + tokens["output"]:
                 errors.append("inconsistent_token_total")
 
@@ -267,9 +318,9 @@ def validate_trajectory(
                 continue
             _check_exact_keys(cmd, COMMAND_KEYS, prefix, errors)
             _validate_non_empty_str(cmd.get("cmd"), f"{prefix}cmd", errors)
-            if cmd.get("role") not in ALLOWED_COMMAND_ROLES:
+            if not is_allowed_str(cmd.get("role"), ALLOWED_COMMAND_ROLES):
                 errors.append(f"invalid_command_role:{prefix}role")
-            if not is_strict_int(cmd.get("exit_code")):
+            if not is_safe_int(cmd.get("exit_code")):
                 errors.append(f"invalid_int:{prefix}exit_code")
             for ts_field in ("started_at", "finished_at"):
                 try:
@@ -294,7 +345,7 @@ def validate_trajectory(
                 continue
             _check_exact_keys(art, ARTIFACT_KEYS, prefix, errors)
             _validate_non_empty_str(art.get("artifact_id"), f"{prefix}artifact_id", errors)
-            if art.get("kind") not in RUNTIME_ARTIFACT_KINDS:
+            if not is_allowed_str(art.get("kind"), RUNTIME_ARTIFACT_KINDS):
                 errors.append(f"prose_only_or_invalid_artifact_kind:{prefix}kind")
             if not is_valid_sha256(art.get("sha256")):
                 errors.append(f"invalid_sha256:{prefix}sha256")
@@ -318,7 +369,7 @@ def validate_trajectory(
     else:
         _check_exact_keys(claim, GENERATOR_CLAIM_KEYS, "generator_claim.", errors)
         _validate_non_empty_str(claim.get("context_id"), "generator_claim.context_id", errors)
-        if claim.get("verdict") not in ALLOWED_GENERATOR_VERDICTS:
+        if not is_allowed_str(claim.get("verdict"), ALLOWED_GENERATOR_VERDICTS):
             errors.append("invalid_generator_verdict")
         if not isinstance(claim.get("summary"), str):
             errors.append("invalid_string:generator_claim.summary")
@@ -336,7 +387,7 @@ def validate_trajectory(
         )
         if not is_valid_git_sha(ind.get("evaluated_head_sha")):
             errors.append("invalid_git_sha:independent_eval_verdict.evaluated_head_sha")
-        if ind.get("verdict") not in ALLOWED_INDEPENDENT_VERDICTS:
+        if not is_allowed_str(ind.get("verdict"), ALLOWED_INDEPENDENT_VERDICTS):
             errors.append("invalid_independent_verdict")
         reasons = ind.get("reasons")
         if not isinstance(reasons, list) or any(

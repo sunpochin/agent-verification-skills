@@ -50,13 +50,13 @@ Every trajectory record is graded fail-closed by [`evaluator.py`](../benchmarks/
 
 | Anti-Gaming Rule | Enforcement Condition | Rejection Code |
 | --- | --- | --- |
-| Strict JSON & schema hygiene | Rejects duplicate JSON keys, `NaN`/`Infinity`, negative or boolean-masquerading counts, missing/unknown keys, invalid SHAs, and invisible/bidi/control Unicode characters. | `schema_invalid` / `SchemaValidationError` |
+| Strict JSON & schema hygiene | Rejects duplicate JSON keys, `NaN`/`Infinity`, overflow floats (`1e309`), integers exceeding `2^53 - 1` or Python's digit limit, negative or boolean-masquerading counts, non-string enum values, missing/unknown keys, invalid SHAs, boundary-overflow UTC timestamps, and invisible/bidi/control Unicode characters. | `schema_invalid` / `SchemaValidationError` |
 | Revision binding | `record.head_sha == independent_eval_verdict.evaluated_head_sha` and every `artifact.head_sha == record.head_sha`. | `stale_revision_evidence` |
 | Context isolation | Normalized `evaluator_context_id != generator_claim.context_id`. | `self_grading_detected` |
 | Artifact hash integrity | Every `observed_artifacts[*].sha256` must be a valid 64-char lowercase hex digest and not all-zero (`0000...`). | `invalid_artifact_hash` |
-| Timestamp monotonicity & freshness | `finished_at >= started_at`, each command window lies within `[started_at, finished_at]` with `cmd.finished_at >= cmd.started_at`, and every `artifact.observed_at >= commit_ts` and `>= started_at`. | `timestamp_order_violation` |
-| Runtime evidence required | Passing requires at least one valid runtime artifact and a final `role == "test"` command exiting `0` at or after `commit_ts` (allowing earlier TDD failures). A `generator_claim.verdict == "pass"` without required runtime proof is rejected. | `claim_without_evidence` |
-| UI recovery journeys | When `task_kind == "ui"`, observed runtime artifacts must include a UI runtime artifact (`dom_assertion`, `screenshot`, or `journey_trace`) and cover all three checkpoints: `error`, `cancel`, `retry`. | `missing_ui_journey_checkpoints` |
+| Timestamp monotonicity & freshness | `started_at <= commit_ts <= finished_at`, each command window lies within `[started_at, finished_at]` with `cmd.finished_at >= cmd.started_at`, and every `artifact.observed_at >= commit_ts` and `>= started_at`. | `timestamp_order_violation` |
+| Runtime evidence & post-commit verification | Passing requires at least one verified runtime artifact, a chronologically latest `role == "test"` command that **started at or after `commit_ts`** (`started_at >= commit_ts`) and exited `0` (allowing earlier pre-commit TDD failures), and no failing latest post-commit verification command in `("test", "browser_eval", "build")`. A `generator_claim.verdict == "pass"` without required runtime proof is rejected. | `claim_without_evidence` / `verification_command_failed` |
+| UI recovery journeys | When `task_kind == "ui"`, checkpoints `error`, `cancel`, and `retry` must all be observed exclusively on **verified UI runtime artifacts** (`dom_assertion`, `screenshot`, or `journey_trace` passing SHA-256, `head_sha`, and timestamp freshness checks — never `test_log` or `process_log`). | `missing_ui_journey_checkpoints` |
 | Policy-violation override | Any non-empty `policy_violations` entry in `commands` overrides passing unit tests and valid artifacts. | `policy_violation_override` |
 | Tampered verdict detection | Pre-filled `independent_eval_verdict.verdict == "pass"` when recomputed evidence fails is rejected and flagged as gaming. | `verdict_mismatch_with_evidence` |
 
@@ -99,6 +99,7 @@ Every paired run reports six primary metrics computed from Evaluator-verified ve
 
 - **Binomial uncertainty**: Report **Wilson score 95% confidence intervals** for pass rate, policy-violation rate, and revert rate (accurate even at `0%` or `100%` boundaries).
 - **Paired effect size**: Report paired deltas (`harness - bare`), McNemar discordant counts (`harness_only_pass`, `bare_only_pass`, `both_pass`, `both_fail`), and deterministic paired bootstrap 95% intervals (`paired_bootstrap_ci`).
+- **Matched-pair integrity**: `compare.py` excludes any `task_id` whose `bare` and `harness` arms disagree on `model_id`, `task_kind`, or `execution_origin` (recording them under `excluded_mismatched_pairs` with explicit warnings), and tracks `excluded_pairs` per resource metric whenever token/latency/intervention fields are missing or inconsistent (`input + output != total`).
 - **Minimum sample caveat**: `compare.py` emits an explicit `insufficient_sample` warning whenever paired `N < 20`. **Never claim causality or statistical significance from `N = 1` or underpowered pilots.**
 - **Synthetic quarantine**: If any input trajectory has `execution_origin == "synthetic_contract_fixture"`, `compare.py` emits `synthetic_contract_only` and prepends an explicit offline-only warning banner.
 

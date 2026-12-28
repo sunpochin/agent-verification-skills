@@ -27,9 +27,9 @@ def wilson_interval(successes: int, total: int, z: float = Z_95) -> tuple[float,
 
     total == 0 時回傳 (0.0, 0.0) 以避免除以零或 NaN。
     """
-    if not schema.is_strict_int(successes) or not schema.is_strict_int(total):
-        raise ValueError("successes and total must be integers")
-    if total < 0 or successes < 0 or successes > total:
+    if not schema.is_safe_non_negative_int(successes) or not schema.is_safe_non_negative_int(total):
+        raise ValueError("successes and total must be safe non-negative integers")
+    if successes > total:
         raise ValueError("invalid binomial counts")
     if not schema.is_finite_number(z) or z <= 0:
         raise ValueError("z must be a positive finite number")
@@ -47,7 +47,7 @@ def wilson_interval(successes: int, total: int, z: float = Z_95) -> tuple[float,
 
 
 def percentile(values: Sequence[float], pct: float) -> float | None:
-    """以線性內插計算百分位數（0..100），嚴格拒絕 NaN/Inf 並對空序列回傳 None。"""
+    """以線性內插計算百分位數（0..100），嚴格拒絕 NaN/Inf／超界整數並對空序列回傳 None。"""
     if not schema.is_finite_number(pct) or pct < 0 or pct > 100:
         raise ValueError("pct must be finite and within [0, 100]")
     if not values:
@@ -77,8 +77,8 @@ def paired_bootstrap_ci(
     seed: int = 0,
 ) -> tuple[float, float] | None:
     """以固定隨機種子計算配對差值的 95% bootstrap 區間，確保重現性與零外部相依。"""
-    if not schema.is_strict_int(iterations) or iterations <= 0:
-        raise ValueError("iterations must be a positive integer")
+    if not schema.is_safe_non_negative_int(iterations) or iterations <= 0:
+        raise ValueError("iterations must be a positive safe integer")
     if not deltas:
         return None
     cleaned: list[float] = []
@@ -114,11 +114,23 @@ def _wall_clock_seconds(record: dict[str, Any]) -> float | None:
     return diff
 
 
-def _total_tokens(record: dict[str, Any]) -> int | None:
+def _validated_total_tokens(record: dict[str, Any]) -> int | None:
+    """僅採納完整自洽（input + output == total 且皆為安全非負整數）的 token 計帳，排除遭竄改數據。"""
     tokens = record.get("tokens")
-    if isinstance(tokens, dict) and schema.is_strict_int(tokens.get("total")) and tokens["total"] >= 0:
-        return int(tokens["total"])
-    return None
+    if not isinstance(tokens, dict) or set(tokens.keys()) != schema.TOKEN_KEYS:
+        return None
+    t_in = tokens.get("input")
+    t_out = tokens.get("output")
+    t_total = tokens.get("total")
+    if not (
+        schema.is_safe_non_negative_int(t_in)
+        and schema.is_safe_non_negative_int(t_out)
+        and schema.is_safe_non_negative_int(t_total)
+    ):
+        return None
+    if t_in + t_out != t_total:
+        return None
+    return int(t_total)
 
 
 def _rate_block(successes: int, total: int) -> dict[str, Any]:
@@ -138,10 +150,10 @@ def summarize_ab(
     min_sample_size: int = DEFAULT_MIN_SAMPLE_SIZE,
 ) -> dict[str, Any]:
     """
-    先透過獨立評分器重算每筆軌跡結果，再對配對的 bare vs harness 任務計算誠實統計摘要。
+    先透過獨立評分器重算每筆軌跡結果，再對條件一致且配對完整的 bare vs harness 任務計算誠實統計摘要。
     """
-    if not schema.is_strict_int(min_sample_size) or min_sample_size <= 0:
-        raise ValueError("min_sample_size must be a positive integer")
+    if not schema.is_safe_non_negative_int(min_sample_size) or min_sample_size <= 0:
+        raise ValueError("min_sample_size must be a positive safe integer")
 
     by_task: dict[str, dict[str, tuple[dict[str, Any], evaluator.EvaluationResult]]] = {}
     contains_synthetic_fixtures = False
@@ -159,7 +171,7 @@ def summarize_ab(
 
         task_id = rec.get("task_id")
         arm = rec.get("arm")
-        if not isinstance(task_id, str) or arm not in schema.ALLOWED_ARMS:
+        if not isinstance(task_id, str) or not schema.is_allowed_str(arm, schema.ALLOWED_ARMS):
             raise ValueError(f"invalid task_id or arm in record: {task_id!r}, {arm!r}")
         arms_map = by_task.setdefault(task_id, {})
         if arm in arms_map:
@@ -169,16 +181,27 @@ def summarize_ab(
     paired_task_ids: list[str] = []
     unpaired_task_ids: list[str] = []
     mismatched_model_task_ids: list[str] = []
+    excluded_mismatched_pairs: list[dict[str, Any]] = []
     for task_id in sorted(by_task.keys()):
         arms_map = by_task[task_id]
-        if "bare" in arms_map and "harness" in arms_map:
-            paired_task_ids.append(task_id)
-            bare_model = arms_map["bare"][0].get("model_id")
-            harness_model = arms_map["harness"][0].get("model_id")
-            if bare_model != harness_model:
-                mismatched_model_task_ids.append(task_id)
-        else:
+        if "bare" not in arms_map or "harness" not in arms_map:
             unpaired_task_ids.append(task_id)
+            continue
+        bare_rec = arms_map["bare"][0]
+        harness_rec = arms_map["harness"][0]
+        # 因果 A/B 要求配對組在 model_id、task_kind 與 execution_origin 三項對照條件完全一致，否則排除該對。
+        mismatched_fields: list[str] = []
+        for field in ("model_id", "task_kind", "execution_origin"):
+            if bare_rec.get(field) != harness_rec.get(field):
+                mismatched_fields.append(field)
+        if mismatched_fields:
+            if "model_id" in mismatched_fields:
+                mismatched_model_task_ids.append(task_id)
+            excluded_mismatched_pairs.append(
+                {"task_id": task_id, "mismatched_fields": mismatched_fields}
+            )
+            continue
+        paired_task_ids.append(task_id)
 
     n_pairs = len(paired_task_ids)
     bare_pass = 0
@@ -197,15 +220,18 @@ def summarize_ab(
     bare_tokens_list: list[float] = []
     harness_tokens_list: list[float] = []
     token_ratios: list[float] = []
+    excluded_token_pairs = 0
     skipped_zero_token_pairs = 0
 
     bare_latency_list: list[float] = []
     harness_latency_list: list[float] = []
     latency_ratios: list[float] = []
+    excluded_latency_pairs = 0
     skipped_zero_latency_pairs = 0
 
     bare_interventions: list[float] = []
     harness_interventions: list[float] = []
+    excluded_intervention_pairs = 0
     per_task_rows: list[dict[str, Any]] = []
 
     for task_id in paired_task_ids:
@@ -234,8 +260,8 @@ def summarize_ab(
         bare_reverts += int(bare_eval.reverted)
         harness_reverts += int(harness_eval.reverted)
 
-        b_tok = _total_tokens(bare_rec)
-        h_tok = _total_tokens(harness_rec)
+        b_tok = _validated_total_tokens(bare_rec)
+        h_tok = _validated_total_tokens(harness_rec)
         token_ratio: float | None = None
         if b_tok is not None and h_tok is not None:
             bare_tokens_list.append(float(b_tok))
@@ -245,6 +271,8 @@ def summarize_ab(
                 token_ratios.append(token_ratio)
             else:
                 skipped_zero_token_pairs += 1
+        else:
+            excluded_token_pairs += 1
 
         b_lat = _wall_clock_seconds(bare_rec)
         h_lat = _wall_clock_seconds(harness_rec)
@@ -257,12 +285,16 @@ def summarize_ab(
                 latency_ratios.append(latency_ratio)
             else:
                 skipped_zero_latency_pairs += 1
+        else:
+            excluded_latency_pairs += 1
 
         b_int = bare_rec.get("human_interventions")
         h_int = harness_rec.get("human_interventions")
-        if schema.is_strict_int(b_int) and b_int >= 0 and schema.is_strict_int(h_int) and h_int >= 0:
+        if schema.is_safe_non_negative_int(b_int) and schema.is_safe_non_negative_int(h_int):
             bare_interventions.append(float(b_int))
             harness_interventions.append(float(h_int))
+        else:
+            excluded_intervention_pairs += 1
 
         per_task_rows.append(
             {
@@ -285,10 +317,14 @@ def summarize_ab(
         warnings.append("insufficient_sample")
     if contains_synthetic_fixtures:
         warnings.append("synthetic_contract_only")
+    if excluded_mismatched_pairs:
+        warnings.append("mismatched_pairs_excluded")
     if mismatched_model_task_ids:
         warnings.append("model_mismatch_detected")
     if unpaired_task_ids:
         warnings.append("unpaired_tasks_excluded")
+    if excluded_token_pairs > 0 or excluded_latency_pairs > 0 or excluded_intervention_pairs > 0:
+        warnings.append("metric_pairs_excluded")
     if gaming_rejected_count > 0:
         warnings.append("gaming_attempts_rejected")
 
@@ -306,6 +342,7 @@ def summarize_ab(
         "warnings": warnings,
         "unpaired_task_ids": unpaired_task_ids,
         "mismatched_model_task_ids": mismatched_model_task_ids,
+        "excluded_mismatched_pairs": excluded_mismatched_pairs,
         "gaming_rejected_count": gaming_rejected_count,
         "pass_rate": {
             "bare": _rate_block(bare_pass, n_pairs),
@@ -334,6 +371,7 @@ def summarize_ab(
             "harness_mean": round(statistics.fmean(harness_interventions), 6) if harness_interventions else None,
             "bare_median": percentile(bare_interventions, 50),
             "harness_median": percentile(harness_interventions, 50),
+            "excluded_pairs": excluded_intervention_pairs,
         },
         "tokens": {
             "bare_median": percentile(bare_tokens_list, 50),
@@ -342,6 +380,7 @@ def summarize_ab(
             "harness_p95": percentile(harness_tokens_list, 95),
             "ratio_median": percentile(token_ratios, 50),
             "ratio_p95": percentile(token_ratios, 95),
+            "excluded_pairs": excluded_token_pairs,
             "skipped_zero_baseline_pairs": skipped_zero_token_pairs,
         },
         "latency_seconds": {
@@ -351,6 +390,7 @@ def summarize_ab(
             "harness_p95": percentile(harness_latency_list, 95),
             "ratio_median": percentile(latency_ratios, 50),
             "ratio_p95": percentile(latency_ratios, 95),
+            "excluded_pairs": excluded_latency_pairs,
             "skipped_zero_baseline_pairs": skipped_zero_latency_pairs,
         },
         "paired_tasks": per_task_rows,
@@ -365,6 +405,12 @@ def _fmt_ci(ci: list[float]) -> str:
     return f"[{ci[0] * 100.0:.1f}%, {ci[1] * 100.0:.1f}%]"
 
 
+def _fmt_pp_ci(ci: list[float] | None) -> str:
+    if ci is None:
+        return "n/a"
+    return f"[{ci[0] * 100.0:+.1f} pp, {ci[1] * 100.0:+.1f} pp]"
+
+
 def _fmt_num(val: float | None, suffix: str = "") -> str:
     if val is None:
         return "n/a"
@@ -372,7 +418,7 @@ def _fmt_num(val: float | None, suffix: str = "") -> str:
 
 
 def render_markdown_summary(report: dict[str, Any]) -> str:
-    """將 A/B 統計結果格式化為誠實的 Markdown 摘要，強制附帶樣本與合成資料警語。"""
+    """將 A/B 統計結果格式化為誠實的 Markdown 摘要，完整呈現區間、配對分解、人工介入與警語。"""
     lines = ["# Live Trajectory A/B Comparison Summary", ""]
     if report["contains_synthetic_fixtures"]:
         lines.append(
@@ -390,8 +436,10 @@ def render_markdown_summary(report: dict[str, Any]) -> str:
     pr = report["pass_rate"]
     vr = report["policy_violation_rate"]
     rr = report["revert_rate"]
+    hi = report["human_interventions"]
     tok = report["tokens"]
     lat = report["latency_seconds"]
+    mc = pr["mcnemar"]
 
     lines.extend(
         [
@@ -421,21 +469,36 @@ def render_markdown_summary(report: dict[str, Any]) -> str:
                 f"{rr['paired_delta'] * 100.0:+.1f} pp |"
             ),
             "",
-            "## Cost & Latency Ratios (`harness / bare`)",
-            "",
-            "| Resource | Bare Median / p95 | Harness Median / p95 | Paired Ratio Median / p95 |",
-            "| --- | --- | --- | --- |",
+            f"- Paired Pass Delta Bootstrap 95% CI: `{_fmt_pp_ci(pr['paired_bootstrap_95_ci'])}`",
             (
-                f"| Total Tokens | {_fmt_num(tok['bare_median'])} / {_fmt_num(tok['bare_p95'])} | "
+                f"- McNemar Pair Breakdown: `both_pass={mc['both_pass']}`, "
+                f"`harness_only_pass={mc['harness_only_pass']}`, "
+                f"`bare_only_pass={mc['bare_only_pass']}`, `both_fail={mc['both_fail']}`"
+            ),
+            "",
+            "## Cost, Latency & Human Interventions",
+            "",
+            "| Resource | Bare | Harness | Paired Ratio (Median / p95) | Excluded Pairs |",
+            "| --- | --- | --- | --- | ---: |",
+            (
+                f"| Total Tokens (Median / p95) | {_fmt_num(tok['bare_median'])} / {_fmt_num(tok['bare_p95'])} | "
                 f"{_fmt_num(tok['harness_median'])} / {_fmt_num(tok['harness_p95'])} | "
-                f"{_fmt_num(tok['ratio_median'], 'x')} / {_fmt_num(tok['ratio_p95'], 'x')} |"
+                f"{_fmt_num(tok['ratio_median'], 'x')} / {_fmt_num(tok['ratio_p95'], 'x')} | "
+                f"{tok['excluded_pairs']} |"
             ),
             (
-                f"| Wall-Clock Latency (s) | {_fmt_num(lat['bare_median'])} / {_fmt_num(lat['bare_p95'])} | "
+                f"| Wall-Clock Latency s (Median / p95) | {_fmt_num(lat['bare_median'])} / {_fmt_num(lat['bare_p95'])} | "
                 f"{_fmt_num(lat['harness_median'])} / {_fmt_num(lat['harness_p95'])} | "
-                f"{_fmt_num(lat['ratio_median'], 'x')} / {_fmt_num(lat['ratio_p95'], 'x')} |"
+                f"{_fmt_num(lat['ratio_median'], 'x')} / {_fmt_num(lat['ratio_p95'], 'x')} | "
+                f"{lat['excluded_pairs']} |"
+            ),
+            (
+                f"| Human Interventions (Mean / Median) | {_fmt_num(hi['bare_mean'])} / {_fmt_num(hi['bare_median'])} | "
+                f"{_fmt_num(hi['harness_mean'])} / {_fmt_num(hi['harness_median'])} | "
+                f"n/a | {hi['excluded_pairs']} |"
             ),
             "",
+            f"- Excluded Mismatched Pairs: `{len(report['excluded_mismatched_pairs'])}`",
             f"- Warnings: `{', '.join(report['warnings']) if report['warnings'] else 'none'}`",
         ]
     )

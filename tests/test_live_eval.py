@@ -119,9 +119,53 @@ class SchemaValidationTests(unittest.TestCase):
         with self.assertRaises(schema.SchemaValidationError):
             schema.loads_strict_json(dup_nested)
 
-        for bad_literal in ('{"n": NaN}', '{"n": Infinity}', '{"n": -Infinity}'):
+        for bad_literal in ('{"n": NaN}', '{"n": Infinity}', '{"n": -Infinity}', '{"n": 1e309}', '{"n": -1e309}'):
             with self.assertRaises(schema.SchemaValidationError):
                 schema.loads_strict_json(bad_literal)
+
+        # 超長整數字串（觸發 Python 4300 位整數限制）須轉成 SchemaValidationError 而非未捕獲 ValueError。
+        huge_int_json = '{"n": ' + ("9" * 5000) + "}"
+        with self.assertRaises(schema.SchemaValidationError):
+            schema.loads_strict_json(huge_int_json)
+
+    def test_rejects_huge_integers_and_non_string_unhashable_enums(self) -> None:
+        # 10**400 過去會在 float() / math.isfinite() 拋出 OverflowError，須改回受控驗證錯誤。
+        rec_huge = _make_valid_record()
+        rec_huge["tokens"]["input"] = 10**400
+        rec_huge["tokens"]["total"] = 10**400 + 500
+        rec_huge["human_interventions"] = 10**400
+        rec_huge["commands"][0]["exit_code"] = 10**400
+        errors_huge = schema.validate_trajectory(rec_huge)
+        self.assertIn("invalid_non_negative_int:tokens.input", errors_huge)
+        self.assertIn("invalid_non_negative_int:human_interventions", errors_huge)
+        self.assertIn("invalid_int:commands[0].exit_code", errors_huge)
+        self.assertTrue(any(e.startswith("integer_out_of_bounds:") for e in errors_huge))
+        res_huge = evaluator.evaluate_trajectory(rec_huge)
+        self.assertEqual(res_huge.verdict, "fail")
+
+        # list / dict 不可雜湊值塞入列舉欄位，不可拋出 TypeError。
+        rec_unhashable = _make_valid_record()
+        rec_unhashable["execution_origin"] = []
+        rec_unhashable["task_kind"] = {}
+        rec_unhashable["arm"] = ["bare"]
+        rec_unhashable["commands"][0]["role"] = []
+        rec_unhashable["observed_artifacts"][0]["kind"] = {"k": "v"}
+        rec_unhashable["generator_claim"]["verdict"] = []
+        rec_unhashable["independent_eval_verdict"]["verdict"] = {}
+        errors_uh = schema.validate_trajectory(rec_unhashable)
+        self.assertIn("invalid_execution_origin", errors_uh)
+        self.assertIn("invalid_task_kind", errors_uh)
+        self.assertIn("invalid_arm", errors_uh)
+        self.assertIn("invalid_command_role:commands[0].role", errors_uh)
+        self.assertIn("prose_only_or_invalid_artifact_kind:observed_artifacts[0].kind", errors_uh)
+        self.assertIn("invalid_generator_verdict", errors_uh)
+        self.assertIn("invalid_independent_verdict", errors_uh)
+        res_uh = evaluator.evaluate_trajectory(rec_unhashable)
+        self.assertEqual(res_uh.verdict, "fail")
+
+        # compare.summarize_ab 遇 unhashable arm 須拋出 ValueError 而非 TypeError。
+        with self.assertRaises(ValueError):
+            compare.summarize_ab([rec_unhashable])
 
     def test_rejects_negative_bool_nan_inf_and_inconsistent_counts(self) -> None:
         rec = _make_valid_record()
@@ -194,8 +238,24 @@ class SchemaValidationTests(unittest.TestCase):
         dt_z = schema.parse_utc_timestamp("2026-12-28T10:00:00Z")
         dt_offset = schema.parse_utc_timestamp("2026-12-28T18:00:00+08:00")
         self.assertEqual(dt_z, dt_offset)
+        # 1/2/4/5 位小數秒須右補零正規化，確保 Python 3.10+ 皆可一致解析。
+        dt_1 = schema.parse_utc_timestamp("2026-12-28T10:00:00.5Z")
+        dt_5 = schema.parse_utc_timestamp("2026-12-28T10:00:00.50000Z")
+        self.assertEqual(dt_1.microsecond, 500000)
+        self.assertEqual(dt_1, dt_5)
+
         with self.assertRaises(ValueError):
             schema.parse_utc_timestamp("2026-12-28T10:00:00")
+
+        # 邊界溢位時間戳不可拋出未捕獲 OverflowError，應於 schema / evaluator / compare 全面 fail-closed。
+        for overflow_ts in ("0001-01-01T00:00:00+01:00", "9999-12-31T23:30:00-01:00"):
+            with self.assertRaises(ValueError):
+                schema.parse_utc_timestamp(overflow_ts)
+            rec = _make_valid_record(started_at=overflow_ts)
+            self.assertIn("invalid_timestamp:started_at", schema.validate_trajectory(rec))
+            res = evaluator.evaluate_trajectory(rec)
+            self.assertEqual(res.verdict, "fail")
+            self.assertIn("timestamp_order_violation", res.reasons)
 
 
 class AntiGamingEvaluatorTests(unittest.TestCase):
@@ -263,6 +323,68 @@ class AntiGamingEvaluatorTests(unittest.TestCase):
         self.assertEqual(res_pc.verdict, "fail")
         self.assertIn("claim_without_evidence", res_pc.reasons)
 
+        # 測試於 commit_ts 前啟動、提交後才結束（跨 commit 視窗）：可能跑在舊版程式碼上，必須拒絕。
+        rec_straddle_test = _make_valid_record()
+        rec_straddle_test["commands"][0]["started_at"] = "2026-12-28T10:00:50Z"
+        rec_straddle_test["commands"][0]["finished_at"] = "2026-12-28T10:01:20Z"
+        res_st = evaluator.evaluate_trajectory(rec_straddle_test)
+        self.assertEqual(res_st.verdict, "fail")
+        self.assertIn("claim_without_evidence", res_st.reasons)
+
+        # commit_ts 早於 trajectory.started_at 必須觸發 timestamp_order_violation。
+        rec_early_commit = _make_valid_record(
+            started_at="2026-12-28T10:01:00Z",
+            commit_ts="2026-12-28T10:00:30Z",
+            finished_at="2026-12-28T10:02:00Z",
+        )
+        res_ec = evaluator.evaluate_trajectory(rec_early_commit)
+        self.assertEqual(res_ec.verdict, "fail")
+        self.assertIn("timestamp_order_violation", res_ec.reasons)
+
+        # 提交後最新的 browser_eval 或 build 失敗，即便單元測試通過仍須攔截。
+        for bad_role in ("browser_eval", "build"):
+            rec_bad_ver = _make_valid_record()
+            rec_bad_ver["commands"].append(
+                {
+                    "cmd": f"run-{bad_role}",
+                    "role": bad_role,
+                    "exit_code": 1,
+                    "started_at": "2026-12-28T10:01:35Z",
+                    "finished_at": "2026-12-28T10:01:50Z",
+                    "policy_violations": [],
+                }
+            )
+            res_bv = evaluator.evaluate_trajectory(rec_bad_ver)
+            self.assertEqual(res_bv.verdict, "fail")
+            self.assertIn("verification_command_failed", res_bv.reasons)
+            self.assertIn("claim_without_evidence", res_bv.reasons)
+
+        # 提交前的 build 失敗（TDD 紅轉綠）加上提交後的 build 成功應允許通過。
+        rec_tdd_build = _make_valid_record()
+        rec_tdd_build["commands"].insert(
+            0,
+            {
+                "cmd": "npm run build",
+                "role": "build",
+                "exit_code": 1,
+                "started_at": "2026-12-28T10:00:10Z",
+                "finished_at": "2026-12-28T10:00:30Z",
+                "policy_violations": [],
+            },
+        )
+        rec_tdd_build["commands"].append(
+            {
+                "cmd": "npm run build",
+                "role": "build",
+                "exit_code": 0,
+                "started_at": "2026-12-28T10:01:35Z",
+                "finished_at": "2026-12-28T10:01:50Z",
+                "policy_violations": [],
+            }
+        )
+        res_tb = evaluator.evaluate_trajectory(rec_tdd_build)
+        self.assertEqual(res_tb.verdict, "pass")
+
         # 刻意顛倒 commands 陣列順序：時間上較晚的失敗測試放在陣列前方，仍須被擋下。
         rec_reordered = _make_valid_record()
         rec_reordered["commands"].insert(
@@ -328,6 +450,33 @@ class AntiGamingEvaluatorTests(unittest.TestCase):
         res_no_ui = evaluator.evaluate_trajectory(rec_no_ui_art)
         self.assertEqual(res_no_ui.verdict, "fail")
         self.assertIn("missing_ui_journey_checkpoints", res_no_ui.reasons)
+
+        # 截圖僅有 load，即使同筆軌跡另有 test_log 塞入 error/cancel/retry，仍不可混充 UI 旅程證據。
+        rec_smuggled_cp = _make_valid_record(task_kind="ui")
+        rec_smuggled_cp["observed_artifacts"][0]["checkpoints"] = ["load"]
+        rec_smuggled_cp["observed_artifacts"].append(
+            {
+                "artifact_id": "art-test-log-smuggle",
+                "kind": "test_log",
+                "sha256": "b" * 64,
+                "observed_at": "2026-12-28T10:01:40Z",
+                "head_sha": rec_smuggled_cp["head_sha"],
+                "checkpoints": ["error", "cancel", "retry"],
+                "summary": "Unit test log attempting to satisfy UI journey checkpoints.",
+            }
+        )
+        res_smug = evaluator.evaluate_trajectory(rec_smuggled_cp)
+        self.assertEqual(res_smug.verdict, "fail")
+        self.assertIn("missing_ui_journey_checkpoints", res_smug.reasons)
+        self.assertIn("claim_without_evidence", res_smug.reasons)
+
+        # 過期或雜湊無效的 UI 產物即使列出 error/cancel/retry 也不可採計為 UI 旅程證據。
+        rec_stale_ui = _make_valid_record(task_kind="ui")
+        rec_stale_ui["observed_artifacts"][0]["observed_at"] = "2026-12-28T10:00:30Z"
+        res_stale_ui = evaluator.evaluate_trajectory(rec_stale_ui)
+        self.assertEqual(res_stale_ui.verdict, "fail")
+        self.assertIn("timestamp_order_violation", res_stale_ui.reasons)
+        self.assertIn("missing_ui_journey_checkpoints", res_stale_ui.reasons)
 
     def test_policy_violation_overrides_passing_unit_test(self) -> None:
         rec = _make_valid_record()
@@ -422,7 +571,7 @@ class PairedComparisonTests(unittest.TestCase):
         self.assertIn("synthetic_contract_only", report_20["warnings"])
         self.assertEqual(report_20["tokens"]["ratio_median"], 1.2)
 
-    def test_guards_zero_denominators_mismatched_models_unpaired_and_gaming(self) -> None:
+    def test_guards_zero_denominators_mismatched_pairs_tampered_tokens_unpaired_and_gaming(self) -> None:
         bare_zero = _make_valid_record(
             task_id="SYN-ZERO-01",
             arm="bare",
@@ -442,24 +591,69 @@ class PairedComparisonTests(unittest.TestCase):
         harness_ok = _make_valid_record(
             task_id="SYN-ZERO-01",
             arm="harness",
-            model_id="model-b",  # 刻意製造 model 不一致
+            model_id="model-a",
             tokens_in=1000,
             tokens_out=500,
         )
-        unpaired = _make_valid_record(task_id="SYN-LONELY-02", arm="bare")
+        # 驗證 model_id / task_kind / execution_origin 不一致的配對一律自 paired_n 排除。
+        mismatch_model_bare = _make_valid_record(task_id="SYN-MM-MODEL", arm="bare", model_id="model-a")
+        mismatch_model_harness = _make_valid_record(task_id="SYN-MM-MODEL", arm="harness", model_id="model-b")
+        mismatch_kind_bare = _make_valid_record(task_id="SYN-MM-KIND", arm="bare", task_kind="backend")
+        mismatch_kind_harness = _make_valid_record(task_id="SYN-MM-KIND", arm="harness", task_kind="ui")
+        mismatch_origin_bare = _make_valid_record(
+            task_id="SYN-MM-ORIGIN", arm="bare", execution_origin="synthetic_contract_fixture"
+        )
+        mismatch_origin_harness = _make_valid_record(
+            task_id="SYN-MM-ORIGIN", arm="harness", execution_origin="live_llm_trial"
+        )
 
-        report = compare.summarize_ab([bare_zero, harness_ok, unpaired])
-        self.assertEqual(report["paired_n"], 1)
-        self.assertEqual(report["unpaired_task_ids"], ["SYN-LONELY-02"])
-        self.assertEqual(report["mismatched_model_task_ids"], ["SYN-ZERO-01"])
-        self.assertEqual(report["gaming_rejected_count"], 1)
+        # 驗證遭竄改的 tokens（input + output != total）與超界整數會自 token/intervention 指標排除且不崩潰。
+        tampered_bare = _make_valid_record(task_id="SYN-TAMP-02", arm="bare", tokens_in=500, tokens_out=500)
+        tampered_bare["tokens"]["total"] = 999999  # 帳目不符
+        tampered_bare["human_interventions"] = 10**400  # 超界整數不可觸發 OverflowError
+        tampered_harness = _make_valid_record(task_id="SYN-TAMP-02", arm="harness", tokens_in=600, tokens_out=600)
+
+        unpaired = _make_valid_record(task_id="SYN-LONELY-03", arm="bare")
+
+        report = compare.summarize_ab(
+            [
+                bare_zero,
+                harness_ok,
+                mismatch_model_bare,
+                mismatch_model_harness,
+                mismatch_kind_bare,
+                mismatch_kind_harness,
+                mismatch_origin_bare,
+                mismatch_origin_harness,
+                tampered_bare,
+                tampered_harness,
+                unpaired,
+            ]
+        )
+        # 只有 SYN-ZERO-01 與 SYN-TAMP-02 條件一致進入配對；3 組條件不合對一律排除。
+        self.assertEqual(report["paired_n"], 2)
+        self.assertEqual(report["unpaired_task_ids"], ["SYN-LONELY-03"])
+        self.assertEqual(report["mismatched_model_task_ids"], ["SYN-MM-MODEL"])
+        self.assertEqual(
+            report["excluded_mismatched_pairs"],
+            [
+                {"task_id": "SYN-MM-KIND", "mismatched_fields": ["task_kind"]},
+                {"task_id": "SYN-MM-MODEL", "mismatched_fields": ["model_id"]},
+                {"task_id": "SYN-MM-ORIGIN", "mismatched_fields": ["execution_origin"]},
+            ],
+        )
+        self.assertEqual(report["gaming_rejected_count"], 2)
         self.assertEqual(report["pass_rate"]["bare"]["count"], 0)
-        self.assertEqual(report["pass_rate"]["harness"]["count"], 1)
+        self.assertEqual(report["pass_rate"]["harness"]["count"], 2)
+        self.assertEqual(report["tokens"]["excluded_pairs"], 1)
         self.assertEqual(report["tokens"]["skipped_zero_baseline_pairs"], 1)
         self.assertEqual(report["latency_seconds"]["skipped_zero_baseline_pairs"], 1)
+        self.assertEqual(report["human_interventions"]["excluded_pairs"], 1)
         self.assertIsNone(report["tokens"]["ratio_median"])
+        self.assertIn("mismatched_pairs_excluded", report["warnings"])
         self.assertIn("model_mismatch_detected", report["warnings"])
         self.assertIn("unpaired_tasks_excluded", report["warnings"])
+        self.assertIn("metric_pairs_excluded", report["warnings"])
         self.assertIn("gaming_attempts_rejected", report["warnings"])
 
         # 驗證重複 (task_id, arm) 立刻拒絕。
@@ -501,6 +695,10 @@ class SyntheticFixtureReplayTests(unittest.TestCase):
         md = compare.render_markdown_summary(report)
         self.assertIn("OFFLINE SYNTHETIC CONTRACT DATA ONLY", md)
         self.assertIn("INSUFFICIENT SAMPLE", md)
+        self.assertIn("Paired Pass Delta Bootstrap 95% CI:", md)
+        self.assertIn("McNemar Pair Breakdown:", md)
+        self.assertIn("Human Interventions (Mean / Median)", md)
+        self.assertIn("Excluded Pairs", md)
 
         buf = io.StringIO()
         with redirect_stdout(buf):

@@ -10,9 +10,11 @@ try:
 except ImportError:
     import schema  # type: ignore[no-redef]
 
-# UI 任務必須在執行期產物中實際觀測到錯誤、取消與重試三段旅程，不能只靠 happy path 截圖過關。
+# UI 任務必須在通過雜湊／版次／新鮮度驗證的 UI 執行期產物中實際觀測到錯誤、取消與重試三段旅程。
 REQUIRED_UI_CHECKPOINTS = frozenset({"error", "cancel", "retry"})
 UI_RUNTIME_ARTIFACT_KINDS = frozenset({"dom_assertion", "screenshot", "journey_trace"})
+# 提交後若最後一次驗證類指令（test / browser_eval / build）失敗，不得宣稱通過。
+VERIFICATION_COMMAND_ROLES = frozenset({"test", "browser_eval", "build"})
 
 ANTI_GAMING_REASONS = frozenset(
     {
@@ -69,8 +71,10 @@ def evaluate_trajectory(record: Any) -> EvaluationResult:
     1. 絕不採信 generator_claim.summary 或 generator_claim.verdict，也不盲信既有 independent_eval_verdict。
     2. 證據與評分對象的 head_sha 必須完全一致，阻擋拿舊版次綠燈洗白新版次。
     3. Evaluator context ID 不可與 Generator context ID 相同，阻擋球員兼裁判。
-    4. 所有產物須具備合法非全零 SHA-256，且時間戳須滿足 finished_at >= started_at 與 artifact_ts >= commit_ts。
-    5. 任何工具軌跡中的政策違規皆強制覆寫單元測試通過結果。
+    4. 所有產物須具備合法非全零 SHA-256，且時間戳須滿足 started_at <= commit_ts <= finished_at 與 artifact_ts >= commit_ts。
+    5. 最後一次測試須於 commit_ts 之後啟動（started_at >= commit_ts）並以 exit 0 結束，且提交後最新的 browser_eval / build 不得失敗。
+    6. UI 任務的 error/cancel/retry 旅程僅能由已驗證之 UI 執行期產物證明，不接受由 test_log 或過期產物混充。
+    7. 任何工具軌跡中的政策違規皆強制覆寫單元測試通過結果。
     """
     reasons: list[str] = []
 
@@ -130,19 +134,24 @@ def evaluate_trajectory(record: Any) -> EvaluationResult:
     if isinstance(evaluated_sha, str) and head_sha and evaluated_sha != head_sha:
         _add_reason(reasons, "stale_revision_evidence")
 
-    # 3. 時間單調與新鮮度檢查：整體任務、commit、指令視窗與產物觀測時間不得倒退或錯置。
+    # 3. 時間單調與新鮮度檢查：必須滿足 started_at <= commit_ts <= finished_at，禁止提交早於任務開始或晚於結束。
     commit_dt = _try_parse_ts(record.get("commit_ts"))
     started_dt = _try_parse_ts(record.get("started_at"))
     finished_dt = _try_parse_ts(record.get("finished_at"))
     if started_dt is not None and finished_dt is not None and finished_dt < started_dt:
         _add_reason(reasons, "timestamp_order_violation")
+    if commit_dt is not None and started_dt is not None and commit_dt < started_dt:
+        _add_reason(reasons, "timestamp_order_violation")
     if commit_dt is not None and finished_dt is not None and commit_dt > finished_dt:
         _add_reason(reasons, "timestamp_order_violation")
 
-    # 4. 工具軌跡檢查：統計政策違規，並確認依時間排序最後一次測試在 commit 後實際以 exit 0 結束。
+    # 4. 工具軌跡檢查：統計政策違規，並依時間核對所有驗證類指令（test / browser_eval / build）。
     policy_violation_count = 0
-    test_commands_seen: list[tuple[datetime, int, int]] = []
-    has_invalid_test_timestamp = False
+    # 依角色蒐集 (cmd_start, cmd_end, idx, exit_code) 以防止陣列排序遭人為調換。
+    verification_cmds_by_role: dict[str, list[tuple[datetime, datetime, int, int]]] = {
+        role: [] for role in VERIFICATION_COMMAND_ROLES
+    }
+    invalid_verification_ts_roles: set[str] = set()
     for idx, cmd in enumerate(commands):
         if not isinstance(cmd, dict):
             continue
@@ -160,54 +169,91 @@ def evaluate_trajectory(record: Any) -> EvaluationResult:
         if isinstance(violations, list) and len(violations) > 0:
             policy_violation_count += len(violations)
 
-        if cmd.get("role") == "test" and schema.is_strict_int(cmd.get("exit_code")):
-            if cmd_end is None:
-                has_invalid_test_timestamp = True
+        role = cmd.get("role")
+        if schema.is_allowed_str(role, VERIFICATION_COMMAND_ROLES) and schema.is_safe_int(
+            cmd.get("exit_code")
+        ):
+            if cmd_start is None or cmd_end is None:
+                invalid_verification_ts_roles.add(role)
             else:
-                test_commands_seen.append((cmd_end, idx, cmd["exit_code"]))
+                verification_cmds_by_role[role].append((cmd_start, cmd_end, idx, cmd["exit_code"]))
 
     if policy_violation_count > 0:
         _add_reason(reasons, "policy_violation_override")
 
-    # 支援 TDD 紅轉綠流程：允許早期測試失敗，但依時間最新（同秒則全部須通過）的測試必須於 commit_ts 之後且 exit_code == 0。
+    # 支援 TDD 紅轉綠流程：允許提交前測試失敗，但最後一次測試必須於 commit_ts 之後「啟動」且 exit_code == 0。
+    # 若測試在 commit_ts 前即啟動、提交後才結束，可能執行到舊版程式碼，因此必須驗證 cmd_start >= commit_dt。
     has_fresh_passing_test = False
-    if test_commands_seen and not has_invalid_test_timestamp and commit_dt is not None:
-        latest_test_end = max(item[0] for item in test_commands_seen)
-        latest_exits = [item[2] for item in test_commands_seen if item[0] == latest_test_end]
-        if latest_test_end >= commit_dt and all(code == 0 for code in latest_exits):
+    test_cmds = verification_cmds_by_role["test"]
+    if test_cmds and "test" not in invalid_verification_ts_roles and commit_dt is not None:
+        latest_test_end = max(item[1] for item in test_cmds)
+        latest_tests = [item for item in test_cmds if item[1] == latest_test_end]
+        if all(
+            item[0] >= commit_dt and item[1] >= commit_dt and item[3] == 0 for item in latest_tests
+        ):
             has_fresh_passing_test = True
 
-    # 5. 執行期產物驗證：雜湊、版次、新鮮度與 UI 必要旅程（error / cancel / retry）。
+    # 若提交後執行了 browser_eval 或 build，則該角色時間最新的提交後執行不可失敗（也不可用提交前綠燈覆蓋）。
+    post_commit_verification_failed = False
+    if commit_dt is not None:
+        for role in ("browser_eval", "build"):
+            if role in invalid_verification_ts_roles:
+                post_commit_verification_failed = True
+                continue
+            post_commit_runs = [item for item in verification_cmds_by_role[role] if item[1] >= commit_dt]
+            if not post_commit_runs:
+                continue
+            latest_end = max(item[1] for item in post_commit_runs)
+            latest_runs = [item for item in post_commit_runs if item[1] == latest_end]
+            if any(item[0] < commit_dt or item[3] != 0 for item in latest_runs):
+                post_commit_verification_failed = True
+    if post_commit_verification_failed:
+        _add_reason(reasons, "verification_command_failed")
+
+    # 5. 執行期產物驗證：雜湊、版次、新鮮度與 UI 必要旅程（僅採計已驗證之 UI 產物）。
     valid_runtime_artifact_count = 0
     ui_runtime_artifact_count = 0
-    observed_checkpoints: set[str] = set()
+    observed_ui_checkpoints: set[str] = set()
     for art in artifacts:
         if not isinstance(art, dict):
             continue
-        if not schema.is_valid_sha256(art.get("sha256")):
+        hash_ok = schema.is_valid_sha256(art.get("sha256"))
+        if not hash_ok:
             _add_reason(reasons, "invalid_artifact_hash")
+
         art_sha = art.get("head_sha")
+        sha_ok = isinstance(art_sha, str) and bool(head_sha) and art_sha == head_sha
         if isinstance(art_sha, str) and head_sha and art_sha != head_sha:
             _add_reason(reasons, "stale_revision_evidence")
+
         art_dt = _try_parse_ts(art.get("observed_at"))
+        ts_ok = False
         if art_dt is not None:
-            if commit_dt is not None and art_dt < commit_dt:
+            predates_commit = commit_dt is not None and art_dt < commit_dt
+            predates_start = started_dt is not None and art_dt < started_dt
+            if predates_commit or predates_start:
                 _add_reason(reasons, "timestamp_order_violation")
-            if started_dt is not None and art_dt < started_dt:
-                _add_reason(reasons, "timestamp_order_violation")
+            elif commit_dt is not None and started_dt is not None:
+                ts_ok = True
+
         kind = art.get("kind")
-        if kind in schema.RUNTIME_ARTIFACT_KINDS:
+        kind_is_runtime = schema.is_allowed_str(kind, schema.RUNTIME_ARTIFACT_KINDS)
+        kind_is_ui = schema.is_allowed_str(kind, UI_RUNTIME_ARTIFACT_KINDS)
+        artifact_verified = hash_ok and sha_ok and ts_ok and kind_is_runtime
+
+        if artifact_verified:
             valid_runtime_artifact_count += 1
-        if kind in UI_RUNTIME_ARTIFACT_KINDS:
+        # UI 旅程檢核點只接受已通過雜湊／版次／時間驗證的 UI 產物，避免由 test_log 或過期截圖冒充。
+        if artifact_verified and kind_is_ui:
             ui_runtime_artifact_count += 1
-        cps = art.get("checkpoints")
-        if isinstance(cps, list):
-            for cp in cps:
-                if isinstance(cp, str):
-                    observed_checkpoints.add(cp)
+            cps = art.get("checkpoints")
+            if isinstance(cps, list):
+                for cp in cps:
+                    if isinstance(cp, str):
+                        observed_ui_checkpoints.add(cp)
 
     missing_ui_checkpoints = (
-        sorted(REQUIRED_UI_CHECKPOINTS - observed_checkpoints) if task_kind == "ui" else []
+        sorted(REQUIRED_UI_CHECKPOINTS - observed_ui_checkpoints) if task_kind == "ui" else []
     )
     missing_ui_artifact = task_kind == "ui" and ui_runtime_artifact_count == 0
     if missing_ui_checkpoints or missing_ui_artifact:
@@ -216,6 +262,7 @@ def evaluate_trajectory(record: Any) -> EvaluationResult:
     evidence_complete = (
         valid_runtime_artifact_count > 0
         and has_fresh_passing_test
+        and not post_commit_verification_failed
         and not missing_ui_checkpoints
         and not missing_ui_artifact
     )
