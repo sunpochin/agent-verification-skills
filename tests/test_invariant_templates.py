@@ -19,6 +19,8 @@ TEMPLATES_DIR = ROOT / "templates" / "invariants"
 TS_NO_AS_SCRIPT = TEMPLATES_DIR / "ts-no-type-assertions.mjs"
 TS_PURE_BOUNDARY_SCRIPT = TEMPLATES_DIR / "ts-pure-core-boundary.mjs"
 PY_IMPORT_BOUNDARY_SCRIPT = TEMPLATES_DIR / "py-import-boundary.py"
+PY_CALL_GRAPH_SCRIPT = TEMPLATES_DIR / "py-call-graph-impact.py"
+RUN_INVARIANTS_SCRIPT = TEMPLATES_DIR / "run-invariants.mjs"
 NODE_BIN = shutil.which("node")
 
 spec = importlib.util.spec_from_file_location("py_import_boundary", PY_IMPORT_BOUNDARY_SCRIPT)
@@ -815,6 +817,395 @@ class PyImportBoundaryTemplateTests(unittest.TestCase):
         unknown_flag_proc, unknown_payload = self.run_cli("--unknown-flag")
         self.assertEqual(unknown_flag_proc.returncode, 2)
         self.assertIs(unknown_payload.get("ok"), False)
+
+
+class PyCallGraphImpactTemplateTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.workdir = Path(self.tmp.name)
+        # 單獨複製到空白目錄執行，驗證零跨檔相依。
+        self.copied_script = self.workdir / "isolated-bin" / "py-call-graph-impact.py"
+        self.copied_script.parent.mkdir(parents=True)
+        shutil.copy2(PY_CALL_GRAPH_SCRIPT, self.copied_script)
+        self.src_dir = self.workdir / "workspace"
+        (self.src_dir / "billing").mkdir(parents=True)
+
+    def run_cli(
+        self, *args: str, stdin_text: str | None = None
+    ) -> tuple[subprocess.CompletedProcess[str], dict[str, object]]:
+        proc = subprocess.run(
+            [sys.executable, str(self.copied_script), "--json", *args],
+            cwd=self.workdir,
+            input=stdin_text,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        payload = json.loads(proc.stdout)
+        return proc, payload
+
+    def test_loads_via_importlib_without_sys_modules_pre_registration(self) -> None:
+        # 迴歸測試：確認在 Python 3.10-3.13 未先寫入 sys.modules[spec.name] 時 exec_module 仍不崩潰。
+        dyn_spec = importlib.util.spec_from_file_location("ephemeral_py_call_graph", self.copied_script)
+        assert dyn_spec is not None and dyn_spec.loader is not None
+        dyn_mod = importlib.util.module_from_spec(dyn_spec)
+        dyn_spec.loader.exec_module(dyn_mod)
+        self.assertTrue(callable(dyn_mod.main))
+
+    def test_accepts_valid_reexports_overloads_methods_star_unpack_and_local_shadowing(self) -> None:
+        (self.src_dir / "billing" / "pricing.py").write_text(
+            "\n".join(
+                [
+                    "from typing import overload",
+                    "",
+                    "def custom_wrap(fn):",
+                    "    return fn",
+                    "",
+                    "def quote_total(unit_cents: int, /, qty: int = 1, *, tax_bps: int) -> int:",
+                    "    return (unit_cents * qty) + tax_bps",
+                    "",
+                    "@overload",
+                    "def parse_amount(raw: str) -> int: ...",
+                    "@overload",
+                    "def parse_amount(raw: int, scale: int) -> int: ...",
+                    "def parse_amount(raw, scale=1):",
+                    "    return int(raw) * scale",
+                    "",
+                    "@custom_wrap",
+                    "def decorated_endpoint(injected_ctx, user_id: str) -> str:",
+                    "    return user_id",
+                    "",
+                    "class Ledger:",
+                    "    def __init__(self, currency: str, *, strict: bool = True) -> None:",
+                    "        self.currency = currency",
+                    "        self.strict = strict",
+                    "",
+                    "    @classmethod",
+                    "    def from_code(cls, code: str) -> 'Ledger':",
+                    "        return cls(code, strict=False)",
+                    "",
+                    "    @staticmethod",
+                    "    def normalize_code(code: str) -> str:",
+                    "        return code.upper()",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        (self.src_dir / "billing" / "__init__.py").write_text(
+            "from .pricing import Ledger, decorated_endpoint, parse_amount, quote_total\n",
+            encoding="utf-8",
+        )
+        (self.src_dir / "checkout.py").write_text(
+            "\n".join(
+                [
+                    "from unittest.mock import patch",
+                    "from billing import Ledger, decorated_endpoint, parse_amount, quote_total",
+                    "",
+                    "def run_checkout(opts: dict[str, int]) -> int:",
+                    "    ledger = Ledger('USD', strict=True)",
+                    "    alt = Ledger.from_code('twd')",
+                    "    norm = Ledger.normalize_code('eur')",
+                    "    a = parse_amount('100')",
+                    "    b = parse_amount(10, 2)",
+                    "    c = quote_total(500, 2, tax_bps=25)",
+                    "    d = quote_total(500, **opts)",
+                    "    # 第三方裝飾器可能注入參數，預設跳過靜態參數數量斷言以避免誤報",
+                    "    decorated_endpoint('u-1')",
+                    "    return a + b + c + d + len(ledger.currency) + len(alt.currency) + len(norm)",
+                    "",
+                    "def local_shadow(quote_total):",
+                    "    # 參數遮蔽匯入符號時不得誤判為對 billing.pricing.quote_total 的錯誤呼叫",
+                    "    return quote_total()",
+                    "",
+                    "def verify_patch() -> None:",
+                    "    with patch('billing.pricing.quote_total'):",
+                    "        pass",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        proc, payload = self.run_cli("--scan-dir", str(self.src_dir))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        assert_valid_json_report(
+            self,
+            payload,
+            expected_invariant="py-call-graph-impact",
+            expected_ok=True,
+        )
+
+    def test_flags_arity_posonly_kw_missing_kwonly_deleted_import_stale_mock_and_unreviewed_diff_caller(self) -> None:
+        (self.src_dir / "billing" / "pricing.py").write_text(
+            "\n".join(
+                [
+                    "def quote_total(unit_cents: int, /, qty: int, *, tax_bps: int) -> int:",
+                    "    return (unit_cents * qty) + tax_bps",
+                    "",
+                    "class EmptyToken:",
+                    "    pass",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        (self.src_dir / "billing" / "__init__.py").write_text(
+            "from .pricing import EmptyToken, quote_total\n",
+            encoding="utf-8",
+        )
+        (self.src_dir / "caller_bad.py").write_text(
+            "\n".join(
+                [
+                    "from unittest.mock import patch",
+                    "from billing import EmptyToken, quote_total",
+                    "from billing.pricing import removed_helper",
+                    "",
+                    "def bad_calls() -> None:",
+                    "    quote_total(100, tax_bps=5)",
+                    "    quote_total(100, 2, 3, tax_bps=5)",
+                    "    quote_total(unit_cents=100, qty=2, tax_bps=5)",
+                    "    quote_total(100, 2)",
+                    "    quote_total(100, 2, tax_bps=5, bogus=1)",
+                    "    EmptyToken('unexpected-ctor-arg')",
+                    "    with patch('billing.pricing.deleted_fn'):",
+                    "        pass",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        proc, payload = self.run_cli("--scan-dir", str(self.src_dir))
+        self.assertEqual(proc.returncode, 1)
+        violations = assert_valid_json_report(
+            self,
+            payload,
+            expected_invariant="py-call-graph-impact",
+            expected_ok=False,
+        )
+        rules = [v["rule"] for v in violations]
+        self.assertIn("unresolved-explicit-import", rules)
+        self.assertIn("call-arity-mismatch", rules)
+        self.assertIn("unknown-keyword-argument", rules)
+        self.assertIn("missing-required-kwonly", rules)
+        self.assertIn("stale-mock-target", rules)
+
+        # 驗證 --require-caller-review-in-diff：簽章合法但呼叫端未出現在 diff 時觸發 uninspected-impact-caller，標註 --verified-caller 後放行
+        (self.src_dir / "caller_bad.py").unlink()
+        (self.src_dir / "unreviewed_caller.py").write_text(
+            "\n".join(
+                [
+                    "from billing import quote_total",
+                    "",
+                    "def compute() -> int:",
+                    "    return quote_total(100, 2, tax_bps=10)",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        diff_only_callee = "--- a/workspace/billing/pricing.py\n+++ b/workspace/billing/pricing.py\n@@ -1 +1 @@\n"
+        diff_proc, diff_payload = self.run_cli(
+            "--scan-dir",
+            "workspace",
+            "--symbol",
+            "billing.pricing:quote_total",
+            "--require-caller-review-in-diff",
+            "--stdin-diff",
+            stdin_text=diff_only_callee,
+        )
+        self.assertEqual(diff_proc.returncode, 1)
+        diff_violations = assert_valid_json_report(
+            self,
+            diff_payload,
+            expected_invariant="py-call-graph-impact",
+            expected_ok=False,
+        )
+        self.assertEqual(diff_violations[0]["rule"], "uninspected-impact-caller")
+
+        ack_proc, ack_payload = self.run_cli(
+            "--scan-dir",
+            "workspace",
+            "--symbol",
+            "billing.pricing:quote_total",
+            "--require-caller-review-in-diff",
+            "--verified-caller",
+            "workspace/unreviewed_caller.py",
+            "--stdin-diff",
+            stdin_text=diff_only_callee,
+        )
+        self.assertEqual(ack_proc.returncode, 0, ack_proc.stderr)
+        assert_valid_json_report(
+            self,
+            ack_payload,
+            expected_invariant="py-call-graph-impact",
+            expected_ok=True,
+        )
+
+    def test_rejects_symlinks_without_reading_targets(self) -> None:
+        (self.src_dir / "billing" / "__init__.py").write_text("VALUE = 1\n", encoding="utf-8")
+        outside = self.workdir / "secret_target.py"
+        outside.write_text("def hidden(): return 1\n", encoding="utf-8")
+        (self.src_dir / "billing" / "linked.py").symlink_to(outside)
+
+        proc, payload = self.run_cli("--scan-dir", str(self.src_dir))
+        self.assertEqual(proc.returncode, 1)
+        violations = assert_valid_json_report(
+            self,
+            payload,
+            expected_invariant="py-call-graph-impact",
+            expected_ok=False,
+        )
+        self.assertEqual(violations[0]["rule"], "symlink-rejected")
+        self.assertEqual(len(payload["skippedSymlinks"]), 1)  # type: ignore[arg-type]
+
+
+@unittest.skipUnless(NODE_BIN is not None, "Node.js >= 18 is required to execute run-invariants.mjs")
+class RunInvariantsRunnerTemplateTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.workdir = Path(self.tmp.name)
+        self.repo_dir = self.workdir / "project"
+        self.inv_dir = self.repo_dir / "scripts" / "invariants"
+        self.inv_dir.mkdir(parents=True)
+        # 僅複製所需單檔至目標專案目錄，驗證獨立批次調度與彙整。
+        shutil.copy2(RUN_INVARIANTS_SCRIPT, self.inv_dir / "run-invariants.mjs")
+        shutil.copy2(TS_NO_AS_SCRIPT, self.inv_dir / "ts-no-type-assertions.mjs")
+        shutil.copy2(PY_IMPORT_BOUNDARY_SCRIPT, self.inv_dir / "py-import-boundary.py")
+        shutil.copy2(PY_CALL_GRAPH_SCRIPT, self.inv_dir / "py-call-graph-impact.py")
+        (self.repo_dir / "src").mkdir()
+        (self.repo_dir / "pkg").mkdir()
+
+    def run_runner(self, *args: str) -> tuple[subprocess.CompletedProcess[str], dict[str, object]]:
+        assert NODE_BIN is not None
+        proc = subprocess.run(
+            [NODE_BIN, str(self.inv_dir / "run-invariants.mjs"), "--json", *args],
+            cwd=self.repo_dir,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        payload = json.loads(proc.stdout)
+        return proc, payload
+
+    def test_aggregates_passing_and_failing_polyglot_steps_with_remediation(self) -> None:
+        (self.repo_dir / "src" / "clean.ts").write_text(
+            "export const ROLES = ['admin', 'viewer'] as const;\n",
+            encoding="utf-8",
+        )
+        (self.repo_dir / "pkg" / "core.py").write_text(
+            "def add(a: int, b: int) -> int:\n    return a + b\n",
+            encoding="utf-8",
+        )
+        (self.repo_dir / "pkg" / "caller.py").write_text(
+            "from core import add\n\ndef total() -> int:\n    return add(1, 2)\n",
+            encoding="utf-8",
+        )
+        cfg = self.repo_dir / "invariants.json"
+        cfg.write_text(
+            json.dumps(
+                {
+                    "defaultTimeoutMs": 30000,
+                    "steps": [
+                        {
+                            "id": "ts-no-as",
+                            "runtime": "node",
+                            "script": "scripts/invariants/ts-no-type-assertions.mjs",
+                            "args": ["src"],
+                        },
+                        {
+                            "id": "py-pure",
+                            "runtime": "python3",
+                            "script": "scripts/invariants/py-import-boundary.py",
+                            "args": ["--pure-dir", "pkg"],
+                        },
+                        {
+                            "id": "py-calls",
+                            "runtime": "python3",
+                            "script": "scripts/invariants/py-call-graph-impact.py",
+                            "args": ["--scan-dir", "pkg"],
+                        },
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        proc, payload = self.run_runner("--config", str(cfg), "--base-dir", str(self.repo_dir))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        assert_valid_json_report(
+            self,
+            payload,
+            expected_invariant="run-invariants",
+            expected_ok=True,
+        )
+        self.assertEqual(payload.get("checkedFiles"), 5)
+
+        # 同時在 TS 與 Python 引入違規，驗證多步驟彙整與 remediation 欄位保留
+        (self.repo_dir / "src" / "clean.ts").write_text(
+            "export function cast(x: unknown): string { return x as string; }\n",
+            encoding="utf-8",
+        )
+        (self.repo_dir / "pkg" / "caller.py").write_text(
+            "import subprocess\nfrom core import add\n\ndef total() -> int:\n    return add(1)\n",
+            encoding="utf-8",
+        )
+
+        fail_proc, fail_payload = self.run_runner("--config", str(cfg), "--base-dir", str(self.repo_dir))
+        self.assertEqual(fail_proc.returncode, 1)
+        violations = assert_valid_json_report(
+            self,
+            fail_payload,
+            expected_invariant="run-invariants",
+            expected_ok=False,
+        )
+        rules = {v["rule"] for v in violations}
+        self.assertIn("no-type-assertion", rules)
+        self.assertIn("forbidden-import", rules)
+        self.assertIn("call-arity-mismatch", rules)
+
+    def test_enforces_runtime_allowlist_path_containment_flag_injection_and_symlink_guards(self) -> None:
+        cfg = self.repo_dir / "invariants.json"
+        outside_script = self.workdir / "outside.mjs"
+        outside_script.write_text("console.log('{}');\n", encoding="utf-8")
+
+        # 禁止任意 shell/binary、前導連字號旗標偽裝與跳出 baseDir 的相對路徑（皆須回傳 exit 2）
+        for bad_step in [
+            {"id": "bad-rt", "runtime": "sh", "script": "scripts/invariants/ts-no-type-assertions.mjs"},
+            {"id": "dash-flag", "runtime": "node", "script": "-e.mjs"},
+            {"id": "escape", "runtime": "node", "script": "../outside.mjs"},
+            {"id": "ext-mismatch", "runtime": "node", "script": "scripts/invariants/py-import-boundary.py"},
+        ]:
+            cfg.write_text(json.dumps({"steps": [bad_step]}), encoding="utf-8")
+            proc, payload = self.run_runner("--config", str(cfg), "--base-dir", str(self.repo_dir))
+            self.assertEqual(proc.returncode, 2, f"Expected exit 2 for {bad_step}")
+            self.assertIs(payload.get("ok"), False)
+
+        # 符號連結腳本必須回傳 exit 1 與 symlink-rejected 違規，且不得執行目標腳本
+        linked_script = self.inv_dir / "linked-step.mjs"
+        linked_script.symlink_to(outside_script)
+        cfg.write_text(
+            json.dumps(
+                {
+                    "steps": [
+                        {"id": "sym-step", "runtime": "node", "script": "scripts/invariants/linked-step.mjs"}
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        sym_proc, sym_payload = self.run_runner("--config", str(cfg), "--base-dir", str(self.repo_dir))
+        self.assertEqual(sym_proc.returncode, 1)
+        violations = assert_valid_json_report(
+            self,
+            sym_payload,
+            expected_invariant="run-invariants",
+            expected_ok=False,
+        )
+        self.assertEqual(violations[0]["rule"], "symlink-rejected")
 
 
 if __name__ == "__main__":

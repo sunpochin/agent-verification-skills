@@ -25,6 +25,14 @@ test ! -e /path/to/project/scripts/invariants/ts-pure-core-boundary.mjs && \
 test ! -e /path/to/project/scripts/invariants/py-import-boundary.py && \
   cp templates/invariants/py-import-boundary.py /path/to/project/scripts/invariants/
 
+# Python 3.10+: verify cross-module call arity, re-exports, mock targets & diff caller review
+test ! -e /path/to/project/scripts/invariants/py-call-graph-impact.py && \
+  cp templates/invariants/py-call-graph-impact.py /path/to/project/scripts/invariants/
+
+# Optional polyglot runner: execute local invariant scripts from one JSON manifest
+test ! -e /path/to/project/scripts/invariants/run-invariants.mjs && \
+  cp templates/invariants/run-invariants.mjs /path/to/project/scripts/invariants/
+
 # Any language: pre-refactor caller/callee impact checklist
 test ! -e /path/to/project/docs/call-graph-checklist.md && \
   cp templates/invariants/call-graph-checklist.md /path/to/project/docs/
@@ -99,7 +107,42 @@ python3 scripts/invariants/py-import-boundary.py --config scripts/invariants/py-
 }
 ```
 
-### 4. Pre-Refactor Call-Graph Impact Checklist ([`call-graph-checklist.md`](../templates/invariants/call-graph-checklist.md))
+### 4. Python Static Call-Graph & Signature Impact Verifier ([`py-call-graph-impact.py`](../templates/invariants/py-call-graph-impact.py))
+
+Mechanizes Steps 2 and 3 of the call-graph trace for Python 3.10+ repositories using `ast.parse` on raw bytes (zero code execution). Indexes module functions, `@classmethod` / `@staticmethod` / `__init__` signatures, `@overload` variants, and barrel `__init__.py` re-exports to flag broken call-site arity (`call-arity-mismatch`), invalid or positional-only `/` keyword arguments (`unknown-keyword-argument`), omitted required keyword-only arguments (`missing-required-kwonly`), deleted `from ... import` symbols (`unresolved-explicit-import`), stale `unittest.mock.patch` / `monkeypatch.setattr` dotted strings (`stale-mock-target`), and—when paired with `--require-caller-review-in-diff`—direct incoming callers outside the current diff (`uninspected-impact-caller`).
+
+```sh
+# Whole-tree static signature, import & mock-target check
+python3 scripts/invariants/py-call-graph-impact.py --scan-dir src --scan-dir tests --json
+
+# Refactor impact gate: require every direct caller/mock of billing.pricing:quote_total to be in the diff or acknowledged
+git diff --unified=0 origin/main...HEAD | \
+  python3 scripts/invariants/py-call-graph-impact.py \
+    --scan-dir src \
+    --scan-dir tests \
+    --symbol billing.pricing:quote_total \
+    --require-caller-review-in-diff \
+    --verified-caller src/legacy_bridge.py \
+    --stdin-diff \
+    --json
+```
+
+### 5. Standalone Polyglot Invariant Suite Runner ([`run-invariants.mjs`](../templates/invariants/run-invariants.mjs))
+
+Executes a repository's copied invariant scripts in one pass (`shell: false`, restricted to `node` / `python3` / `python` runtimes, enforcing workspace path containment and symlink rejection on configs, scripts, and working directories) and combines all violations and `remediation` recipes into a single `--json` report.
+
+```json
+{
+  "defaultTimeoutMs": 30000,
+  "steps": [
+    { "id": "ts-no-as", "runtime": "node", "script": "scripts/invariants/ts-no-type-assertions.mjs", "args": ["src"] },
+    { "id": "py-pure", "runtime": "python3", "script": "scripts/invariants/py-import-boundary.py", "args": ["--pure-dir", "pkg/core"] },
+    { "id": "py-calls", "runtime": "python3", "script": "scripts/invariants/py-call-graph-impact.py", "args": ["--scan-dir", "pkg"] }
+  ]
+}
+```
+
+### 6. Pre-Refactor Call-Graph Impact Checklist ([`call-graph-checklist.md`](../templates/invariants/call-graph-checklist.md))
 
 A concise five-step protocol and copyable PR impact receipt for tracing incoming callers, dynamic dispatch/registry indirection, outgoing layer dependencies, and test coverage before cross-file signature or contract changes. Works with LSP (`findReferences`, `incomingCalls`, `outgoingCalls`), compiler checks, tree-sitter, semantic symbol tools (such as Serena), or scoped text search.
 
@@ -110,12 +153,12 @@ Two complementary engineering ideas shape these templates:
 1. **The programming language as an agent harness** (as articulated in Lauren Tan's `pstack` architecture note, *"Your Programming Language Is an Agent Harness"*): static types, explicit pure-core vs. imperative-shell boundaries, and inspectable call graphs provide immediate, deterministic, zero-token feedback whenever generated code drifts across an invariant.
 2. **Mechanical invariants with embedded repair instructions** (as practiced in OpenAI's Codex harness engineering workflows): when a custom check emits only `"error: forbidden import"` or `"error: unexpected as"`, an automated agent frequently takes the shortest path to silence the failure—widening types to `any`, routing through `unknown`, moving files outside the checked folder, or weakening assertions. Embedding an explicit `remediation` recipe in every diagnostic redirects the agent toward fixing the **source type or architectural boundary**.
 
-All three executable starters emit a uniform exit code (`0` pass, `1` invariant violation, `2` usage/configuration error) and a consistent `--json` payload where every violation carries a non-empty `remediation` field:
+All executable starters emit a uniform exit code (`0` pass, `1` invariant violation, `2` usage/configuration error) and a consistent `--json` payload where every violation carries a non-empty `remediation` field:
 
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `ok` | `boolean` | `true` only when zero violations occurred |
-| `invariant` | `string` | Identifier of the checker (`ts-no-type-assertions`, `ts-pure-core-boundary`, `py-import-boundary`) |
+| `invariant` | `string` | Identifier of the checker (`ts-no-type-assertions`, `ts-pure-core-boundary`, `py-import-boundary`, `py-call-graph-impact`, `run-invariants`) |
 | `checkedFiles` | `number` | Count of non-symlink files or diff targets scanned |
 | `skippedSymlinks` | `string[]` | Symlink paths encountered and refused without dereferencing |
 | `violations[].rule` | `string` | Stable machine rule ID (`no-type-assertion`, `no-double-type-assertion`, `forbidden-import`, `forbidden-global`, `forbidden-call`, `relative-import-escape`, `symlink-rejected`, etc.) |
@@ -130,6 +173,8 @@ These templates intentionally trade full compiler dependencies for zero-install 
 | [`ts-no-type-assertions.mjs`](../templates/invariants/ts-no-type-assertions.mjs) | `expr as Type`, `expr as unknown as Target`, same-line `as const` mixed with `as Foo`, `${x as Foo}` inside template expressions; ignores `//`, `/* */`, string literals, `as const`, `import`/`export` aliases | Lexical scanner, not `tsc` AST: legacy `<Type>expr` angle-bracket assertions are not scanned (to avoid JSX ambiguity without a full parser), unquoted English prose inside `.tsx` JSX text nodes (e.g. `<span>Save file as PDF</span>`) can resemble `ident as Ident`, and in `--diff` / `--stdin-diff` mode an unclosed block comment or template literal opened *above* the visible hunk context cannot be seen | `@typescript-eslint/consistent-type-assertions` (`assertionStyle: "never"`) + `tsc --noEmit` with `strict: true` |
 | [`ts-pure-core-boundary.mjs`](../templates/invariants/ts-pure-core-boundary.mjs) | Static `import`/`export ... from` (including JS hex/unicode string escapes), side-effect `import`, literal & non-literal dynamic `import()`, `require()` / `module.require()`, `globalThis[...]` indexing, direct & aliased forbidden globals (`fetch`, `process`, `eval`, `Function`, `Bun`, `Deno`), normalized parent-directory escapes, symlinks | Lexical token check without scope/type binding: a local variable named `fetch` or `process` can still match bare global rules unless scoped via object/port interfaces, `tsconfig.json` `paths` aliases require explicit `--forbidden-imports` prefixes, and impure callbacks passed in at runtime are not visible statically | `eslint-plugin-boundaries` / Nx or Turborepo module boundary rules + `tsc --noEmit` |
 | [`py-import-boundary.py`](../templates/invariants/py-import-boundary.py) | `import`, `from ... import`, PEP 328 relative escapes above `--pure-dir` (without misflagging in-package relative names like `from .http import ...`), direct/aliased/uncalled forbidden builtins (`eval`, `exec`, `open`, `__import__`, `__builtins__`), UTF-8 BOM & PEP 263 files, syntax/parse errors, symlinks—without executing target code | Static `ast.parse` only: cannot detect indirect runtime attribute reflection (`getattr(obj, dynamic_name)`), `sys.modules` lookups if `--allow-module sys` is explicitly enabled, monkey-patching performed by outer packages, C-extension side effects, or impure callables injected at runtime | `import-linter` / Tach layered architecture contracts + `pyright` or `mypy --strict` |
+| [`py-call-graph-impact.py`](../templates/invariants/py-call-graph-impact.py) | Direct & barrel-re-exported function/class/`@classmethod`/`@staticmethod`/`@overload` call arity, positional-only `/` keyword misuse, missing required keyword-only parameters, broken `from pkg.mod import sym` imports, stale `mock.patch("pkg.mod.sym")` strings, and unreviewed incoming callers against a unified diff | Static module/class name resolution without full type inference: calls on dynamically typed local variables (`service.run()` where `service` is an inferred instance), signature-mutating third-party decorators (skipped unless `--check-decorated`), and `getattr` / registry dispatch strings are not resolved statically | `pyright` / `mypy --strict` + LSP `incomingCalls` + `pytest` contract tests |
+| [`run-invariants.mjs`](../templates/invariants/run-invariants.mjs) | Runs multiple copied Node/Python invariant scripts with `shell: false`, workspace path containment, symlink refusal, bounded step timeouts, and unified JSON violation aggregation | Orchestrates only configured local steps (`node`, `python3`, `python`); does not auto-install runtimes or sandbox child scripts beyond OS permissions | Dedicated CI jobs + OS sandboxing (`templates/sandbox` / `tools/sandbox`) |
 | [`call-graph-checklist.md`](../templates/invariants/call-graph-checklist.md) | Guides systematic enumeration of direct callers, barrel re-exports, registries, serialization schemas, mock paths, and test targets | Human/agent workflow checklist, not an automated whole-program verifier: LSP and static search miss cross-repository consumers, string-built dynamic dispatch, and semantic behavioral drift when types stay identical | Whole-workspace compiler builds, contract/schema tests, and [Validation & Limits](VALIDATION.md) review practices |
 
 Passing these local invariant templates establishes structural compliance on the scanned files; it does not certify runtime absence of side effects, business correctness, or independent code review.
