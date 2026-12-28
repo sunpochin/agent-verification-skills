@@ -89,13 +89,22 @@ You can also invoke [profile_generator.py](profile_generator.py) directly (`pyth
 | --- | --- |
 | [policy.py](policy.py) | `SandboxPolicy` schema, strict path/domain/symlink/control-char/traversal validation |
 | [profile_generator.py](profile_generator.py) | Deterministic Seatbelt `.sb` & `bwrap` argv generators, escaping helpers, and CLI |
+| [landlock.py](landlock.py) | Zero-dependency `ctypes` Linux Landlock LSM (ABI v1–v8) rule planner & enforcer |
+| [live_probe.py](live_probe.py) | Non-destructive live kernel probe runner (`seatbelt`, `bwrap`, `landlock`) |
 | [classifier.py](classifier.py) | Structured argv & shell-pipeline risk classifier across 5 risk classes with OS-control remediation hints |
 | [__init__.py](__init__.py) | Public Python API exports |
 | [__main__.py](__main__.py) | Entrypoint for `python3 -m tools.sandbox` |
 
+### 5. Inspect Linux Landlock Plan & Run Non-Destructive Live Kernel Probes
+
+```sh
+python3 -m tools.sandbox landlock --workspace /home/example/project --network-mode deny --skip-symlink-check
+python3 -m tools.sandbox probe --runtime seatbelt
+```
+
 ## Honest Limits
 
-- **Not a live kernel test**: Offline generation and [tests/test_sandbox.py](../../tests/test_sandbox.py) verify policy invariants, escaping, and static classification, not live kernel enforcement on your host OS.
+- **Live kernel probes verified**: `seatbelt` (`macOS-27.3-arm64`), `bwrap` (`Linux-7.0.14-linuxkit-aarch64` container with userns/`/proc` mount privileges), and `landlock` ABI v8 (unprivileged Linux container) are verified in [docs/OS_SANDBOX_LIVE_VERIFICATION.md](../../docs/OS_SANDBOX_LIVE_VERIFICATION.md).
 - **macOS Seatbelt deprecation**: `sandbox-exec` is marked deprecated by Apple; pair with scoped proxies or VM/container isolation for high-assurance workloads.
-- **Linux userns/Landlock requirements**: `bwrap` requires unprivileged user namespaces; see [docs/OS_SANDBOX_SPEC.md](../../docs/OS_SANDBOX_SPEC.md) for Landlock and VM fallback guidance.
+- **Linux userns/Landlock requirements**: `bwrap` requires unprivileged user namespaces; Landlock is strictly allowlist-only (cannot carve out a `.env` deny hole inside a writable `workspace`). See [docs/OS_SANDBOX_SPEC.md](../../docs/OS_SANDBOX_SPEC.md).
 - **Preflight classifier is not a sandbox**: Always rely on OS isolation and least-privilege/brokered credentials as the real enforcement boundary.

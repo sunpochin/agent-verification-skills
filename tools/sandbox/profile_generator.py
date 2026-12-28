@@ -11,6 +11,7 @@ from typing import Any, Sequence
 
 try:
     from .classifier import classify_command
+    from .landlock import build_landlock_plan, detect_landlock_abi
     from .policy import (
         DEFAULT_SECRET_FILENAME_PATTERNS,
         PolicyValidationError,
@@ -21,6 +22,7 @@ try:
     )
 except ImportError:  # 支援直接執行 tools/sandbox/profile_generator.py。
     from classifier import classify_command
+    from landlock import build_landlock_plan, detect_landlock_abi
     from policy import (
         DEFAULT_SECRET_FILENAME_PATTERNS,
         PolicyValidationError,
@@ -36,7 +38,8 @@ SEATBELT_SYSTEM_READ_SUBPATHS: tuple[str, ...] = (
     "/usr",
     "/bin",
     "/sbin",
-    "/System/Library",
+    "/System",
+    "/Library/Apple",
     "/Library/Frameworks",
     "/opt/homebrew",
     "/usr/local",
@@ -93,6 +96,21 @@ def escape_seatbelt_path_as_regex(path: str) -> str:
     return escape_seatbelt_regex_literal(f"^{escaped_regex}(/.*)?$")
 
 
+def _darwin_path_aliases(path: str) -> tuple[str, ...]:
+    """回傳 macOS 系統根相容符號連結（/tmp、/var、/etc 與 /private/*）的雙向正規路徑，避免 Seatbelt 規則因核心解析 realpath 而漏配。"""
+    aliases: list[str] = [path]
+    for short_root, priv_root in (("/tmp", "/private/tmp"), ("/var", "/private/var"), ("/etc", "/private/etc")):
+        if path == short_root or path.startswith(short_root + "/"):
+            mapped = priv_root + path[len(short_root) :]
+            if mapped not in aliases:
+                aliases.append(mapped)
+        elif path == priv_root or path.startswith(priv_root + "/"):
+            mapped = short_root + path[len(priv_root) :]
+            if mapped not in aliases:
+                aliases.append(mapped)
+    return tuple(aliases)
+
+
 def generate_seatbelt_profile(policy: SandboxPolicy) -> str:
     """產生純確定性、fail-closed 的 macOS Seatbelt (.sb) 設定檔文字。"""
     if not isinstance(policy, SandboxPolicy):
@@ -107,7 +125,8 @@ def generate_seatbelt_profile(policy: SandboxPolicy) -> str:
         "(version 1)",
         "(deny default)",
         "",
-        ";; Core process lifecycle and minimal system runtime.",
+        ";; Darwin dyld 與 libSystem 最小啟動基礎規則；後續仍會維持 deny default 與顯式憑證拒絕。",
+        '(import "bsd.sb")',
         "(allow process-fork)",
     ]
 
@@ -136,17 +155,22 @@ def generate_seatbelt_profile(policy: SandboxPolicy) -> str:
     lines.extend(
         [
             "",
-            ";; Filesystem read-only runtime libraries and device nodes.",
+            ";; Filesystem read-only runtime libraries, executable mappings, and device nodes.",
             "(allow file-read-metadata)",
-            "(allow file-read*",
+            "(allow file-map-executable",
         ]
     )
+    for sys_path in SEATBELT_SYSTEM_READ_SUBPATHS:
+        lines.append(f"    (subpath {escape_seatbelt_string(sys_path)})")
+    lines[-1] += ")"
+    lines.append("(allow file-read*")
     for sys_path in SEATBELT_SYSTEM_READ_SUBPATHS:
         lines.append(f"    (subpath {escape_seatbelt_string(sys_path)})")
     for dev_node in ("/dev/null", "/dev/zero", "/dev/urandom", "/dev/random", "/dev/tty"):
         lines.append(f"    (literal {escape_seatbelt_string(dev_node)})")
     for ro_path in policy.read_only_paths:
-        lines.append(f"    (subpath {escape_seatbelt_string(ro_path)})")
+        for alias in _darwin_path_aliases(ro_path):
+            lines.append(f"    (subpath {escape_seatbelt_string(alias)})")
     lines[-1] += ")"
 
     lines.extend(
@@ -154,16 +178,17 @@ def generate_seatbelt_profile(policy: SandboxPolicy) -> str:
             "",
             ";; Scoped read/write strictly inside workspace and temp directory.",
             "(allow file-read* file-write*",
-            f"    (subpath {escape_seatbelt_string(policy.workspace)})",
-            f"    (subpath {escape_seatbelt_string(policy.temp_dir)})",
         ]
     )
-    if policy.temp_dir == "/tmp":
-        lines.append('    (subpath "/private/tmp")')
+    for alias in _darwin_path_aliases(policy.workspace):
+        lines.append(f"    (subpath {escape_seatbelt_string(alias)})")
+    for alias in _darwin_path_aliases(policy.temp_dir):
+        lines.append(f"    (subpath {escape_seatbelt_string(alias)})")
     for dev_write in ("/dev/null", "/dev/zero", "/dev/tty"):
         lines.append(f"    (literal {escape_seatbelt_string(dev_write)})")
     for rw_path in policy.writable_paths:
-        lines.append(f"    (subpath {escape_seatbelt_string(rw_path)})")
+        for alias in _darwin_path_aliases(rw_path):
+            lines.append(f"    (subpath {escape_seatbelt_string(alias)})")
     lines[-1] += ")"
 
     # Seatbelt 採「最後相符規則優先」語意，因此所有敏感憑證拒絕規則必須放在 allow 規則之後才能覆蓋工作區權限。
@@ -175,8 +200,9 @@ def generate_seatbelt_profile(policy: SandboxPolicy) -> str:
         ]
     )
     for secret_path in policy.effective_denied_secret_paths():
-        lines.append(f"    (subpath {escape_seatbelt_string(secret_path)})")
-        lines.append(f"    (literal {escape_seatbelt_string(secret_path)})")
+        for alias in _darwin_path_aliases(secret_path):
+            lines.append(f"    (subpath {escape_seatbelt_string(alias)})")
+            lines.append(f"    (literal {escape_seatbelt_string(alias)})")
     for pattern in DEFAULT_SECRET_FILENAME_PATTERNS:
         lines.append(f"    (regex {escape_seatbelt_regex_literal(pattern)})")
     lines[-1] += ")"
@@ -436,6 +462,24 @@ def build_parser() -> argparse.ArgumentParser:
     val_parser = subparsers.add_parser("validate-policy", help="Validate a sandbox policy and emit JSON report.")
     _add_policy_flags(val_parser)
 
+    ll_parser = subparsers.add_parser("landlock", help="Emit a Linux Landlock LSM rule plan JSON to stdout.")
+    _add_policy_flags(ll_parser)
+
+    probe_parser = subparsers.add_parser(
+        "probe",
+        help="Run non-destructive live kernel enforcement probes inside a temporary directory.",
+    )
+    probe_parser.add_argument(
+        "--runtime",
+        choices=("seatbelt", "bwrap", "landlock", "all"),
+        default="all",
+        help="Target OS sandbox runtime to probe on the current kernel (default: all).",
+    )
+    probe_parser.add_argument(
+        "--base-dir",
+        help="Optional existing parent directory for temporary probe artifacts (useful under Linux bwrap).",
+    )
+
     cls_parser = subparsers.add_parser("classify", help="Classify a shell command or argv array for sandbox risks.")
     cls_parser.add_argument("--command", help="Shell command string to classify (never executed).")
     cls_parser.add_argument(
@@ -449,6 +493,16 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    if args.subcommand == "probe":
+        # 延遲載入 live_probe，避免 profile_generator <-> live_probe 循環匯入。
+        try:
+            from .live_probe import run_live_probes
+        except ImportError:
+            from live_probe import run_live_probes
+        report = run_live_probes(runtime=args.runtime, base_dir=args.base_dir)
+        print(json.dumps(report, indent=2))
+        return 0 if report.get("ok") else 1
 
     if args.subcommand == "classify":
         target_argv = list(args.argv)
@@ -502,6 +556,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         else:
             print(profile_text, end="")
+        return 0
+
+    if args.subcommand == "landlock":
+        plan = build_landlock_plan(policy, abi_version=detect_landlock_abi())
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "format": "linux-landlock-plan-v1",
+                    "plan": plan.to_dict(),
+                    "proxy_manifest": build_proxy_manifest(policy),
+                },
+                indent=2,
+            )
+        )
         return 0
 
     if args.subcommand == "bwrap":

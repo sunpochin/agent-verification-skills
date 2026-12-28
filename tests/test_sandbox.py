@@ -11,14 +11,17 @@ import unittest
 from tools.sandbox import (
     POLICY_SCHEMA_VERSION,
     PolicyValidationError,
+    build_landlock_plan,
     classify_argv,
     classify_command,
+    detect_landlock_abi,
     escape_seatbelt_path_as_regex,
     escape_seatbelt_regex_literal,
     escape_seatbelt_string,
     generate_bwrap_argv,
     generate_seatbelt_profile,
     load_policy,
+    run_live_probes,
     validate_policy_dict,
 )
 
@@ -581,6 +584,70 @@ class SandboxCliTests(unittest.TestCase):
         cls_payload = json.loads(cls_block.stdout)
         self.assertFalse(cls_payload["allowed"])
         self.assertEqual(cls_payload["findings"][0]["category"], "destructive_db_cloud_deploy")
+
+        ll_proc = self._run_cli(
+            "landlock",
+            "--workspace",
+            "/home/example/project",
+            "--network-mode",
+            "allowlist",
+            "--allow-domain",
+            "api.github.com",
+            "--proxy-port",
+            "3128",
+            "--skip-symlink-check",
+        )
+        self.assertEqual(ll_proc.returncode, 0, ll_proc.stderr)
+        ll_payload = json.loads(ll_proc.stdout)
+        self.assertTrue(ll_payload["ok"])
+        self.assertEqual(ll_payload["format"], "linux-landlock-plan-v1")
+        self.assertEqual(ll_payload["plan"]["allowed_tcp_ports"], [3128])
+        self.assertIn("/home/example/project", ll_payload["plan"]["read_write_paths"])
+
+    def test_landlock_plan_builder(self):
+        policy = load_policy(
+            {
+                "workspace": "/home/example/project",
+                "read_only_paths": ["/opt/toolchains"],
+                "writable_paths": ["/home/example/cache"],
+                "network_mode": "deny",
+            },
+            check_symlinks=False,
+        )
+        plan = build_landlock_plan(policy, abi_version=4)
+        self.assertEqual(plan.abi_version, 4)
+        self.assertGreater(plan.handled_access_fs, 0)
+        self.assertGreater(plan.handled_access_net, 0)
+        self.assertEqual(plan.allowed_tcp_ports, ())
+        self.assertIn("/opt/toolchains", plan.read_only_paths)
+        self.assertIn("/home/example/cache", plan.read_write_paths)
+
+
+class LiveKernelSandboxTests(unittest.TestCase):
+    @unittest.skipUnless(
+        sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").exists(),
+        "macOS sandbox-exec live kernel probes require Darwin",
+    )
+    def test_live_macos_seatbelt_kernel_enforcement(self):
+        report = run_live_probes(runtime="seatbelt")
+        self.assertTrue(report["ok"], json.dumps(report, indent=2))
+        self.assertEqual(report["executed_runtimes"], 1)
+        probes = {item["probe_id"]: item for item in report["results"][0]["probes"]}
+        self.assertTrue(probes["benign_workspace_rw"]["passed"])
+        self.assertTrue(probes["deny_workspace_dotenv"]["passed"])
+        self.assertTrue(probes["deny_outside_ssh_key"]["passed"])
+        self.assertTrue(probes["deny_outside_write"]["passed"])
+        self.assertTrue(probes["deny_network_egress"]["passed"])
+        self.assertTrue(probes["deny_keychain_mach_ipc"]["passed"])
+
+    @unittest.skipUnless(
+        detect_landlock_abi() is not None,
+        "Linux Landlock live kernel probes require Linux kernel with Landlock enabled",
+    )
+    def test_live_linux_landlock_kernel_enforcement(self):
+        report = run_live_probes(runtime="landlock")
+        self.assertTrue(report["ok"], json.dumps(report, indent=2))
+        self.assertEqual(report["executed_runtimes"], 1)
 
     def test_direct_script_invocation_works(self):
         proc = subprocess.run(
