@@ -1093,6 +1093,10 @@ class CodeRabbitSandboxHardeningTests(unittest.TestCase):
                 "read_only_paths": ["/opt/tools"],
                 "denied_secret_paths": ["/opt/tools/private.key"],
             },
+            {
+                "workspace": "/home/example/ws",
+                "denied_secret_paths": ["/etc"],
+            },
         ):
             with self.subTest(secret_cfg=secret_cfg):
                 secret_policy = load_policy(secret_cfg, check_symlinks=False)

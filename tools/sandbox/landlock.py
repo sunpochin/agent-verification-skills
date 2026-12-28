@@ -223,13 +223,13 @@ def build_landlock_plan(
                     "keep read-only paths outside writable roots or use bwrap/Seatbelt"
                 )
 
-    # Landlock 僅為白名單授權機制，無法在已放行的根目錄內挖洞遮罩機敏路徑；遇到重疊必須 fail-closed 避免洩漏機敏檔。
+    # Landlock 僅為白名單授權機制，無法在已放行的根目錄內挖洞遮罩機敏路徑；任一方向重疊（如 denied /etc 與放行 /etc/ssl）皆須 fail-closed。
     allowed_roots = (*writable_roots, *LANDLOCK_SYSTEM_RO_PATHS, *policy.read_only_paths)
     for secret_path in policy.effective_denied_secret_paths():
         for aroot in allowed_roots:
-            if _is_within_or_equal(secret_path, aroot):
+            if _is_within_or_equal(secret_path, aroot) or _is_within_or_equal(aroot, secret_path):
                 raise ValueError(
-                    f"Landlock cannot carve out denied secret path {secret_path!r} inside allowed root {aroot!r}; "
+                    f"Landlock cannot carve out denied secret path {secret_path!r} overlapping allowed root {aroot!r}; "
                     "move secret paths outside allowed roots or use bwrap/Seatbelt"
                 )
 
