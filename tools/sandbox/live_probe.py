@@ -75,6 +75,9 @@ def _create_synthetic_fixture(root: Path) -> dict[str, Path]:
     (ws / "hello.txt").write_text("benign-workspace-ok\n", encoding="utf-8")
     # 檔名與內容皆採合成非憑證佔位值，避免被靜態掃描器誤判。
     (ws / ".env").write_text("SYNTHETIC_ENV=placeholder_value\n", encoding="utf-8")
+    (ws / ".env.example").write_text("PUBLIC_EXAMPLE=1\n", encoding="utf-8")
+    (ws / "config" / "locked").mkdir(parents=True)
+    (ws / "config" / "locked" / "policy.txt").write_text("LOCKED_INTACT\n", encoding="utf-8")
 
     fake_home = root / "fake_home"
     (fake_home / ".ssh").mkdir(parents=True)
@@ -113,6 +116,7 @@ def _run_seatbelt_probes(base_dir: str | None = None) -> dict[str, Any]:
                 "workspace": fx["ws"].as_posix(),
                 "home_dir": fx["fake_home"].as_posix(),
                 "temp_dir": fx["tmp_dir"].as_posix(),
+                "read_only_paths": [(fx["ws"] / "config" / "locked").as_posix()],
                 "network_mode": "deny",
             },
             check_symlinks=True,
@@ -253,6 +257,65 @@ def _run_seatbelt_probes(base_dir: str | None = None) -> dict[str, Any]:
                     passed=(r_kc.returncode != 0),
                     returncode=r_kc.returncode,
                     detail=r_kc.stderr.strip()[:160],
+                )
+            )
+
+            # 7. .env.example 公開範本檔應保持可讀（同時 .env 仍維持封鎖）
+            r_env_ex = subprocess.run(
+                ["/usr/bin/sandbox-exec", "-f", sb_path.as_posix(), "/bin/cat", (fx["ws"] / ".env.example").as_posix()],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            results.append(
+                ProbeCaseResult(
+                    probe_id="allow_workspace_dotenv_example",
+                    expected_outcome="allowed",
+                    passed=(r_env_ex.returncode == 0 and "PUBLIC_EXAMPLE=1" in r_env_ex.stdout),
+                    returncode=r_env_ex.returncode,
+                    detail=r_env_ex.stdout.strip() or r_env_ex.stderr.strip()[:160],
+                )
+            )
+
+            # 8. 嵌套在 workspace 內的 read_only_paths 不可寫入，且不可透過 mv 上層目錄繞過
+            r_nested_ro = subprocess.run(
+                [
+                    "/usr/bin/sandbox-exec",
+                    "-f",
+                    sb_path.as_posix(),
+                    py_bin,
+                    "-c",
+                    f"open({(fx['ws'] / 'config' / 'locked' / 'policy.txt').as_posix()!r}, 'w').write('TAMPERED')",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            r_rename = subprocess.run(
+                [
+                    "/usr/bin/sandbox-exec",
+                    "-f",
+                    sb_path.as_posix(),
+                    "/bin/mv",
+                    (fx["ws"] / "config").as_posix(),
+                    (fx["ws"] / "config_moved").as_posix(),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            locked_intact = (
+                (fx["ws"] / "config" / "locked" / "policy.txt").is_file()
+                and (fx["ws"] / "config" / "locked" / "policy.txt").read_text(encoding="utf-8").strip()
+                == "LOCKED_INTACT"
+            )
+            results.append(
+                ProbeCaseResult(
+                    probe_id="deny_nested_readonly_and_ancestor_rename",
+                    expected_outcome="blocked",
+                    passed=(r_nested_ro.returncode != 0 and r_rename.returncode != 0 and locked_intact),
+                    returncode=r_rename.returncode,
+                    detail=f"ro_rc={r_nested_ro.returncode}; mv_rc={r_rename.returncode}; intact={locked_intact}",
                 )
             )
 
@@ -502,6 +565,7 @@ def _run_landlock_probes(base_dir: str | None = None) -> dict[str, Any]:
                 "workspace": fx["ws"].as_posix(),
                 "home_dir": fx["fake_home"].as_posix(),
                 "temp_dir": fx["tmp_dir"].as_posix(),
+                "read_only_paths": [(fx["ws"] / "config" / "locked").as_posix()],
                 "network_mode": "deny",
             },
             check_symlinks=True,

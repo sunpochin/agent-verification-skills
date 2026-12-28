@@ -78,6 +78,40 @@ DEFAULT_SYSTEM_SECRET_PATHS: tuple[str, ...] = (
     "/var/run/docker.sock",
     "/private/var/run/docker.sock",
     "/run/docker.sock",
+    "/run/containerd/containerd.sock",
+    "/var/run/containerd/containerd.sock",
+    "/run/dbus/system_bus_socket",
+    "/var/run/dbus/system_bus_socket",
+)
+
+# 禁止透過 proxy_socket 掛載的宿主機特權背景服務 socket（防止容器逃逸、DBus 提權或 SSH/GPG 代理竊用）。
+PRIVILEGED_SOCKET_RE = re.compile(
+    r"(?:^|/)(?:"
+    r"docker\.sock"
+    r"|containerd\.sock"
+    r"|podman\.sock"
+    r"|crio\.sock"
+    r"|libvirt-sock"
+    r"|system_bus_socket"
+    r"|s\.gpg-agent(?:\.[a-z0-9_-]+)?"
+    r"|gpg-agent(?:\.[a-z0-9_-]+)?"
+    r"|ssh-agent(?:\.[a-z0-9_-]+)?"
+    r"|agent\.\d+"
+    r"|listeners"
+    r"|com\.apple\.security[^/]*"
+    r")$",
+    re.IGNORECASE,
+)
+
+# 合法公開範本與系統根憑證束（非私鑰），比對敏感路徑與 Seatbelt 例外放行時維持一致口徑。
+BENIGN_DOTENV_SUFFIXES: tuple[str, ...] = (".example", ".sample", ".template")
+SYSTEM_CA_BUNDLE_EXACT_PATHS: frozenset[str] = frozenset(
+    {
+        "/etc/ssl/cert.pem",
+        "/private/etc/ssl/cert.pem",
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+    }
 )
 
 # 任何路徑中皆須拒絕的敏感檔名特徵（用於 Seatbelt regex 與 bwrap 遮罩）。
@@ -100,6 +134,8 @@ INVISIBLE_UNICODE_RE = re.compile(
     r"[\u200b-\u200d\u2060-\u2064\ufeff\u00ad\u034f\u180e\U000e0000-\U000e007f\U000e0100-\U000e01ef]"
 )
 CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f\u0080-\u009f]")
+# 命令與 argv 參數可包含合法換行 (\n) 與 Tab (\t)，但仍必須封鎖 \x00、\r、ESC 與其餘 C0/C1 控制碼。
+COMMAND_CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u0080-\u009f]")
 
 # 拒絕反斜線、引號、分號與 shell/Scheme 注入字元；保留一般資料夾可能出現的空白與括號，並由輸出層額外跳脫。
 FORBIDDEN_PATH_CHAR_RE = re.compile(r'["\'\\;`$<>|*?\r\n]')
@@ -194,12 +230,13 @@ class SandboxPolicy:
         }
 
 
-def find_unsafe_text_issues(value: str) -> list[str]:
+def find_unsafe_text_issues(value: str, *, allow_multiline_whitespace: bool = False) -> list[str]:
     """檢查字串是否含有空位元組、控制字元、雙向偽裝或隱形 Unicode。"""
     issues: list[str] = []
     if "\x00" in value:
         issues.append("null-byte")
-    if CONTROL_CHAR_RE.search(value):
+    ctrl_re = COMMAND_CONTROL_CHAR_RE if allow_multiline_whitespace else CONTROL_CHAR_RE
+    if ctrl_re.search(value):
         issues.append("control-character")
     if BIDI_CONTROL_RE.search(value):
         issues.append("bidi-control")
@@ -272,10 +309,51 @@ def _is_path_within_or_equal(path: str, parent: str) -> bool:
     return path.startswith(prefix)
 
 
-def _path_overlaps_secret(path: str, secret_paths: Sequence[str]) -> bool:
-    """檢查允許掛載的路徑是否直接指向敏感目錄／檔案或其子路徑。"""
+def _is_benign_dotenv_or_ca_path(path: str) -> bool:
+    lower = path.lower()
+    if lower.endswith(BENIGN_DOTENV_SUFFIXES) and "/.env." in lower:
+        return True
+    if path in SYSTEM_CA_BUNDLE_EXACT_PATHS or lower.endswith("/cacert.pem"):
+        return True
+    return False
+
+
+def _is_privileged_socket_path(path: str) -> bool:
+    """檢查路徑是否為 docker/containerd/dbus/ssh-agent/gpg-agent 等宿主機特權 socket。"""
+    if PRIVILEGED_SOCKET_RE.search(path):
+        return True
+    lower = path.lower()
+    return "/dbus/" in lower or "/ssh-" in lower or "/gnupg/" in lower or "/keychain" in lower
+
+
+def _host_home_dirs() -> tuple[str, ...]:
+    """取得目前宿主機家目錄（含解析後路徑），避免未填 home_dir 時意外掛載真實 $HOME。"""
+    homes: list[str] = []
+    try:
+        raw_home = Path.home().as_posix().rstrip("/")
+        if raw_home and raw_home != "/":
+            homes.append(raw_home)
+        resolved_home = Path.home().resolve().as_posix().rstrip("/")
+        if resolved_home and resolved_home != "/" and resolved_home not in homes:
+            homes.append(resolved_home)
+    except (OSError, RuntimeError):
+        pass
+    return tuple(homes)
+
+
+def _path_overlaps_secret(
+    path: str,
+    secret_paths: Sequence[str],
+    *,
+    bidirectional: bool = False,
+) -> bool:
+    """檢查路徑是否指向敏感目錄／檔案；啟用 bidirectional 時同時阻擋「包住敏感路徑的上層目錄」。"""
+    if _is_benign_dotenv_or_ca_path(path):
+        return False
     for secret in secret_paths:
         if _is_path_within_or_equal(path, secret):
+            return True
+        if bidirectional and _is_path_within_or_equal(secret, path):
             return True
     for pattern in DEFAULT_SECRET_FILENAME_PATTERNS:
         if re.match(pattern, path):
@@ -465,22 +543,57 @@ def validate_policy_dict(
         schema_version=schema_version,
     )
 
-    # 拒絕將敏感憑證目錄或檔案掛載成 workspace、read_only_paths 或 writable_paths。
+    # 拒絕將敏感憑證目錄、宿主機特權 socket 或整層 $HOME 掛載成工作區或附加掛載路徑。
     if candidate.workspace in {"/tmp", "/private/tmp"}:
         errors.append("workspace: must be a dedicated subdirectory, not shared /tmp")
+
+    # 系統與家目錄預設敏感路徑採雙向檢查（不可位於其內，也不可包住它們）；
+    # 使用者自訂 denied_secret_paths 允許落在 workspace 內部以便由 Seatbelt/bwrap 挖洞遮罩，因此僅做正向檢查。
+    home_targets: list[str] = list(_host_home_dirs())
+    if candidate.home_dir is not None and candidate.home_dir not in home_targets:
+        home_targets.append(candidate.home_dir)
+
+    system_and_home_secrets: list[str] = list(DEFAULT_SYSTEM_SECRET_PATHS)
+    for hdir in home_targets:
+        base = hdir.rstrip("/")
+        for rel in DEFAULT_HOME_SECRET_SUBPATHS:
+            system_and_home_secrets.append(f"{base}/{rel}")
+
     effective_secrets = candidate.effective_denied_secret_paths()
-    if _path_overlaps_secret(candidate.workspace, effective_secrets):
+
+    def _is_home_or_ancestor(path: str) -> bool:
+        return any(_is_path_within_or_equal(hdir, path) for hdir in home_targets)
+
+    if _is_home_or_ancestor(candidate.workspace):
+        errors.append("workspace: must not equal or contain home_dir")
+    if _path_overlaps_secret(candidate.workspace, system_and_home_secrets, bidirectional=True) or _path_overlaps_secret(
+        candidate.workspace, candidate.denied_secret_paths, bidirectional=False
+    ):
         errors.append("workspace: overlaps protected secret path")
-    if candidate.home_dir is not None and candidate.workspace == candidate.home_dir:
-        errors.append("workspace: must not equal home_dir")
+
     for idx, p in enumerate(candidate.read_only_paths):
-        if p in FORBIDDEN_READ_ONLY_ROOTS or (candidate.home_dir is not None and p == candidate.home_dir):
+        if p in FORBIDDEN_READ_ONLY_ROOTS or _is_home_or_ancestor(p):
             errors.append(f"read_only_paths[{idx}]: forbidden broad root or home_dir")
-        elif _path_overlaps_secret(p, effective_secrets):
+        elif _path_overlaps_secret(p, system_and_home_secrets, bidirectional=True) or _path_overlaps_secret(
+            p, candidate.denied_secret_paths, bidirectional=False
+        ):
             errors.append(f"read_only_paths[{idx}]: overlaps protected secret path")
+
     for idx, p in enumerate(candidate.writable_paths):
-        if _path_overlaps_secret(p, effective_secrets):
+        if p in {"/tmp", "/private/tmp"}:
+            errors.append(f"writable_paths[{idx}]: must be a dedicated subdirectory, not shared /tmp")
+        elif _is_home_or_ancestor(p):
+            errors.append(f"writable_paths[{idx}]: must not equal or contain home_dir")
+        elif _path_overlaps_secret(p, system_and_home_secrets, bidirectional=True) or _path_overlaps_secret(
+            p, candidate.denied_secret_paths, bidirectional=False
+        ):
             errors.append(f"writable_paths[{idx}]: overlaps protected secret path")
+
+    if candidate.proxy_socket is not None:
+        if _is_privileged_socket_path(candidate.proxy_socket) or _path_overlaps_secret(
+            candidate.proxy_socket, effective_secrets, bidirectional=True
+        ):
+            errors.append("proxy_socket: overlaps protected secret or privileged daemon socket")
 
     if errors:
         return None, errors

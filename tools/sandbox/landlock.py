@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""檔案用途：以純標準函式庫 ctypes 封裝 Linux Landlock LSM 系統呼叫，實作路徑與 TCP 連接埠白名單強制隔離。所在層：沙盒執行核心。主要關聯：tools/sandbox/policy.py、tools/sandbox/live_probe.py、docs/OS_SANDBOX_SPEC.md。"""
+"""檔案用途：以純標準函式庫 ctypes 封裝 Linux Landlock LSM 系統呼叫，實作路徑、TCP 與 ABI v6 scope 強制隔離。所在層：沙盒執行核心。主要關聯：tools/sandbox/policy.py、tools/sandbox/live_probe.py、docs/OS_SANDBOX_SPEC.md。"""
 from __future__ import annotations
 
+import argparse
 import ctypes
 from dataclasses import asdict, dataclass
+import json
 import os
 from pathlib import Path
 import platform
@@ -12,11 +14,11 @@ import sys
 from typing import Any, Sequence
 
 try:
-    from .policy import SandboxPolicy
-except ImportError:  # 支援直接腳本載入。
-    from policy import SandboxPolicy
+    from .policy import SandboxPolicy, load_policy
+except ImportError:  # 支援直接腳本載入與獨立子行程執行器。
+    from policy import SandboxPolicy, load_policy
 
-# Landlock 系統呼叫編號在現代 Linux 架構（x86_64 / aarch64 / riscv64 / arm）皆為 444~446；其餘未知架構採 fail-closed 拒絕。
+# Landlock 系統呼叫編號在現代 Linux 架構（x86_64 / aarch64 / riscv64）皆為 444~446；其餘未知架構採 fail-closed 拒絕。
 _SUPPORTED_ARCH_SYSCALLS: dict[str, tuple[int, int, int]] = {
     "x86_64": (444, 445, 446),
     "amd64": (444, 445, 446),
@@ -48,9 +50,13 @@ LANDLOCK_ACCESS_FS_REFER = 1 << 13  # ABI >= 2
 LANDLOCK_ACCESS_FS_TRUNCATE = 1 << 14  # ABI >= 3
 LANDLOCK_ACCESS_FS_IOCTL_DEV = 1 << 15  # ABI >= 5
 
-# 網路 TCP 存取位元遮罩（ABI >= 4）。
+# 網路 TCP 存取位元遮罩（ABI >= 4；僅限 TCP，不含 UDP/ICMP）。
 LANDLOCK_ACCESS_NET_BIND_TCP = 1 << 0
 LANDLOCK_ACCESS_NET_CONNECT_TCP = 1 << 1
+
+# 行程隔離範圍旗標（ABI >= 6：阻斷跨沙盒抽象 Unix socket 與跨沙盒 signal）。
+LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET = 1 << 0
+LANDLOCK_SCOPE_SIGNAL = 1 << 1
 
 _FS_RO_FILE_BASE = LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_READ_FILE
 _FS_RO_DIR_EXTRA = LANDLOCK_ACCESS_FS_READ_DIR
@@ -94,6 +100,7 @@ class _LandlockRulesetAttr(ctypes.Structure):
     _fields_ = [
         ("handled_access_fs", ctypes.c_uint64),
         ("handled_access_net", ctypes.c_uint64),
+        ("scoped", ctypes.c_uint64),
     ]
 
 
@@ -120,6 +127,7 @@ class LandlockPlan:
     abi_version: int | None
     handled_access_fs: int
     handled_access_net: int
+    scoped: int
     read_only_paths: tuple[str, ...]
     read_write_paths: tuple[str, ...]
     allowed_tcp_ports: tuple[int, ...]
@@ -167,7 +175,7 @@ def handled_fs_mask_for_abi(abi_version: int | None) -> int:
 
 
 def handled_net_mask_for_abi(abi_version: int | None, network_mode: str) -> int:
-    """ABI >= 4 時可在核心層直接封鎖未授權 TCP connect/bind。"""
+    """ABI >= 4 時可在核心層封鎖未授權 TCP connect/bind（不含 UDP/ICMP）。"""
     if abi_version is None or abi_version < 4:
         return 0
     if network_mode in {"deny", "proxy_only", "allowlist"}:
@@ -175,56 +183,86 @@ def handled_net_mask_for_abi(abi_version: int | None, network_mode: str) -> int:
     return 0
 
 
+def scoped_mask_for_abi(abi_version: int | None) -> int:
+    """ABI >= 6 時啟用抽象 Unix socket 與跨沙盒 signal 隔離。"""
+    if abi_version is not None and abi_version >= 6:
+        return LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET | LANDLOCK_SCOPE_SIGNAL
+    return 0
+
+
 def build_landlock_plan(
     policy: SandboxPolicy,
     *,
     abi_version: int | None = None,
+    allow_no_net_enforcement: bool = False,
 ) -> LandlockPlan:
-    """將驗證後的 SandboxPolicy 轉為 Landlock 白名單規則計畫（不碰觸系統呼叫）。"""
+    """將驗證後的 SandboxPolicy 轉為 Landlock 白名單規則計畫（fail-closed 檢查網路邊界能力）。"""
     if not isinstance(policy, SandboxPolicy):
         raise TypeError("policy must be a validated SandboxPolicy")
+
+    # ABI < 4 無法在核心層限制 TCP；要求網路封鎖時絕不可靜默 fail-open，除非呼叫者明確在外部 netns 下停用檢查。
+    if (
+        abi_version is not None
+        and abi_version < 4
+        and policy.network_mode in {"deny", "proxy_only", "allowlist"}
+        and not allow_no_net_enforcement
+    ):
+        raise ValueError(
+            f"Landlock ABI v{abi_version} (< 4) cannot enforce network_mode={policy.network_mode!r}; "
+            "require Linux >= 6.7 (ABI >= 4) or pair with bwrap --unshare-net"
+        )
+
+    # Landlock NET_PORT 只能比對 TCP 埠號而無法綁定 127.0.0.1（會放行連線到任意外網主機的同埠號）。
+    # 因此獨立 Landlock 的 proxy_only/allowlist 必須改走 Unix socket（proxy_socket）或由外部 netns 隔離。
+    if policy.network_mode in {"proxy_only", "allowlist"} and policy.proxy_socket is None:
+        raise ValueError(
+            "Standalone Landlock NET_PORT cannot pin 127.0.0.1 (would allow connecting to any host on proxy_port); "
+            "configure proxy_socket (Unix domain socket) or wrap Landlock inside bwrap --unshare-net"
+        )
 
     effective_abi = 4 if abi_version is None else abi_version
     handled_fs = handled_fs_mask_for_abi(effective_abi)
     handled_net = handled_net_mask_for_abi(effective_abi, policy.network_mode)
+    scoped = scoped_mask_for_abi(effective_abi)
 
     ro_paths: list[str] = []
     for p in LANDLOCK_SYSTEM_RO_PATHS + policy.read_only_paths:
         if p not in ro_paths:
             ro_paths.append(p)
 
+    # 刻意排除 /dev/tty 並禁止授權 IOCTL_DEV，搭配 start_new_session=True 杜絕 TIOCSTI 終端注入逃逸。
+    rw_candidates: list[str] = [policy.workspace, policy.temp_dir, *policy.writable_paths, "/dev/null", "/dev/zero"]
+    if policy.network_mode in {"proxy_only", "allowlist"} and policy.proxy_socket is not None:
+        rw_candidates.append(policy.proxy_socket)
+
     rw_paths: list[str] = []
-    for p in (policy.workspace, policy.temp_dir) + policy.writable_paths + ("/dev/null", "/dev/zero", "/dev/tty"):
+    for p in rw_candidates:
         if p not in rw_paths:
             rw_paths.append(p)
-
-    allowed_ports: tuple[int, ...] = ()
-    if handled_net and policy.network_mode in {"proxy_only", "allowlist"} and policy.proxy_socket is None:
-        allowed_ports = (policy.proxy_port,)
 
     return LandlockPlan(
         abi_version=abi_version,
         handled_access_fs=handled_fs,
         handled_access_net=handled_net,
+        scoped=scoped,
         read_only_paths=tuple(ro_paths),
         read_write_paths=tuple(rw_paths),
-        allowed_tcp_ports=allowed_ports,
+        allowed_tcp_ports=(),
         allowlist_only_caveat=(
-            "Landlock is strictly allowlist-only and cannot carve out a deny-child under an allowed "
-            "workspace directory; mask workspace .env* files via bwrap or keep secrets outside workspace."
+            "Landlock is allowlist-only (cannot carve out a .env deny hole inside a writable workspace) "
+            "and ABI v4+ network rules cover TCP only (not UDP/ICMP); combine with bwrap --unshare-net for full isolation."
         ),
     )
 
 
 def _access_for_path(path: Path, *, writable: bool, handled_fs: int) -> int:
     # Landlock 嚴格區分目錄與一般檔案的存取旗標：對一般檔案傳入 READ_DIR 或 MAKE_* 會觸發 EINVAL。
+    # 永遠不授權 LANDLOCK_ACCESS_FS_IOCTL_DEV（將其保留在 handled_access_fs 內即代表全域拒絕裝置 ioctl）。
     is_dir = path.is_dir()
     if writable:
         access = _FS_RW_FILE_BASE | (LANDLOCK_ACCESS_FS_TRUNCATE & handled_fs)
         if is_dir:
             access |= _FS_RW_DIR_EXTRA | (LANDLOCK_ACCESS_FS_REFER & handled_fs)
-        elif path.as_posix().startswith("/dev/"):
-            access |= LANDLOCK_ACCESS_FS_IOCTL_DEV & handled_fs
     else:
         access = _FS_RO_FILE_BASE
         if is_dir:
@@ -232,8 +270,12 @@ def _access_for_path(path: Path, *, writable: bool, handled_fs: int) -> int:
     return access & handled_fs
 
 
-def apply_landlock_rules(policy: SandboxPolicy) -> LandlockPlan:
-    """在當前行程（或子行程 preexec）套用 Landlock 強制隔離；不可回復，失敗一律拋錯中止。"""
+def apply_landlock_rules(
+    policy: SandboxPolicy,
+    *,
+    allow_no_net_enforcement: bool = False,
+) -> LandlockPlan:
+    """在當前行程套用 Landlock 強制隔離；不可回復，失敗一律拋錯中止。"""
     syscalls = _landlock_syscalls()
     if syscalls is None:
         raise RuntimeError("Landlock is only supported on Linux (x86_64/aarch64/riscv64)")
@@ -242,7 +284,11 @@ def apply_landlock_rules(policy: SandboxPolicy) -> LandlockPlan:
         raise RuntimeError("Linux kernel Landlock LSM is unavailable or disabled")
 
     sys_create, sys_add_rule, sys_restrict = syscalls
-    plan = build_landlock_plan(policy, abi_version=abi)
+    plan = build_landlock_plan(
+        policy,
+        abi_version=abi,
+        allow_no_net_enforcement=allow_no_net_enforcement,
+    )
     libc = _libc()
     libc.syscall.restype = ctypes.c_long
     libc.prctl.restype = ctypes.c_int
@@ -250,9 +296,16 @@ def apply_landlock_rules(policy: SandboxPolicy) -> LandlockPlan:
     attr = _LandlockRulesetAttr(
         handled_access_fs=plan.handled_access_fs,
         handled_access_net=plan.handled_access_net,
+        scoped=plan.scoped,
     )
-    # ABI v1 的 struct 僅 8 bytes；ABI >= 4 支援 16 bytes（含 handled_access_net）。
-    attr_size = 8 if abi < 4 else ctypes.sizeof(attr)
+    # 依核心 ABI 精確傳入 ruleset attr 大小：ABI 1-3 為 8 bytes、ABI 4-5 為 16 bytes、ABI >= 6 為 24 bytes。
+    if abi < 4:
+        attr_size = 8
+    elif abi < 6:
+        attr_size = 16
+    else:
+        attr_size = ctypes.sizeof(attr)
+
     ruleset_fd = int(libc.syscall(sys_create, ctypes.byref(attr), ctypes.c_size_t(attr_size), ctypes.c_uint32(0)))
     if ruleset_fd < 0:
         err = ctypes.get_errno()
@@ -284,25 +337,6 @@ def apply_landlock_rules(policy: SandboxPolicy) -> LandlockPlan:
                 finally:
                     os.close(fd)
 
-        if plan.handled_access_net and plan.allowed_tcp_ports:
-            for port in plan.allowed_tcp_ports:
-                net_rule = _LandlockNetPortAttr(
-                    allowed_access=LANDLOCK_ACCESS_NET_CONNECT_TCP,
-                    port=port,
-                )
-                rc = int(
-                    libc.syscall(
-                        sys_add_rule,
-                        ctypes.c_int(ruleset_fd),
-                        ctypes.c_int(LANDLOCK_RULE_NET_PORT),
-                        ctypes.byref(net_rule),
-                        ctypes.c_uint32(0),
-                    )
-                )
-                if rc != 0:
-                    err = ctypes.get_errno()
-                    raise OSError(err, f"landlock_add_rule(net:{port}) failed: {os.strerror(err)}")
-
         if libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
             err = ctypes.get_errno()
             raise OSError(err, f"prctl(PR_SET_NO_NEW_PRIVS) failed: {os.strerror(err)}")
@@ -317,34 +351,101 @@ def apply_landlock_rules(policy: SandboxPolicy) -> LandlockPlan:
     return plan
 
 
-def run_under_landlock(
-    policy: SandboxPolicy,
-    command: Sequence[str],
-    *,
-    timeout: float = 15.0,
-) -> subprocess.CompletedProcess[str]:
-    """在獨立子行程套用 Landlock 隔離並執行指定 argv 命令（絕不使用 shell=True）。"""
-    if not command or not all(isinstance(tok, str) and tok for tok in command):
-        raise ValueError("command must be a non-empty sequence of non-empty strings")
-
-    env: dict[str, str] | None = None
+def _build_child_env(policy: SandboxPolicy) -> dict[str, str]:
     if policy.block_secret_env_vars:
-        env = {
+        return {
             "PATH": "/usr/local/bin:/usr/bin:/bin",
             "HOME": policy.temp_dir,
             "TMPDIR": policy.temp_dir,
             "LANG": "C.UTF-8",
             "LC_ALL": "C.UTF-8",
         }
+    return dict(os.environ)
 
-    # 直接以 preexec_fn 在子行程 execve 前落鎖，避免影響父行程測試執行器。
-    return subprocess.run(
-        list(command),
-        cwd=policy.workspace,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        check=False,
-        preexec_fn=lambda: apply_landlock_rules(policy),
+
+def run_under_landlock(
+    policy: SandboxPolicy,
+    command: Sequence[str],
+    *,
+    timeout: float = 15.0,
+    allow_no_net_enforcement: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    """透過獨立 helper 子行程落鎖 Landlock 並 execve 目標 argv（不使用多執行緒易死鎖的 preexec_fn，且強制 start_new_session）。"""
+    if not command or not all(isinstance(tok, str) and tok for tok in command):
+        raise ValueError("command must be a non-empty sequence of non-empty strings")
+
+    # 先在父行程驗證計畫是否支援（例如 ABI < 4 或 proxy_only 缺 proxy_socket），在啟動子行程前即 fail-closed。
+    abi = detect_landlock_abi()
+    if abi is None:
+        raise RuntimeError("Linux kernel Landlock LSM is unavailable or disabled")
+    build_landlock_plan(
+        policy,
+        abi_version=abi,
+        allow_no_net_enforcement=allow_no_net_enforcement,
     )
+
+    payload = json.dumps(
+        {
+            "policy": policy.to_dict(),
+            "allow_no_net_enforcement": allow_no_net_enforcement,
+        }
+    ).encode("utf-8")
+
+    read_fd, write_fd = os.pipe()
+    try:
+        os.write(write_fd, payload)
+        os.close(write_fd)
+        write_fd = -1
+
+        helper_script = Path(__file__).resolve().as_posix()
+        helper_argv = [
+            sys.executable,
+            helper_script,
+            "--exec-policy-fd",
+            str(read_fd),
+            "--",
+            *list(command),
+        ]
+        # 使用獨立行程 + pass_fds + start_new_session=True：避免多執行緒 fork+preexec_fn 死鎖，並切斷控制終端防 TIOCSTI。
+        return subprocess.run(
+            helper_argv,
+            cwd=policy.workspace,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+            pass_fds=(read_fd,),
+            start_new_session=True,
+        )
+    finally:
+        if write_fd != -1:
+            os.close(write_fd)
+        os.close(read_fd)
+
+
+def _helper_exec_main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Internal Landlock execve helper.", allow_abbrev=False)
+    parser.add_argument("--exec-policy-fd", type=int, required=True)
+    parser.add_argument("command", nargs=argparse.REMAINDER)
+    args = parser.parse_args(argv)
+
+    cmd = list(args.command)
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    if not cmd:
+        print("landlock helper: missing target command", file=sys.stderr)
+        return 126
+
+    with os.fdopen(args.exec_policy_fd, "rb") as stream:
+        raw = json.loads(stream.read().decode("utf-8"))
+
+    policy = load_policy(raw["policy"], check_symlinks=False)
+    allow_no_net = bool(raw.get("allow_no_net_enforcement", False))
+    apply_landlock_rules(policy, allow_no_net_enforcement=allow_no_net)
+    child_env = _build_child_env(policy)
+    os.execvpe(cmd[0], cmd, child_env)
+    return 127  # unreachable
+
+
+if __name__ == "__main__":
+    sys.exit(_helper_exec_main())

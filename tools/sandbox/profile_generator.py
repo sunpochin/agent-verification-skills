@@ -77,14 +77,19 @@ def escape_seatbelt_string(value: str) -> str:
 
 
 def escape_seatbelt_regex_literal(pattern: str) -> str:
-    """將已驗證的正規表示式包成 Seatbelt #"..." 常值，並跳脫雙引號與控制字元。"""
+    """將已驗證的正規表示式包成 Seatbelt #"..." 常值；拒絕未跳脫雙引號、尾部孤立反斜線與控制字元以防跳脫注入。"""
     if not isinstance(pattern, str):
         raise ValueError("seatbelt regex pattern must be a str")
     issues = find_unsafe_text_issues(pattern)
     if issues:
         raise ValueError(f"unsafe characters in seatbelt regex: {', '.join(issues)}")
-    escaped = pattern.replace('"', '\\"')
-    return f'#"{escaped}"'
+    # Seatbelt #"..." 常值內若含原始雙引號或奇數個結尾反斜線，容易被 x\") (allow default) 手法突破引號邊界。
+    if '"' in pattern:
+        raise ValueError("raw double-quote is forbidden in seatbelt regex pattern")
+    trailing_slashes = len(pattern) - len(pattern.rstrip("\\"))
+    if trailing_slashes % 2 == 1:
+        raise ValueError("dangling trailing backslash in seatbelt regex pattern")
+    return f'#"{pattern}"'
 
 
 def escape_seatbelt_path_as_regex(path: str) -> str:
@@ -109,6 +114,59 @@ def _darwin_path_aliases(path: str) -> tuple[str, ...]:
             if mapped not in aliases:
                 aliases.append(mapped)
     return tuple(aliases)
+
+
+def _protected_ancestors_within(protected_path: str, writable_root: str) -> list[str]:
+    """回傳位於可寫根目錄與受保護子路徑之間的所有中繼祖先目錄，避免透過 mv 上層目錄繞過精確路徑拒絕規則。"""
+    if protected_path == writable_root or not _path_is_inside(protected_path, writable_root):
+        return []
+    root_norm = writable_root.rstrip("/")
+    rel = protected_path[len(root_norm) + 1 :]
+    parts = [seg for seg in rel.split("/") if seg]
+    ancestors: list[str] = []
+    current = root_norm
+    for seg in parts[:-1]:
+        current = f"{current}/{seg}"
+        ancestors.append(current)
+    return ancestors
+
+
+def _looks_like_secret_file(path: str) -> bool:
+    """當離線產生 bwrap 設定（目標工作區尚未在磁碟建立）時，依檔名推斷應遮罩成 /dev/null 檔案或 tmpfs 目錄。"""
+    name = Path(path).name.lower()
+    secret_file_names = {
+        ".env",
+        ".envrc",
+        ".npmrc",
+        ".pypirc",
+        ".netrc",
+        ".git-credentials",
+        "credentials.json",
+        "id_rsa",
+        "id_ed25519",
+        "id_ecdsa",
+        "id_dsa",
+    }
+    secret_file_suffixes = (
+        ".env",
+        ".pem",
+        ".key",
+        ".p12",
+        ".pfx",
+        ".p8",
+        ".jks",
+        ".keystore",
+        ".kdbx",
+        ".json",
+        ".yaml",
+        ".yml",
+        ".toml",
+        ".ini",
+        ".cfg",
+        ".conf",
+        ".txt",
+    )
+    return name in secret_file_names or name.startswith(".env.") or name.endswith(secret_file_suffixes)
 
 
 def generate_seatbelt_profile(policy: SandboxPolicy) -> str:
@@ -191,6 +249,27 @@ def generate_seatbelt_profile(policy: SandboxPolicy) -> str:
             lines.append(f"    (subpath {escape_seatbelt_string(alias)})")
     lines[-1] += ")"
 
+    # 位於 workspace／temp／writable_paths 之內的 read_only_paths（如 /ws/.git）須在可寫規則之後補上 deny file-write*。
+    writable_roots = (policy.workspace, policy.temp_dir) + policy.writable_paths
+    nested_ro_paths = [
+        ro_path
+        for ro_path in policy.read_only_paths
+        if any(_path_is_inside(ro_path, wroot) for wroot in writable_roots)
+    ]
+    if nested_ro_paths:
+        lines.extend(
+            [
+                "",
+                ";; Re-enforce read-only subpaths nested inside writable roots (Seatbelt last-match precedence).",
+                "(deny file-write*",
+            ]
+        )
+        for ro_path in nested_ro_paths:
+            for alias in _darwin_path_aliases(ro_path):
+                lines.append(f"    (subpath {escape_seatbelt_string(alias)})")
+                lines.append(f"    (literal {escape_seatbelt_string(alias)})")
+        lines[-1] += ")"
+
     # Seatbelt 採「最後相符規則優先」語意，因此所有敏感憑證拒絕規則必須放在 allow 規則之後才能覆蓋工作區權限。
     lines.extend(
         [
@@ -199,13 +278,55 @@ def generate_seatbelt_profile(policy: SandboxPolicy) -> str:
             "(deny file-read* file-write*",
         ]
     )
-    for secret_path in policy.effective_denied_secret_paths():
+    effective_secrets = policy.effective_denied_secret_paths()
+    for secret_path in effective_secrets:
         for alias in _darwin_path_aliases(secret_path):
             lines.append(f"    (subpath {escape_seatbelt_string(alias)})")
             lines.append(f"    (literal {escape_seatbelt_string(alias)})")
     for pattern in DEFAULT_SECRET_FILENAME_PATTERNS:
         lines.append(f"    (regex {escape_seatbelt_regex_literal(pattern)})")
     lines[-1] += ")"
+
+    # 防止攻擊者透過 mv /ws/config /ws/c2 重新命名受保護路徑的上層目錄，藉此逃離精確 subpath 拒絕規則。
+    protected_ancestors: list[str] = []
+    seen_ancestors: set[str] = set()
+    for protected in tuple(nested_ro_paths) + effective_secrets:
+        for wroot in writable_roots:
+            for ancestor in _protected_ancestors_within(protected, wroot):
+                for alias in _darwin_path_aliases(ancestor):
+                    if alias not in seen_ancestors:
+                        seen_ancestors.add(alias)
+                        protected_ancestors.append(alias)
+    if protected_ancestors:
+        lines.extend(
+            [
+                "",
+                ";; Block renaming/unlinking ancestor directories of protected paths inside writable roots.",
+                "(deny file-write-unlink",
+            ]
+        )
+        for ancestor in protected_ancestors:
+            lines.append(f"    (literal {escape_seatbelt_string(ancestor)})")
+        lines[-1] += ")"
+
+    # 唯讀放行系統／Python TLS 根憑證束與公開 .env.example/.sample/.template，避免 *.pem 與 .env.* 規則誤傷正常 HTTPS 與文件讀取。
+    lines.extend(
+        [
+            "",
+            ";; Read-only exceptions for system/Python TLS root CA bundles and public dotenv template examples.",
+            "(allow file-read*",
+            '    (literal "/etc/ssl/cert.pem")',
+            '    (literal "/private/etc/ssl/cert.pem")',
+            '    (subpath "/etc/ssl/certs")',
+            '    (subpath "/private/etc/ssl/certs")',
+            r'    (regex #"^/usr/.*cacert\.pem$")',
+            r'    (regex #"^/opt/homebrew/.*cacert\.pem$")',
+            r'    (regex #"^/Library/Frameworks/.*cacert\.pem$")',
+            r'    (regex #"^/System/Library/.*\.pem$")',
+            r'    (regex #"^.*/site-packages/certifi/cacert\.pem$")',
+            r'    (regex #"^.*/\.env\.(example|sample|template)$"))',
+        ]
+    )
 
     lines.extend(["", ";; Network egress controls."])
     if policy.network_mode == "deny":
@@ -280,7 +401,8 @@ def generate_bwrap_argv(
         if not isinstance(command, (list, tuple)) or not command or not all(isinstance(c, str) and c for c in command):
             raise ValueError("command must be a non-empty sequence of non-empty strings")
         for idx, token in enumerate(command):
-            issues = find_unsafe_text_issues(token)
+            # 命令引數允許合法多行換行 (\n) 與 Tab (\t)，但仍封鎖 \x00、\r、ESC 與 Bidi/隱形控制碼。
+            issues = find_unsafe_text_issues(token, allow_multiline_whitespace=True)
             if issues:
                 raise ValueError(f"command[{idx}] contains unsafe characters: {', '.join(issues)}")
 
@@ -305,21 +427,55 @@ def generate_bwrap_argv(
     sandbox_home = "/tmp/sandbox-home"
     argv.extend(["--dir", sandbox_home])
 
-    for ro_path in policy.read_only_paths:
+    # 區分獨立唯讀路徑與「嵌套在可寫根目錄內」的唯讀路徑（如 /ws/.git），
+    # 後者必須在 --bind workspace 之後才 --ro-bind，否則會被上層可寫掛載覆蓋成可寫。
+    writable_roots = (policy.workspace, policy.temp_dir) + policy.writable_paths
+    outer_ro_paths = [
+        p for p in policy.read_only_paths if not any(_path_is_inside(p, wroot) for wroot in writable_roots)
+    ]
+    nested_ro_paths = sorted(
+        (p for p in policy.read_only_paths if any(_path_is_inside(p, wroot) for wroot in writable_roots)),
+        key=lambda item: (item.count("/"), item),
+    )
+
+    for ro_path in outer_ro_paths:
         argv.extend(["--ro-bind", ro_path, ro_path])
 
     argv.extend(["--bind", policy.workspace, policy.workspace])
     for rw_path in policy.writable_paths:
         argv.extend(["--bind", rw_path, rw_path])
 
-    # 在 workspace 與額外掛載點之後套用敏感路徑遮罩，確保掛載順序無法被覆蓋。
+    for ro_path in nested_ro_paths:
+        argv.extend(["--ro-bind", ro_path, ro_path])
+
+    # 在所有掛載點之後套用敏感路徑遮罩：對既有目錄用 --tmpfs、對既有一般檔案用 --ro-bind /dev/null，
+    # 避免對一般檔案套 --tmpfs 觸發 ENOTDIR，也避免在宿主機為不存在路徑建立殘留目錄。
     mounted_roots = (policy.workspace,) + policy.read_only_paths + policy.writable_paths
+    workspace_exists_on_host = Path(policy.workspace).exists()
     masked_dirs: set[str] = set()
     masked_files: set[str] = set()
 
     for secret_path in policy.effective_denied_secret_paths():
-        if any(_path_is_inside(secret_path, root) for root in mounted_roots):
+        if not any(_path_is_inside(secret_path, root) for root in mounted_roots):
+            continue
+        candidate = Path(secret_path)
+        try:
+            st = candidate.lstat()
+        except OSError:
+            # 僅在完全離線產生（workspace 本身不在本機磁碟）且位於可寫根下時，依檔名推斷遮罩型別；
+            # 若宿主工作區存在但該敏感路徑不存在，則略過以免在宿主機建目錄或在 RO 掛載觸發 EROFS。
+            if not workspace_exists_on_host and any(_path_is_inside(secret_path, wroot) for wroot in writable_roots):
+                if _looks_like_secret_file(secret_path):
+                    masked_files.add(secret_path)
+                else:
+                    masked_dirs.add(secret_path)
+            continue
+        import stat as _stat
+
+        if _stat.S_ISDIR(st.st_mode):
             masked_dirs.add(secret_path)
+        else:
+            masked_files.add(secret_path)
 
     if discover_workspace_secrets:
         found_dirs, found_files = _discover_workspace_secret_masks(policy.workspace)
@@ -559,7 +715,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.subcommand == "landlock":
-        plan = build_landlock_plan(policy, abi_version=detect_landlock_abi())
+        try:
+            plan = build_landlock_plan(policy, abi_version=detect_landlock_abi())
+        except ValueError as exc:
+            print(json.dumps({"ok": False, "errors": [str(exc)]}, indent=2), file=sys.stderr)
+            return 1
         print(
             json.dumps(
                 {

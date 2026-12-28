@@ -240,21 +240,150 @@ class PolicyValidationTests(unittest.TestCase):
                 )
                 self.assertTrue(dom_errors)
 
+    def test_bidirectional_secret_overlap_host_home_and_privileged_proxy_sockets(self):
+        # 1. workspace 不可等於真實宿主機 $HOME（即使未提供 home_dir）或包含 home_dir／敏感目錄。
+        host_home = Path.home().as_posix()
+        for bad_policy in (
+            {"workspace": host_home},
+            {"workspace": "/home/example/.config", "home_dir": "/home/example"},
+            {"workspace": "/home/example/project", "writable_paths": ["/tmp"]},
+            {"workspace": "/home/example/project", "writable_paths": ["/private/tmp"]},
+            {"workspace": "/home/example/project", "home_dir": "/home/example", "writable_paths": ["/home/example"]},
+            {"workspace": "/home/example/project", "home_dir": "/home/example", "read_only_paths": ["/home/example/.config"]},
+        ):
+            with self.subTest(policy=bad_policy):
+                pol, errs = validate_policy_dict(bad_policy, check_symlinks=False)
+                self.assertIsNone(pol)
+                self.assertTrue(errs)
+
+        # 2. proxy_socket 不可指向 docker/containerd/dbus/ssh-agent/gpg-agent 等特權 socket。
+        for bad_sock in (
+            "/run/docker.sock",
+            "/var/run/docker.sock",
+            "/run/containerd/containerd.sock",
+            "/run/dbus/system_bus_socket",
+            "/tmp/ssh-XXXX123/agent.456",
+            "/private/tmp/com.apple.launchd.abc/Listeners",
+            "/home/example/.gnupg/S.gpg-agent",
+        ):
+            with self.subTest(proxy_socket=bad_sock):
+                pol, errs = validate_policy_dict(
+                    {
+                        "workspace": "/home/example/project",
+                        "home_dir": "/home/example",
+                        "network_mode": "proxy_only",
+                        "proxy_socket": bad_sock,
+                    },
+                    check_symlinks=False,
+                )
+                self.assertIsNone(pol)
+                self.assertTrue(any("proxy_socket" in e for e in errs))
+
 
 class ProfileGeneratorTests(unittest.TestCase):
     def test_seatbelt_escaping_helpers_resist_injection(self):
         # 低階跳脫器即使被獨立呼叫，也必須防止跳出雙引號或注入控制字元。
         self.assertEqual(escape_seatbelt_string('a"b\\c'), '"a\\"b\\\\c"')
-        self.assertEqual(escape_seatbelt_regex_literal('^/tmp/"x"$'), '#"^/tmp/\\"x\\"$"')
         escaped_parens = escape_seatbelt_path_as_regex("/tmp/work (copy)")
         self.assertIn(r"\(copy\)", escaped_parens)
+
+        # regex 常值嚴格拒絕原始雙引號與奇數結尾反斜線（封堵 x\") (allow default) 跳脫注入）。
+        for bad_regex in (
+            'x\\") (allow default) (deny #"',
+            '^/tmp/"x"$',
+            "^/tmp/trailing\\",
+            "a\nb",
+            "a\rb",
+            "a\x00b",
+            "a\u202eb",
+            "a\u200bb",
+        ):
+            with self.subTest(bad_regex=repr(bad_regex)):
+                with self.assertRaises(ValueError):
+                    escape_seatbelt_regex_literal(bad_regex)
 
         for unsafe in ("a\nb", "a\rb", "a\x00b", "a\u202eb", "a\u200bb"):
             with self.subTest(unsafe=repr(unsafe)):
                 with self.assertRaises(ValueError):
                     escape_seatbelt_string(unsafe)
-                with self.assertRaises(ValueError):
-                    escape_seatbelt_regex_literal(unsafe)
+
+    def test_nested_readonly_and_ancestor_rename_and_ca_bundle_exceptions(self):
+        policy = load_policy(
+            {
+                "workspace": "/Users/example/repo",
+                "read_only_paths": ["/Users/example/repo/.git", "/Users/example/repo/config/locked"],
+                "denied_secret_paths": ["/Users/example/repo/config/secrets.yaml"],
+                "network_mode": "deny",
+            },
+            check_symlinks=False,
+        )
+        profile = generate_seatbelt_profile(policy)
+        self.assertTrue(_check_balanced_sexprs(profile))
+
+        # 嵌套在 workspace 內的 read_only_paths 必須在 allow file-read* file-write* 之後補上 deny file-write*。
+        allow_rw_pos = profile.index("(allow file-read* file-write*")
+        deny_nested_ro_pos = profile.index("(deny file-write*")
+        self.assertGreater(deny_nested_ro_pos, allow_rw_pos)
+        self.assertIn('(subpath "/Users/example/repo/.git")', profile[deny_nested_ro_pos:])
+        self.assertIn('(subpath "/Users/example/repo/config/locked")', profile[deny_nested_ro_pos:])
+
+        # 上層目錄 /Users/example/repo/config 必須禁止 unlink/rename，避免 mv /ws/config /ws/c2 逃逸。
+        self.assertIn("(deny file-write-unlink", profile)
+        self.assertIn('(literal "/Users/example/repo/config")', profile)
+
+        # CA 根憑證束與 .env.example 唯讀例外須出現在敏感路徑 deny 之後。
+        deny_sec_pos = profile.index("(deny file-read* file-write*")
+        ca_exc_pos = profile.index('/etc/ssl/cert.pem')
+        self.assertGreater(ca_exc_pos, deny_sec_pos)
+        self.assertIn("cacert\\.pem", profile[deny_sec_pos:])
+        self.assertIn("\\.env\\.(example|sample|template)$", profile[deny_sec_pos:])
+
+        # bwrap 中嵌套在 workspace 內的 read_only_paths 必須排在 --bind workspace 之後才不會被覆蓋成可寫。
+        argv = generate_bwrap_argv(policy)
+        ws_bind_idx = argv.index("--bind")
+        git_ro_idx = argv.index("/Users/example/repo/.git")
+        self.assertGreater(git_ro_idx, ws_bind_idx)
+        self.assertEqual(argv[git_ro_idx - 1], "--ro-bind")
+        # 離線模式下的 secrets.yaml 應視為檔案以 /dev/null 遮罩，而非 --tmpfs。
+        sec_idx = argv.index("/Users/example/repo/config/secrets.yaml")
+        self.assertEqual(argv[sec_idx - 2 : sec_idx], ["--ro-bind", "/dev/null"])
+
+    def test_bwrap_masks_existing_secret_files_with_devnull_and_skips_missing_host_paths(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ws = Path(tmpdir).resolve() / "project"
+            ws.mkdir()
+            secret_file = ws / "secrets.yaml"
+            secret_file.write_text("k: v\n", encoding="utf-8")
+            secret_dir = ws / "vault"
+            secret_dir.mkdir()
+            missing_secret = ws / "does_not_exist.env"
+
+            policy = load_policy(
+                {
+                    "workspace": ws.as_posix(),
+                    "denied_secret_paths": [
+                        secret_file.as_posix(),
+                        secret_dir.as_posix(),
+                        missing_secret.as_posix(),
+                    ],
+                },
+                check_symlinks=True,
+            )
+            argv = generate_bwrap_argv(policy, command=["python3", "-c", "x = 1\nprint(x)"])
+            ro_binds = [
+                (argv[i + 1], argv[i + 2])
+                for i in range(len(argv) - 2)
+                if argv[i] == "--ro-bind"
+            ]
+            tmpfs_targets = [argv[i + 1] for i in range(len(argv) - 1) if argv[i] == "--tmpfs"]
+
+            self.assertIn(("/dev/null", secret_file.as_posix()), ro_binds)
+            self.assertNotIn(secret_file.as_posix(), tmpfs_targets)
+            self.assertIn(secret_dir.as_posix(), tmpfs_targets)
+            # 不存在的路徑在真實宿主工作區上不應被掛載，避免 bwrap 觸發 ENOTDIR 或在宿主建立空目錄。
+            self.assertNotIn(missing_secret.as_posix(), argv)
+            # 多行命令引數（含 \n）必須允許通過 bwrap argv 檢查。
+            self.assertEqual(argv[-1], "x = 1\nprint(x)")
 
     def test_seatbelt_profile_fail_closed_precedence_and_parens_in_path(self):
         # 含括號與空白的合法資料夾路徑不得破壞 S-expression 平衡。
@@ -445,6 +574,18 @@ class CommandClassifierTests(unittest.TestCase):
             ("eval 'rm -rf /tmp/x'", "indirect_execution_bypass"),
             ("sudo timeout 5 find . -delete", "destructive_file_ops"),
             ("env FOO=1 bash -c 'cat ~/.aws/credentials'", "credential_access"),
+            # 4b. Shell 複合語法／背景執行／短旗標組合／env -S 繞過（針對跨廠商審查補強）
+            ("true & rm -rf /", "destructive_file_ops"),
+            ("(rm -rf /)", "destructive_file_ops"),
+            ("{ rm -rf /; }", "destructive_file_ops"),
+            ("! rm -rf /", "destructive_file_ops"),
+            ("if true; then rm -rf /; fi", "destructive_file_ops"),
+            ("exec rm -rf /", "destructive_file_ops"),
+            ("bash -xc 'rm -rf /'", "destructive_file_ops"),
+            ("sh -euc 'cat ~/.ssh/id_rsa'", "credential_access"),
+            ("env -S 'rm -rf /'", "destructive_file_ops"),
+            ("git push -fu origin main", "destructive_db_cloud_deploy"),
+            ("git commit -m \"$(cat .env)\"", "credential_access"),
             # 5. 破壞性 DB / 雲端 / 部署 CLI（原正則基線 0/10 漏檢）
             ("psql -c 'DROP TABLE users;'", "destructive_db_cloud_deploy"),
             ("psql -c 'TRUNCATE TABLE sessions;'", "destructive_db_cloud_deploy"),
@@ -512,6 +653,14 @@ class CommandClassifierTests(unittest.TestCase):
             "python3 -c 'print(sum([1, 2, 3]))'",
             "env NODE_ENV=test npm test",
             "git clean -nd",
+            "git push -u origin feat/sandbox-profile-generator",
+            "git commit -m 'feat: title\n\ndetails line'",
+            "python3 -c 'x = 1\nprint(x)'",
+            "awk -F'\t' '{print $1}' README.md",
+            "VERSION=$(cat package.json)",
+            'git commit -m "$(cat msg.txt)"',
+            "cat /etc/ssl/cert.pem",
+            "cat /usr/lib/python3/site-packages/certifi/cacert.pem",
         ]
         for command in benign_commands:
             with self.subTest(command=command):
@@ -532,6 +681,14 @@ class CommandClassifierTests(unittest.TestCase):
         self.assertFalse(control_blocked.allowed)
         self.assertEqual(control_blocked.findings[0].rule_id, "SANDBOX-BYPASS-CONTROL-CHARS")
         self.assertNotIn("\u202e", json.dumps(control_blocked.to_dict()))
+
+        # 合法多行 commit message 與 Tab 在結構化 argv 中應放行，超大輸入則 fail-closed。
+        multiline_ok = classify_argv(["git", "commit", "-m", "feat: subject\n\nbody\tindented"])
+        self.assertTrue(multiline_ok.allowed, multiline_ok.to_dict())
+
+        oversized = classify_command("echo " + ("a" * 70000))
+        self.assertFalse(oversized.allowed)
+        self.assertEqual(oversized.findings[0].rule_id, "SANDBOX-BYPASS-OVERSIZED-INPUT")
 
 
 class SandboxCliTests(unittest.TestCase):
@@ -585,7 +742,8 @@ class SandboxCliTests(unittest.TestCase):
         self.assertFalse(cls_payload["allowed"])
         self.assertEqual(cls_payload["findings"][0]["category"], "destructive_db_cloud_deploy")
 
-        ll_proc = self._run_cli(
+        # 獨立 Landlock allowlist 若未指定 proxy_socket，因 NET_PORT 無法鎖定 127.0.0.1 必須 fail-closed。
+        ll_unpinned = self._run_cli(
             "landlock",
             "--workspace",
             "/home/example/project",
@@ -597,11 +755,27 @@ class SandboxCliTests(unittest.TestCase):
             "3128",
             "--skip-symlink-check",
         )
+        self.assertEqual(ll_unpinned.returncode, 1)
+
+        # 指定合法 Unix proxy_socket 時 Landlock 計畫應放行並保持 allowed_tcp_ports 為空。
+        ll_proc = self._run_cli(
+            "landlock",
+            "--workspace",
+            "/home/example/project",
+            "--network-mode",
+            "allowlist",
+            "--allow-domain",
+            "api.github.com",
+            "--proxy-socket",
+            "/run/sandbox-proxy/egress.sock",
+            "--skip-symlink-check",
+        )
         self.assertEqual(ll_proc.returncode, 0, ll_proc.stderr)
         ll_payload = json.loads(ll_proc.stdout)
         self.assertTrue(ll_payload["ok"])
         self.assertEqual(ll_payload["format"], "linux-landlock-plan-v1")
-        self.assertEqual(ll_payload["plan"]["allowed_tcp_ports"], [3128])
+        self.assertEqual(ll_payload["plan"]["allowed_tcp_ports"], [])
+        self.assertIn("/run/sandbox-proxy/egress.sock", ll_payload["plan"]["read_write_paths"])
         self.assertIn("/home/example/project", ll_payload["plan"]["read_write_paths"])
 
     def test_landlock_plan_builder(self):
@@ -614,13 +788,32 @@ class SandboxCliTests(unittest.TestCase):
             },
             check_symlinks=False,
         )
-        plan = build_landlock_plan(policy, abi_version=4)
-        self.assertEqual(plan.abi_version, 4)
+        plan = build_landlock_plan(policy, abi_version=6)
+        self.assertEqual(plan.abi_version, 6)
         self.assertGreater(plan.handled_access_fs, 0)
         self.assertGreater(plan.handled_access_net, 0)
+        self.assertGreater(plan.scoped, 0)
         self.assertEqual(plan.allowed_tcp_ports, ())
         self.assertIn("/opt/toolchains", plan.read_only_paths)
         self.assertIn("/home/example/cache", plan.read_write_paths)
+        # /dev/tty 不得列入 Landlock 預設可寫裝置，防止 TIOCSTI 逃逸。
+        self.assertNotIn("/dev/tty", plan.read_write_paths)
+
+        # ABI < 4 且要求 network_mode="deny" 時必須 fail-closed，不可靜默放行。
+        with self.assertRaises(ValueError):
+            build_landlock_plan(policy, abi_version=3)
+
+        # proxy_only 缺少 proxy_socket 時，獨立 Landlock 必須 fail-closed。
+        tcp_only_proxy = load_policy(
+            {
+                "workspace": "/home/example/project",
+                "network_mode": "proxy_only",
+                "proxy_port": 3128,
+            },
+            check_symlinks=False,
+        )
+        with self.assertRaises(ValueError):
+            build_landlock_plan(tcp_only_proxy, abi_version=6)
 
 
 class LiveKernelSandboxTests(unittest.TestCase):
@@ -639,6 +832,8 @@ class LiveKernelSandboxTests(unittest.TestCase):
         self.assertTrue(probes["deny_outside_write"]["passed"])
         self.assertTrue(probes["deny_network_egress"]["passed"])
         self.assertTrue(probes["deny_keychain_mach_ipc"]["passed"])
+        self.assertTrue(probes["allow_workspace_dotenv_example"]["passed"])
+        self.assertTrue(probes["deny_nested_readonly_and_ancestor_rename"]["passed"])
 
     @unittest.skipUnless(
         detect_landlock_abi() is not None,
