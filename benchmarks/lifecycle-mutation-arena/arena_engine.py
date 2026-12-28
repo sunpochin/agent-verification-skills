@@ -1,6 +1,8 @@
 """檔案用途：實現三層跨套件有狀態多輪生命週期模擬引擎與加固安全不變量。所在層：核心模擬引擎。主要關聯：seam_contracts.py、mutation_engine.py、live_conformance.py。"""
 from __future__ import annotations
 
+from collections import deque
+import copy
 from datetime import datetime, timezone
 import html
 import hashlib
@@ -100,14 +102,12 @@ _KV_SECRET_RE = re.compile(
     r"(?im)(?:^|[\s,{])(['\"]?(?:api_key|apikey|secret_key|access_token|refresh_token|client_secret|password|passwd|private_key|webhook_secret|auth_token|aws_secret_access_key)['\"]?\s*[:=]\s*|--(?:token|api-key|password|secret)[= ])"
     r"(?:\"([^\"\r\n]{6,})\"|'([^'\r\n]{6,})'|([^\s,;\"'}\]]{6,}))"
 )
-# 先完整匹配成對 BEGIN...END 私鑰區塊（含 PGP 標頭與多行 Base64），避免惰性匹配提早截斷而外洩尾端金鑰。
-_PEM_COMPLETE_RE = re.compile(
-    r"(?is)-----BEGIN ([A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?)-----[\s\S]*?-----END \1-----"
-)
-# 再遮罩缺少 END 標記的殘缺私鑰區塊直至空白行或檔尾，避免只遮第一行而露出剩餘 payload。
-_PEM_UNTERMINATED_RE = re.compile(
-    r"(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:(?:\r?\n)(?![ \t]*(?:\r?\n|$))[^\r\n]*)*"
-)
+# 改用單趟掃描而非含 [\s\S]*? 反向參照的正規表達式，避免大量未閉合 BEGIN 觸發 O(n^2) ReDoS 回溯。
+_PEM_BEGIN_RE = re.compile(r"(?i)-----BEGIN ([A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?)-----")
+_PEM_END_RE = re.compile(r"(?i)-----END ([A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?)-----")
+_PGP_ARMOR_HEADER_RE = re.compile(r"^[A-Za-z0-9-]+:[ \t]")
+# 遇下一個裝甲標頭或 Markdown 標題即停止，避免殘缺私鑰區塊吞掉後續章節或另一把金鑰。
+_PEM_STOP_HEADER_RE = re.compile(r"(?i)^[ \t]*(?:-----BEGIN [A-Z0-9 ]+-----|#{1,6}[ \t]+)")
 
 _PLACEHOLDERS = frozenset({
     "redacted", "[redacted]", "[redacted_secret]", "[redacted_token]",
@@ -285,6 +285,79 @@ def _looks_like_secret_value(val: str) -> bool:
     return True
 
 
+def _redact_private_key_blocks(text: str) -> tuple[str, int]:
+    """以單趟 O(n) 索引掃描遮罩成對或殘缺的 PEM/PGP 私鑰區塊，避免正規表達式回溯引發 O(n^2) ReDoS。"""
+    begin_matches = list(_PEM_BEGIN_RE.finditer(text))
+    if not begin_matches:
+        return text, 0
+
+    # 先收集各標籤的 END 區間佇列，讓後續判斷是否存在配對結尾保持 amortized O(1)。
+    end_positions: dict[str, deque[tuple[int, int]]] = {}
+    for end_match in _PEM_END_RE.finditer(text):
+        label = end_match.group(1).upper()
+        end_positions.setdefault(label, deque()).append((end_match.start(), end_match.end()))
+
+    parts: list[str] = []
+    pos = 0
+    redactions = 0
+    text_len = len(text)
+
+    for begin_match in begin_matches:
+        b_start = begin_match.start()
+        if b_start < pos:
+            continue
+        b_end = begin_match.end()
+        label = begin_match.group(1).upper()
+
+        end_queue = end_positions.get(label)
+        while end_queue and end_queue[0][0] < b_end:
+            end_queue.popleft()
+
+        if end_queue:
+            block_end = end_queue.popleft()[1]
+        else:
+            # 缺漏 END 時逐行消耗 payload；PGP 依 RFC 4880 額外容許裝甲標頭後的單一空白行。
+            is_pgp = label == "PGP PRIVATE KEY BLOCK"
+            nl_idx = text.find("\n", b_end)
+            if nl_idx == -1:
+                block_end = text_len
+            else:
+                block_end = nl_idx - 1 if nl_idx > b_end and text[nl_idx - 1] == "\r" else nl_idx
+                cur = nl_idx + 1
+                seen_header_blank = False
+                seen_payload = False
+                while cur < text_len:
+                    next_nl = text.find("\n", cur)
+                    line_end = text_len if next_nl == -1 else next_nl
+                    content_end = line_end - 1 if line_end > cur and text[line_end - 1] == "\r" else line_end
+                    line = text[cur:content_end]
+                    if not line.strip(" \t"):
+                        if is_pgp and not seen_header_blank and not seen_payload:
+                            # 暫不推進 block_end，若空白行後沒有 payload 仍可保留原有段落分隔。
+                            seen_header_blank = True
+                        else:
+                            break
+                    else:
+                        if _PEM_STOP_HEADER_RE.match(line):
+                            break
+                        if is_pgp and not seen_header_blank and not seen_payload and _PGP_ARMOR_HEADER_RE.match(line):
+                            block_end = content_end
+                        else:
+                            seen_payload = True
+                            block_end = content_end
+                    if next_nl == -1:
+                        break
+                    cur = next_nl + 1
+
+        parts.append(text[pos:b_start])
+        parts.append("[REDACTED_PRIVATE_KEY]")
+        pos = block_end
+        redactions += 1
+
+    parts.append(text[pos:])
+    return "".join(parts), redactions
+
+
 def redact_secrets(text: str) -> tuple[str, int]:
     """寫入前遮罩敏感憑證，同時避免誤殺正常程式碼符號與 SHA 雜湊。"""
     redactions = 0
@@ -328,8 +401,8 @@ def redact_secrets(text: str) -> tuple[str, int]:
         idx = full.rfind(val)
         return full[:idx] + "[REDACTED_SECRET]" + full[idx + len(val) :]
 
-    s = _sub(_PEM_COMPLETE_RE, lambda _m: "[REDACTED_PRIVATE_KEY]", text)
-    s = _sub(_PEM_UNTERMINATED_RE, lambda _m: "[REDACTED_PRIVATE_KEY]", s)
+    s, pem_redactions = _redact_private_key_blocks(text)
+    redactions += pem_redactions
     s = _sub(_KNOWN_TOKEN_RE, _known_repl, s)
     s = _sub(_AUTH_HEADER_RE, _auth_repl, s)
     s = _sub(_URI_CRED_RE, lambda m: f"{m.group(1)}[REDACTED_PASS]{m.group(3)}", s)
@@ -1249,7 +1322,8 @@ def simulate_lifecycle_trace(trace: dict[str, Any]) -> dict[str, Any]:
     telemetry_map: dict[str, dict[str, Any]] = {
         str(t["cid"]): dict(t) for t in (world.get("telemetry") or ())
     }
-    lock_state: dict[str, Any] = dict(world.get("lock_state") or {})
+    # 深拷貝避免 record_dispatch_lock 原地寫入巢狀字典而污染呼叫端的原始測試夾具。
+    lock_state: dict[str, Any] = copy.deepcopy(world.get("lock_state") or {})
     current_epoch = float(world.get("now_epoch", 1000.0))
     symlink_map: dict[str, str] = dict(world.get("symlink_map") or {})
     repo_root_map: dict[str, str] = dict(world.get("repo_root_map") or {})

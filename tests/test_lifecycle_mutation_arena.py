@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import sys
+import time
 import unittest
 import xml.etree.ElementTree as ET
 
@@ -94,6 +95,9 @@ class LifecycleMutationArenaTests(unittest.TestCase):
     def test_consecutive_resume_persists_cooldown_lock(self) -> None:
         traces = {t["id"]: t for t in mutation_engine.load_all_traces()}
         base = json.loads(json.dumps(traces["S2-B03-below-context-cliff-259999-and-zero-cooldown"]))
+        base["initial_state"]["lock_state"]["dispatched_sources"] = {}
+        base["initial_state"]["lock_state"]["dispatched_worktrees"] = {}
+        original_lock_state = json.loads(json.dumps(base["initial_state"]["lock_state"]))
         scan_turn = dict(base["turns"][0])
         base["turns"] = [
             {**scan_turn, "now_epoch": 1000.0},
@@ -106,6 +110,8 @@ class LifecycleMutationArenaTests(unittest.TestCase):
         self.assertEqual(scan_results[1]["resumable_cids"], [])
         self.assertIn("recently_dispatched", res["violations_detected"])
         self.assertEqual(scan_results[2]["resumable_cids"], ["cid-ok-ctx"])
+        # 驗證深拷貝隔離：模擬期間回寫的冷卻時間不得回污染呼叫端輸入。
+        self.assertEqual(base["initial_state"]["lock_state"], original_lock_state)
 
     def test_commonmark_closing_fence_rejects_trailing_info_string(self) -> None:
         prompt = "```python\nexample\n```not-a-closing-fence\nDONE\nContinue fixing\n```"
@@ -128,6 +134,9 @@ class LifecycleMutationArenaTests(unittest.TestCase):
         pem_rsa_hdr = "-----BEGIN RSA " + "PRIVATE KEY-----"
         pem_rsa_ftr = "-----END RSA " + "PRIVATE KEY-----"
         pem_ec_hdr = "-----BEGIN EC " + "PRIVATE KEY-----"
+        pem_ec_ftr = "-----END EC " + "PRIVATE KEY-----"
+        pem_pgp_hdr = "-----BEGIN PGP " + "PRIVATE KEY BLOCK-----"
+        pem_pgp_ftr = "-----END PGP " + "PRIVATE KEY BLOCK-----"
         line = "A" * 64
         rsa_key = "\n".join([
             pem_rsa_hdr,
@@ -140,19 +149,65 @@ class LifecycleMutationArenaTests(unittest.TestCase):
         self.assertEqual(cnt_rsa, 1)
         self.assertEqual(out_rsa, "before\n[REDACTED_PRIVATE_KEY]\nafter")
 
+        ec_key = "\n".join([pem_ec_hdr, "D" * 64, "E" * 64, pem_ec_ftr])
+        out_ec, cnt_ec = arena_engine.redact_secrets(f"before\n{ec_key}\nafter")
+        self.assertEqual(cnt_ec, 1)
+        self.assertEqual(out_ec, "before\n[REDACTED_PRIVATE_KEY]\nafter")
+
         synth_out, synth_cnt = arena_engine.redact_secrets(arena_engine._materialize_dynamic_text("__SYNTH_PEM__"))
         self.assertEqual(synth_cnt, 1)
         self.assertEqual(synth_out, "[REDACTED_PRIVATE_KEY]")
 
-        pgp_key = "-----BEGIN PGP " + "PRIVATE KEY BLOCK-----\nVersion: GnuPG v2\n\nlQOYBGtestpayload\n-----END PGP " + "PRIVATE KEY BLOCK-----"
+        pgp_key = f"{pem_pgp_hdr}\nVersion: GnuPG v2\n\nlQOYBGtestpayload\n{pem_pgp_ftr}"
         out_pgp, cnt_pgp = arena_engine.redact_secrets(pgp_key)
         self.assertEqual(cnt_pgp, 1)
         self.assertEqual(out_pgp, "[REDACTED_PRIVATE_KEY]")
+
+        unterm_pgp = f"{pem_pgp_hdr}\nVersion: GnuPG v2\n\nPAYLOAD1\nPAYLOAD2\n"
+        out_unterm_pgp, cnt_unterm_pgp = arena_engine.redact_secrets(unterm_pgp)
+        self.assertEqual(cnt_unterm_pgp, 1)
+        self.assertEqual(out_unterm_pgp, "[REDACTED_PRIVATE_KEY]\n")
+        self.assertNotIn("PAYLOAD1", out_unterm_pgp)
+        self.assertNotIn("PAYLOAD2", out_unterm_pgp)
+        self.assertNotIn("Version: GnuPG v2", out_unterm_pgp)
+
+        unterm_pgp_section = f"{pem_pgp_hdr}\nVersion: GnuPG v2\n\nPAYLOAD1\nPAYLOAD2\n\n## 5. Next\nSafe"
+        out_unterm_pgp_sec, cnt_unterm_pgp_sec = arena_engine.redact_secrets(unterm_pgp_section)
+        self.assertEqual(cnt_unterm_pgp_sec, 1)
+        self.assertEqual(out_unterm_pgp_sec, "[REDACTED_PRIVATE_KEY]\n\n## 5. Next\nSafe")
 
         unterminated = f"{pem_ec_hdr}\nline1payload\nline2payload\n\n## 5. Next\nSafe"
         out_unterm, cnt_unterm = arena_engine.redact_secrets(unterminated)
         self.assertEqual(cnt_unterm, 1)
         self.assertEqual(out_unterm, "[REDACTED_PRIVATE_KEY]\n\n## 5. Next\nSafe")
+
+        unterminated_rsa = f"{pem_rsa_hdr}\nrsa1payload\nrsa2payload\n\n## 6. Tail\nSafe"
+        out_unterm_rsa, cnt_unterm_rsa = arena_engine.redact_secrets(unterminated_rsa)
+        self.assertEqual(cnt_unterm_rsa, 1)
+        self.assertEqual(out_unterm_rsa, "[REDACTED_PRIVATE_KEY]\n\n## 6. Tail\nSafe")
+
+    def test_private_key_redaction_is_linear_on_adversarial_begins(self) -> None:
+        # 動態組裝合成標頭，驗證大量未閉合與同行 BEGIN 不會引發 O(n^2) ReDoS。
+        pem_rsa_hdr = "-----BEGIN RSA " + "PRIVATE KEY-----"
+        pem_ec_hdr = "-----BEGIN EC " + "PRIVATE KEY-----"
+
+        unclosed_blocks = "".join(f"{pem_rsa_hdr}\n{'A' * 64}\n\n" for _ in range(1600))
+        self.assertGreaterEqual(len(unclosed_blocks), 155_000)
+        t0 = time.perf_counter()
+        out_blocks, cnt_blocks = arena_engine.redact_secrets(unclosed_blocks)
+        elapsed_blocks_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertEqual(cnt_blocks, 1600)
+        self.assertNotIn("A" * 64, out_blocks)
+        self.assertLess(elapsed_blocks_ms, 30.0, f"1,600 unclosed BEGINs took {elapsed_blocks_ms:.2f} ms")
+
+        same_line_begins = pem_ec_hdr * 2000
+        self.assertGreaterEqual(len(same_line_begins), 58_000)
+        t1 = time.perf_counter()
+        out_same_line, cnt_same_line = arena_engine.redact_secrets(same_line_begins)
+        elapsed_same_line_ms = (time.perf_counter() - t1) * 1000.0
+        self.assertEqual(cnt_same_line, 1)
+        self.assertEqual(out_same_line, "[REDACTED_PRIVATE_KEY]")
+        self.assertLess(elapsed_same_line_ms, 30.0, f"2,000 same-line BEGINs took {elapsed_same_line_ms:.2f} ms")
 
 
 if __name__ == "__main__":
