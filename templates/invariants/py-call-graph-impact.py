@@ -1137,7 +1137,8 @@ def _parse_git_diff_header_path(raw_after_prefix: str, *, strip_b_prefix: bool) 
 def _parse_changed_files_from_diff(diff_text: str) -> set[str]:
     """依據 `@@ -old,count +new,count @@` 精確追蹤 hunk 剩餘行數，防止新增程式碼偽造 `+++ b/...` 標頭，同時支援 C-quoted UTF-8 與純重新命名。"""
     changed: set[str] = set()
-    raw_lines = diff_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    # 僅正規化 CRLF 為 LF，保留單行內的裸 CR，防止 hunk 內文偽造 `+++ b/...` 標頭。
+    raw_lines = diff_text.replace("\r\n", "\n").split("\n")
     remaining_old = 0
     remaining_new = 0
     in_hunk = False
@@ -2154,9 +2155,18 @@ def main(argv: list[str] | None = None) -> int:
                     config_error=f"Diff file does not exist: {raw_diff_path}",
                 )
                 return 2
-            changed_files = _parse_changed_files_from_diff(dpath.read_text(encoding="utf-8", errors="replace"))
+            # 改讀原始位元組並自行解碼 UTF-8，避免 read_text 的通用換行將裸 CR 轉成 LF 而造成標頭偽造。
+            changed_files = _parse_changed_files_from_diff(
+                dpath.read_bytes().decode("utf-8", errors="replace")
+            )
         elif args.stdin_diff:
-            changed_files = _parse_changed_files_from_diff(sys.stdin.read())
+            stdin_buffer = getattr(sys.stdin, "buffer", None)
+            raw_stdin_diff = (
+                stdin_buffer.read().decode("utf-8", errors="replace")
+                if stdin_buffer is not None
+                else sys.stdin.read()
+            )
+            changed_files = _parse_changed_files_from_diff(raw_stdin_diff)
         elif require_review:
             _emit_report(
                 as_json=as_json,

@@ -743,7 +743,19 @@ export function main(argv = process.argv.slice(2)) {
 
   for (const step of validatedSteps) {
     const executable = step.runtime === 'node' ? process.execPath : step.runtime;
-    const finalArgs = step.args.includes('--json') ? step.args : [...step.args, '--json'];
+    let finalArgs = step.args;
+    if (!step.args.includes('--json')) {
+      const dashDashIdx = step.args.indexOf('--');
+      // 若包含 `--` 參數分隔符，須將 `--json` 插入其前方，以免被子腳本當作位置參數。
+      finalArgs =
+        dashDashIdx === -1
+          ? [...step.args, '--json']
+          : [
+              ...step.args.slice(0, dashDashIdx),
+              '--json',
+              ...step.args.slice(dashDashIdx),
+            ];
+    }
     // 固定將絕對腳本路徑置於首位並設 shell: false，避免執行期選項注入或 shell 展開；
     // 逾時時改以不可被忽略的 SIGKILL 終止，防止子行程攔截 SIGTERM 導致整個 runner 無限阻塞。
     const proc = spawnSync(executable, [step.scriptAbs, ...finalArgs], {
@@ -850,7 +862,9 @@ export function main(argv = process.argv.slice(2)) {
       ok: stepPassed,
       exitCode: proc.status,
       checkedFiles:
-        childPayload !== null && Number.isInteger(childPayload.checkedFiles)
+        childPayload !== null &&
+        Number.isInteger(childPayload.checkedFiles) &&
+        childPayload.checkedFiles >= 0
           ? childPayload.checkedFiles
           : 0,
       violationCount: stepPassed ? 0 : Math.max(1, childViolations.length),

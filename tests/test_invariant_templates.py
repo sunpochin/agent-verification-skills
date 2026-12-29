@@ -623,6 +623,66 @@ class TsNoTypeAssertionsTemplateTests(unittest.TestCase):
             self.assertEqual(violations[0]["rule"], "symlink-rejected")
             self.assertTrue(payload["skippedSymlinks"])
 
+    def test_diff_line_mapping_survives_embedded_ls_ps_and_bare_cr(self) -> None:
+        assert NODE_BIN is not None
+        cases = [
+            (
+                "ls-comment",
+                b"+++ b/src/a.ts\n@@ -0,0 +1,1 @@\n+const x = 1; // c\xe2\x80\xa8const y = raw as User;\n",
+                1,
+            ),
+            (
+                "ps-comment",
+                b"+++ b/src/a.ts\n@@ -0,0 +1,1 @@\n+const x = 1; // c\xe2\x80\xa9const y = raw as User;\n",
+                1,
+            ),
+            (
+                "bare-cr-comment",
+                b"+++ b/src/a.ts\n@@ -0,0 +1,1 @@\n+const x = 1; // c\rconst y = raw as User;\n",
+                1,
+            ),
+            (
+                "ls-in-string-next-line",
+                b'+++ b/src/a.ts\n@@ -1,0 +1,2 @@\n+const s = "a\xe2\x80\xa8b";\n+const y = raw as User;\n',
+                2,
+            ),
+        ]
+        for name, raw_diff, expected_line in cases:
+            stdin_proc = subprocess.run(
+                [NODE_BIN, str(self.copied_script), "--json", "--stdin-diff"],
+                input=raw_diff,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(stdin_proc.returncode, 1, f"{name} stdin: {stdin_proc.stdout} {stdin_proc.stderr}")
+            stdin_payload = json.loads(stdin_proc.stdout.decode("utf-8"))
+            stdin_violations = assert_valid_json_report(
+                self, stdin_payload, expected_invariant="ts-no-type-assertions", expected_ok=False
+            )
+            self.assertEqual(
+                [(v["rule"], v["line"]) for v in stdin_violations],
+                [("no-type-assertion", expected_line)],
+                name,
+            )
+
+            diff_path = self.workdir / f"{name}.diff"
+            diff_path.write_bytes(raw_diff)
+            file_proc = subprocess.run(
+                [NODE_BIN, str(self.copied_script), "--json", "--diff", str(diff_path)],
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(file_proc.returncode, 1, f"{name} file: {file_proc.stdout} {file_proc.stderr}")
+            file_payload = json.loads(file_proc.stdout.decode("utf-8"))
+            file_violations = assert_valid_json_report(
+                self, file_payload, expected_invariant="ts-no-type-assertions", expected_ok=False
+            )
+            self.assertEqual(
+                [(v["rule"], v["line"]) for v in file_violations],
+                [("no-type-assertion", expected_line)],
+                name,
+            )
+
 
 @unittest.skipUnless(NODE_BIN is not None, "Node.js >= 18 is required to execute .mjs invariant templates")
 class TsPureCoreBoundaryTemplateTests(unittest.TestCase):
@@ -1314,6 +1374,152 @@ class TsPureCoreBoundaryTemplateTests(unittest.TestCase):
             )
             self.assertEqual(violations[0]["rule"], "symlink-rejected")
             self.assertTrue(payload["skippedSymlinks"])
+
+    def test_blocks_asi_member_global_bypass_default_regex_and_meta_global_module_require(self) -> None:
+        # 1) ASI 與成員屬性（如 `action.type`、`obj.const`、`obj.as`、`const x = type`）不可豁免後續全域參考
+        asi_cases = {
+            "action_type.ts": 'const t = action.type\nfetch("https://evil.example");\n',
+            "opt_type.ts": 'const t = action?.type\nfetch("https://evil.example");\n',
+            "bare_type_nl.ts": 'const x = type\nfetch("https://evil.example");\n',
+            "bare_type_same.ts": 'const x = type fetch("https://evil.example");\n',
+            "obj_const.ts": 'const c = obj.const\nfetch("https://evil.example");\n',
+            "obj_as.ts": 'const a = obj.as\nfetch("https://evil.example");\n',
+        }
+        for fname, src in asi_cases.items():
+            d = self.workdir / f"asi_{fname.removesuffix('.ts')}"
+            d.mkdir()
+            (d / fname).write_text(src, encoding="utf-8")
+            proc, payload = self.run_checker("--pure-dir", str(d))
+            self.assertEqual(proc.returncode, 1, f"{fname}: {proc.stdout} {proc.stderr}")
+            violations = assert_valid_json_report(
+                self, payload, expected_invariant="ts-pure-core-boundary", expected_ok=False
+            )
+            self.assertEqual([v["rule"] for v in violations], ["forbidden-global"], fname)
+
+        clean_decl_dir = self.workdir / "clean_decls"
+        clean_decl_dir.mkdir()
+        (clean_decl_dir / "ok.ts").write_text(
+            "\n".join(
+                [
+                    "export type fetch = string;",
+                    'import * as process from "./helper.js";',
+                    'import { a as eval, type Bun } from "./helper.js";',
+                    'export const v = a as Function;',
+                    'export { v };',
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        ok_proc, ok_payload = self.run_checker("--pure-dir", str(clean_decl_dir))
+        self.assertEqual(ok_proc.returncode, 0, ok_proc.stdout + ok_proc.stderr)
+        assert_valid_json_report(
+            self, ok_payload, expected_invariant="ts-pure-core-boundary", expected_ok=True
+        )
+
+        # 2) `export default /.../` 不可把後方 import/fetch 吞入模板字串、引號或區塊註解
+        regex_cases = [
+            (
+                "regex_backtick",
+                'export default /a`/\nimport "node:fs";\nfetch("https://evil.example");\n',
+                ["forbidden-import", "forbidden-global"],
+            ),
+            (
+                "regex_quote",
+                'export default /a"/; fetch("https://evil.example");\n',
+                ["forbidden-global"],
+            ),
+            (
+                "regex_comment",
+                'export default /a/*/; import "node:fs";\n',
+                ["forbidden-import"],
+            ),
+            (
+                "member_default_div",
+                'export const ratio = obj.default / 2;\nfetch("https://evil.example");\n',
+                ["forbidden-global"],
+            ),
+        ]
+        for name, src, expected_rules in regex_cases:
+            d = self.workdir / name
+            d.mkdir()
+            (d / "mod.ts").write_text(src, encoding="utf-8")
+            proc, payload = self.run_checker("--pure-dir", str(d))
+            self.assertEqual(proc.returncode, 1, f"{name}: {proc.stdout} {proc.stderr}")
+            violations = assert_valid_json_report(
+                self, payload, expected_invariant="ts-pure-core-boundary", expected_ok=False
+            )
+            self.assertEqual([v["rule"] for v in violations], expected_rules, name)
+
+        # 3) `import.meta.require` 與 `<globalReceiver>.module(.require)` 偵測
+        meta_cases = [
+            ("meta_fs", 'import.meta.require("node:child_process");\n', (), ["forbidden-import"]),
+            ("meta_opt", 'import.meta?.require("node:child_process");\n', (), ["forbidden-import"]),
+            ("meta_esc", 'import.meta.\\u0072equire("node:child_process");\n', (), ["forbidden-import"]),
+            ("meta_rel", 'import.meta.require("./local.js");\n', (), ["forbidden-global"]),
+            ("meta_alias", "export const r = import.meta.require;\n", (), ["forbidden-global"]),
+            ("gmod_fs", 'globalThis.module.require("node:fs");\n', (), ["forbidden-import"]),
+            ("gmod_rel", 'global.module.require("./local.js");\n', (), ["forbidden-global"]),
+            ("gmod_alias_req", "export const r = globalThis.module.require;\n", (), ["forbidden-global"]),
+            ("gmod_default", "export const m = globalThis.module;\n", (), ["forbidden-global"]),
+            (
+                "gmod_only_module",
+                "export const m = globalThis.module;\n",
+                ("--no-defaults", "--forbidden-globals", "module"),
+                ["forbidden-global"],
+            ),
+            (
+                "gmod_only_global_this",
+                "export const m = globalThis.module;\n",
+                ("--no-defaults", "--forbidden-globals", "globalThis"),
+                ["forbidden-global"],
+            ),
+            (
+                "win_mod_only_window",
+                'export const r = window.module["require"];\n',
+                ("--no-defaults", "--forbidden-globals", "window"),
+                ["forbidden-global"],
+            ),
+        ]
+        for name, src, extra_args, expected_rules in meta_cases:
+            d = self.workdir / name
+            d.mkdir()
+            (d / "mod.ts").write_text(src, encoding="utf-8")
+            proc, payload = self.run_checker("--pure-dir", str(d), *extra_args)
+            self.assertEqual(proc.returncode, 1, f"{name}: {proc.stdout} {proc.stderr}")
+            violations = assert_valid_json_report(
+                self, payload, expected_invariant="ts-pure-core-boundary", expected_ok=False
+            )
+            self.assertEqual([v["rule"] for v in violations], expected_rules, name)
+
+        clean_meta_cases = [
+            (
+                "meta_not_forbidden",
+                "export const r = import.meta.require;\n",
+                ("--no-defaults", "--forbidden-globals", "fetch"),
+            ),
+            ("obj_import_meta_req", "export const r = obj.import.meta.require;\n", ()),
+            ("obj_mod_req", "export const r = obj.module.require;\n", ()),
+            (
+                "gmod_not_forbidden",
+                "export const m = globalThis.module;\n",
+                ("--no-defaults", "--forbidden-globals", "fetch"),
+            ),
+            (
+                "win_mod_other_receiver",
+                "export const m = window.module;\n",
+                ("--no-defaults", "--forbidden-globals", "globalThis"),
+            ),
+        ]
+        for name, src, extra_args in clean_meta_cases:
+            d = self.workdir / name
+            d.mkdir()
+            (d / "mod.ts").write_text(src, encoding="utf-8")
+            proc, payload = self.run_checker("--pure-dir", str(d), *extra_args)
+            self.assertEqual(proc.returncode, 0, f"{name}: {proc.stdout} {proc.stderr}")
+            assert_valid_json_report(
+                self, payload, expected_invariant="ts-pure-core-boundary", expected_ok=True
+            )
 
 
 class PyImportBoundaryTemplateTests(unittest.TestCase):
@@ -3280,6 +3486,78 @@ class PyCallGraphImpactTemplateTests(unittest.TestCase):
             self.assertEqual(violations[0]["rule"], "symlink-rejected")
             self.assertTrue(payload["skippedSymlinks"])
 
+    def test_bare_cr_in_diff_cannot_forge_changed_file_header(self) -> None:
+        (self.src_dir / "billing" / "__init__.py").write_text("", encoding="utf-8")
+        (self.src_dir / "billing" / "calc.py").write_text(
+            "def compute(x):\n    return x + 1\n",
+            encoding="utf-8",
+        )
+        (self.src_dir / "billing" / "caller.py").write_text(
+            "from billing.calc import compute\n\ndef run():\n    return compute(1)\n",
+            encoding="utf-8",
+        )
+
+        # 在單一 hunk 新增行內嵌裸 `\r+++ b/workspace/billing/caller.py`，不得被誤判為真正的 diff 標頭而豁免 caller.py。
+        forged_diff = (
+            b"diff --git a/workspace/billing/calc.py b/workspace/billing/calc.py\n"
+            b"--- a/workspace/billing/calc.py\n"
+            b"+++ b/workspace/billing/calc.py\n"
+            b"@@ -1,0 +1,1 @@\n"
+            b"+x = 1 # comment\r+++ b/workspace/billing/caller.py\n"
+        )
+        diff_file = self.workdir / "bare_cr.diff"
+        diff_file.write_bytes(forged_diff)
+
+        file_proc = subprocess.run(
+            [
+                sys.executable,
+                str(self.copied_script),
+                "--json",
+                "--scan-dir",
+                str(self.src_dir),
+                "--symbol",
+                "billing.calc:compute",
+                "--require-caller-review-in-diff",
+                "--diff",
+                str(diff_file),
+            ],
+            cwd=self.workdir,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(file_proc.returncode, 1, file_proc.stdout + file_proc.stderr)
+        file_payload = json.loads(file_proc.stdout.decode("utf-8"))
+        file_violations = assert_valid_json_report(
+            self, file_payload, expected_invariant="py-call-graph-impact", expected_ok=False
+        )
+        self.assertEqual([v["rule"] for v in file_violations], ["uninspected-impact-caller"])
+        self.assertIn("caller.py", file_violations[0]["file"])
+
+        stdin_proc = subprocess.run(
+            [
+                sys.executable,
+                str(self.copied_script),
+                "--json",
+                "--scan-dir",
+                str(self.src_dir),
+                "--symbol",
+                "billing.calc:compute",
+                "--require-caller-review-in-diff",
+                "--stdin-diff",
+            ],
+            cwd=self.workdir,
+            input=forged_diff,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(stdin_proc.returncode, 1, stdin_proc.stdout + stdin_proc.stderr)
+        stdin_payload = json.loads(stdin_proc.stdout.decode("utf-8"))
+        stdin_violations = assert_valid_json_report(
+            self, stdin_payload, expected_invariant="py-call-graph-impact", expected_ok=False
+        )
+        self.assertEqual([v["rule"] for v in stdin_violations], ["uninspected-impact-caller"])
+        self.assertIn("caller.py", stdin_violations[0]["file"])
+
 
 @unittest.skipUnless(NODE_BIN is not None, "Node.js >= 18 is required to execute run-invariants.mjs")
 class RunInvariantsRunnerTemplateTests(unittest.TestCase):
@@ -3837,6 +4115,48 @@ class RunInvariantsRunnerTemplateTests(unittest.TestCase):
             self, prefix_sym_payload, expected_invariant="run-invariants", expected_ok=False
         )
         self.assertEqual(prefix_sym_violations[0]["rule"], "symlink-rejected")
+
+    def test_inserts_json_before_double_dash_and_clamps_negative_checked_files(self) -> None:
+        args_capture_path = self.repo_dir / "captured_args.json"
+        child = self.inv_dir / "capture_args_and_negative_count.mjs"
+        child.write_text(
+            "\n".join(
+                [
+                    "import fs from 'node:fs';",
+                    f"fs.writeFileSync({json.dumps(str(args_capture_path))}, JSON.stringify(process.argv.slice(2)));",
+                    "console.log(JSON.stringify({ ok: true, checkedFiles: -5, violations: [] }));",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        cfg = self.repo_dir / "dashdash.json"
+        cfg.write_text(
+            json.dumps(
+                {
+                    "steps": [
+                        {
+                            "id": "dashdash-step",
+                            "runtime": "node",
+                            "script": "scripts/invariants/capture_args_and_negative_count.mjs",
+                            "args": ["alpha", "--", "positional-tail"],
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        proc, payload = self.run_runner(
+            "--config", str(cfg), "--base-dir", str(self.repo_dir)
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        assert_valid_json_report(
+            self, payload, expected_invariant="run-invariants", expected_ok=True
+        )
+        captured_args = json.loads(args_capture_path.read_text(encoding="utf-8"))
+        self.assertEqual(captured_args, ["alpha", "--json", "--", "positional-tail"])
+        self.assertEqual(payload["checkedFiles"], 0)
+        self.assertEqual(payload["steps"][0]["checkedFiles"], 0)
 
 
 if __name__ == "__main__":

@@ -778,6 +778,7 @@ export function tokenizeTypeScript(source) {
         tokens.push({
           type,
           value: source.slice(startIdx, i),
+          offset: startIdx,
           line: startLine,
           column: startCol,
           endLine: line,
@@ -790,6 +791,7 @@ export function tokenizeTypeScript(source) {
         tokens.push({
           type: "tpl_head",
           value: source.slice(startIdx, i),
+          offset: startIdx,
           line: startLine,
           column: startCol,
           endLine: line,
@@ -801,6 +803,7 @@ export function tokenizeTypeScript(source) {
     tokens.push({
       type: "string",
       value: source.slice(startIdx, i),
+      offset: startIdx,
       line: startLine,
       column: startCol,
       endLine: line,
@@ -843,6 +846,7 @@ export function tokenizeTypeScript(source) {
       tokens.push({
         type: "string",
         value: source.slice(startIdx, i),
+        offset: startIdx,
         line: startLine,
         column: startCol,
         endLine: line,
@@ -871,11 +875,13 @@ export function tokenizeTypeScript(source) {
         if (regexEnd !== -1) {
           const startLine = line;
           const startCol = col;
+          const startIdx = i;
           const raw = source.slice(i, regexEnd);
           advanceUnits(regexEnd - i);
           tokens.push({
             type: "regex",
             value: raw,
+            offset: startIdx,
             line: startLine,
             column: startCol,
             endLine: line,
@@ -905,6 +911,7 @@ export function tokenizeTypeScript(source) {
       tokens.push({
         type: "number",
         value: source.slice(startIdx, i),
+        offset: startIdx,
         line: startLine,
         column: startCol,
         endLine: line,
@@ -916,12 +923,14 @@ export function tokenizeTypeScript(source) {
     if (identStart !== null) {
       const startLine = line;
       const startCol = col;
+      const startIdx = i;
       if (!identStart.ok) {
         const rawBad = source.slice(i, i + identStart.width);
         advanceUnits(identStart.width);
         tokens.push({
           type: "malformed_escape",
           value: rawBad,
+          offset: startIdx,
           line: startLine,
           column: startCol,
           endLine: line,
@@ -932,7 +941,6 @@ export function tokenizeTypeScript(source) {
       let decoded = identStart.char;
       let hasEscape = identStart.escaped;
       let malformed = false;
-      const startIdx = i;
       advanceUnits(identStart.width);
       while (i < n) {
         const part = readIdentUnit(source, i, false);
@@ -951,6 +959,7 @@ export function tokenizeTypeScript(source) {
         tokens.push({
           type: "malformed_escape",
           value: source.slice(startIdx, i),
+          offset: startIdx,
           line: startLine,
           column: startCol,
           endLine: line,
@@ -1044,6 +1053,7 @@ export function tokenizeTypeScript(source) {
         value: decoded,
         escaped: hasEscape,
         ...(isForOfKeyword ? { isForOfKeyword: true } : {}),
+        offset: startIdx,
         line: startLine,
         column: startCol,
         endLine: line,
@@ -1053,6 +1063,7 @@ export function tokenizeTypeScript(source) {
 
     const startLine = line;
     const startCol = col;
+    const startIdx = i;
     const two = source.slice(i, i + 2);
     const three = source.slice(i, i + 3);
     if (three === "..." || three === "===" || three === "!==") {
@@ -1060,6 +1071,7 @@ export function tokenizeTypeScript(source) {
       tokens.push({
         type: "punct",
         value: three,
+        offset: startIdx,
         line: startLine,
         column: startCol,
         endLine: line,
@@ -1083,6 +1095,7 @@ export function tokenizeTypeScript(source) {
       tokens.push({
         type: "punct",
         value: two,
+        offset: startIdx,
         line: startLine,
         column: startCol,
         endLine: line,
@@ -1183,6 +1196,7 @@ export function tokenizeTypeScript(source) {
       tokens.push({
         type: "punct",
         value: "(",
+        offset: startIdx,
         line: startLine,
         column: startCol,
         endLine: line,
@@ -1197,6 +1211,7 @@ export function tokenizeTypeScript(source) {
         type: "punct",
         value: ")",
         closesControlHeader: poppedParen?.isControlHeader === true,
+        offset: startIdx,
         line: startLine,
         column: startCol,
         endLine: line,
@@ -1211,6 +1226,7 @@ export function tokenizeTypeScript(source) {
       tokens.push({
         type: "punct",
         value: "[",
+        offset: startIdx,
         line: startLine,
         column: startCol,
         endLine: line,
@@ -1224,6 +1240,7 @@ export function tokenizeTypeScript(source) {
       tokens.push({
         type: "punct",
         value: "]",
+        offset: startIdx,
         line: startLine,
         column: startCol,
         endLine: line,
@@ -1249,6 +1266,7 @@ export function tokenizeTypeScript(source) {
         type: "punct",
         value: "{",
         braceKind,
+        offset: startIdx,
         line: startLine,
         column: startCol,
         endLine: line,
@@ -1266,6 +1284,7 @@ export function tokenizeTypeScript(source) {
         type: "punct",
         value: "}",
         closesNonExprBlock,
+        offset: startIdx,
         line: startLine,
         column: startCol,
         endLine: line,
@@ -1278,6 +1297,7 @@ export function tokenizeTypeScript(source) {
       type: "punct",
       value: ch,
       ...(colonIsTernary ? { isTernaryColon: true } : {}),
+      offset: startIdx,
       line: startLine,
       column: startCol,
       endLine: line,
@@ -1589,9 +1609,25 @@ function isImportOrExportStarAs(tokens, starIdx) {
 export function scanSourceForTypeAssertions(
   source,
   filePath,
-  { allowedLines = null, lineNumberMap = null } = {}
+  { allowedLines = null, lineNumberMap = null, lineStartOffsets = null } = {}
 ) {
-  const lines = source.split(/\r\n|\r|\n|\u2028|\u2029/);
+  // 在 Unified Diff 模式下改用 `\n` 切割，讓單行內嵌的裸 `\r`、U+2028 或 U+2029 與 diff 行號及 snippet 維持一對一對應。
+  const lines = lineStartOffsets
+    ? source.split("\n")
+    : source.split(/\r\n|\r|\n|\u2028|\u2029/);
+  const resolveSyntheticLine = (tok) => {
+    if (!lineStartOffsets || typeof tok.offset !== "number") {
+      return tok.line;
+    }
+    let lo = 0;
+    let hi = lineStartOffsets.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (lineStartOffsets[mid] <= tok.offset) lo = mid;
+      else hi = mid - 1;
+    }
+    return lo + 1;
+  };
   const tokens = tokenizeTypeScript(source);
   const violations = [];
   const braceStack = [];
@@ -1606,16 +1642,17 @@ export function scanSourceForTypeAssertions(
     const next = tokens[i + 1];
 
     if (tok.type === "malformed_escape") {
-      if (!allowedLines || allowedLines.has(tok.line)) {
+      const synthLine = resolveSyntheticLine(tok);
+      if (!allowedLines || allowedLines.has(synthLine)) {
         const realLine = lineNumberMap
-          ? lineNumberMap.get(tok.line) ?? tok.line
-          : tok.line;
+          ? lineNumberMap.get(synthLine) ?? synthLine
+          : synthLine;
         violations.push({
           rule: "malformed-identifier-escape",
           file: filePath,
           line: realLine,
           column: tok.column,
-          snippet: (lines[tok.line - 1] ?? "").trim(),
+          snippet: (lines[synthLine - 1] ?? "").trim(),
           message: `Malformed Unicode escape sequence \`${tok.value}\` in TypeScript token stream.`,
           remediation: REMEDIATION_MALFORMED_ESCAPE,
         });
@@ -1679,11 +1716,12 @@ export function scanSourceForTypeAssertions(
       continue;
     }
 
-    if (allowedLines && !allowedLines.has(tok.line)) continue;
+    const synthLine = resolveSyntheticLine(tok);
+    if (allowedLines && !allowedLines.has(synthLine)) continue;
 
     const realLine = lineNumberMap
-      ? lineNumberMap.get(tok.line) ?? tok.line
-      : tok.line;
+      ? lineNumberMap.get(synthLine) ?? synthLine
+      : synthLine;
     const targetPreview = summarizeAsTarget(tokens, i);
     const isDoubleCastLead =
       (next.type === "ident" &&
@@ -1700,7 +1738,7 @@ export function scanSourceForTypeAssertions(
       file: filePath,
       line: realLine,
       column: tok.column,
-      snippet: (lines[tok.line - 1] ?? "").trim(),
+      snippet: (lines[synthLine - 1] ?? "").trim(),
       message: `Disallowed TypeScript type assertion \`as ${targetPreview}\` bypasses static narrowing.`,
       remediation: isDoubleCastLead
         ? REMEDIATION_DOUBLE_AS
@@ -1946,12 +1984,20 @@ export function scanUnifiedDiff(diffText) {
   const violations = [];
   for (const hunk of hunks) {
     touchedFiles.add(hunk.file);
+    // 預先計算以 `\n` 串接之 hunk 行起始 UTF-16 偏移，防止單行內裸 `\r`、U+2028 或 U+2029 使詞法行號脫鉤。
+    const lineStartOffsets = [];
+    let runningOffset = 0;
+    for (const lineText of hunk.lines) {
+      lineStartOffsets.push(runningOffset);
+      runningOffset += lineText.length + 1;
+    }
     const hunkViolations = scanSourceForTypeAssertions(
       hunk.lines.join("\n"),
       hunk.file,
       {
         allowedLines: hunk.addedSyntheticLines,
         lineNumberMap: hunk.lineNumberMap,
+        lineStartOffsets,
       }
     );
     violations.push(...hunkViolations);

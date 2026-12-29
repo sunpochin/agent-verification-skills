@@ -170,6 +170,33 @@ const REGEX_PRECEDING_KEYWORDS = new Set([
   "do",
 ]);
 
+// 僅保留不可結束運算式的保留字（與 ts-no-type-assertions.mjs 對齊）；排除 `type`、`as` 等上下文關鍵字，且 `.` / `?.` 後屬性存取仍可結束運算式。
+const NON_EXPR_END_RESERVED = new Set([
+  "return",
+  "throw",
+  "case",
+  "delete",
+  "typeof",
+  "void",
+  "in",
+  "instanceof",
+  "new",
+  "yield",
+  "await",
+  "else",
+  "do",
+  "function",
+  "class",
+  "import",
+  "export",
+  "default",
+  "const",
+  "let",
+  "var",
+  "extends",
+  "implements",
+]);
+
 const EXPR_END_PUNCT = new Set([")", "]", "}", "!", "++", "--"]);
 
 const REMEDIATION_FORBIDDEN_IMPORT =
@@ -365,7 +392,7 @@ function canEndExpression(tokens, idx) {
     ) {
       return true;
     }
-    return !REGEX_PRECEDING_KEYWORDS.has(tok.value);
+    return !NON_EXPR_END_RESERVED.has(tok.value);
   }
   return false;
 }
@@ -1487,13 +1514,15 @@ function escapesPureBoundary(filePath, normalizedSpecifier, boundaryRoot) {
   return isPathOutsideRoot(resolvedRoot, resolvedTarget);
 }
 
-function isGlobalReceiverChain(tokens, receiverIdx) {
+function getGlobalReceiverChainNames(tokens, receiverIdx) {
+  const names = [];
   let cur = receiverIdx;
   while (cur >= 0) {
     const tok = tokens[cur];
     if (tok?.type !== "ident" || !GLOBAL_RECEIVERS.has(tok.value)) {
-      return false;
+      return null;
     }
+    names.push(tok.value);
     const before = tokens[cur - 1];
     if (
       before?.type === "punct" &&
@@ -1502,32 +1531,91 @@ function isGlobalReceiverChain(tokens, receiverIdx) {
       cur -= 2;
       continue;
     }
-    return true;
+    names.reverse();
+    return names;
   }
-  return false;
+  return null;
 }
 
-function isAmbientGlobalReference(tokens, idx) {
+function isGlobalReceiverChain(tokens, receiverIdx) {
+  return getGlobalReceiverChainNames(tokens, receiverIdx) !== null;
+}
+
+function isAmbientGlobalReference(tokens, idx, braceStack = null) {
+  const tok = tokens[idx];
   const prev = tokens[idx - 1];
   const next = tokens[idx + 1];
 
   if (prev?.type === "punct" && (prev.value === "." || prev.value === "?.")) {
     return isGlobalReceiverChain(tokens, idx - 2);
   }
+  const beforePrev = tokens[idx - 2];
+  const prevIsMemberProp =
+    beforePrev?.type === "punct" &&
+    (beforePrev.value === "." || beforePrev.value === "?.");
+  // 排除成員屬性（如 `action.type`、`obj.const`）與跨行 ASI（如 `const x = type\nfetch(...)`），避免後續全域參考被誤當作宣告名稱豁免。
   if (
     prev?.type === "ident" &&
     !prev.escaped &&
-    (prev.value === "function" ||
+    !prevIsMemberProp &&
+    prev.endLine === tok.line
+  ) {
+    if (
+      prev.value === "function" ||
       prev.value === "const" ||
       prev.value === "let" ||
       prev.value === "var" ||
       prev.value === "class" ||
       prev.value === "interface" ||
-      prev.value === "type" ||
-      prev.value === "import" ||
-      prev.value === "as")
-  ) {
-    return false;
+      prev.value === "import"
+    ) {
+      return false;
+    }
+    const inModuleSpecifiers =
+      Array.isArray(braceStack) &&
+      braceStack[braceStack.length - 1] === "module_specifiers";
+    const beforeBeforePrev = tokens[idx - 3];
+    const beforePrevIsMemberProp =
+      beforeBeforePrev?.type === "punct" &&
+      (beforeBeforePrev.value === "." || beforeBeforePrev.value === "?.");
+    if (prev.value === "type") {
+      // `type` 為上下文關鍵字，僅在真正的型別宣告／匯入匯出標頭位置豁免，絕不放行 `const x = type`。
+      if (
+        !beforePrev ||
+        (beforePrev.type === "punct" &&
+          (beforePrev.value === ";" ||
+            beforePrev.value === "{" ||
+            beforePrev.value === "}" ||
+            (beforePrev.value === "," && inModuleSpecifiers))) ||
+        (beforePrev.type === "ident" &&
+          !beforePrev.escaped &&
+          !beforePrevIsMemberProp &&
+          (beforePrev.value === "export" ||
+            beforePrev.value === "declare" ||
+            beforePrev.value === "import"))
+      ) {
+        return false;
+      }
+    }
+    if (prev.value === "as") {
+      // `as` 亦為上下文關鍵字，僅於模組具名／星號別名或可結束運算式之後（型別斷言目標）豁免。
+      const isStarImportAlias =
+        beforePrev?.type === "punct" &&
+        beforePrev.value === "*" &&
+        beforeBeforePrev?.type === "ident" &&
+        !beforeBeforePrev.escaped &&
+        (beforeBeforePrev.value === "import" ||
+          beforeBeforePrev.value === "export") &&
+        tokens[idx - 4]?.value !== "." &&
+        tokens[idx - 4]?.value !== "?.";
+      if (
+        inModuleSpecifiers ||
+        isStarImportAlias ||
+        canEndExpression(tokens, idx - 2)
+      ) {
+        return false;
+      }
+    }
   }
   // 物件字面值鍵名 `{ fetch: stub }` 或型別屬性 `{ process?: string }`
   if (
@@ -2120,7 +2208,7 @@ export function scanPureBoundarySource(
       tok.type === "ident" &&
       GLOBAL_RECEIVERS.has(tok.value) &&
       !typeOnlyIndices.has(i) &&
-      isAmbientGlobalReference(tokens, i)
+      isAmbientGlobalReference(tokens, i, braceStack)
     ) {
       const callParenIdx = findCallParenIndex(tokens, i);
       if (
@@ -2268,7 +2356,54 @@ export function scanPureBoundarySource(
       continue;
     }
 
-    // 3. CommonJS `require(...)`、`require?.(...)`、`globalThis.require(...)` 與 `module.require(...)`
+    // 2.5. 偵測 `<globalReceiver>.module`（如 `globalThis.module`、`window.module["require"]`）；若後方緊接 `.require` / `?.require` 則交由區段 3 統一報告。
+    const globalModuleReceivers =
+      tok.type === "ident" &&
+      tok.value === "module" &&
+      !typeOnlyIndices.has(i) &&
+      prev?.type === "punct" &&
+      (prev.value === "." || prev.value === "?.")
+        ? getGlobalReceiverChainNames(tokens, i - 2)
+        : null;
+    if (globalModuleReceivers !== null) {
+      const followedByStaticRequire =
+        next?.type === "punct" &&
+        (next.value === "." || next.value === "?.") &&
+        tokens[i + 2]?.type === "ident" &&
+        tokens[i + 2].value === "require";
+      if (!followedByStaticRequire) {
+        const hasMemberAfter =
+          next?.type === "punct" &&
+          (next.value === "." || next.value === "?." || next.value === "[");
+        // `<globalReceiver>` 本身若在禁用清單中，區段 4 已會針對鏈上該接收者 token 舉報，此處僅處理 `module` 與 `require` 以避免重複違規。
+        const isBlockedGlobalModule = globalRules.some((rule) => {
+          if (rule.segments.length !== 1) return false;
+          const seg = rule.segments[0];
+          if (seg === "module") {
+            if (rule.mode === "call") return false;
+            return rule.mode === "member" ? hasMemberAfter : true;
+          }
+          if (seg === "require") {
+            return rule.mode !== "member";
+          }
+          return false;
+        });
+        if (isBlockedGlobalModule) {
+          violations.push({
+            rule: "forbidden-global",
+            file: filePath,
+            line: tok.line,
+            column: tok.column,
+            snippet: snippetAt(tok.line),
+            message: `Pure module accesses forbidden global \`${globalModuleReceivers.join(".")}.module\`.`,
+            remediation: REMEDIATION_FORBIDDEN_GLOBAL,
+          });
+          continue;
+        }
+      }
+    }
+
+    // 3. CommonJS `require(...)`、`require?.(...)`、`globalThis.require(...)`、`module.require(...)`、`globalThis.module.require(...)` 與 `import.meta.require(...)`
     const isModuleRequire =
       tok.type === "ident" &&
       tok.value === "require" &&
@@ -2276,14 +2411,31 @@ export function scanPureBoundarySource(
       (prev.value === "." || prev.value === "?.") &&
       prevPrev?.type === "ident" &&
       prevPrev.value === "module" &&
-      tokens[i - 3]?.value !== "." &&
-      tokens[i - 3]?.value !== "?.";
+      ((tokens[i - 3]?.value !== "." && tokens[i - 3]?.value !== "?.") ||
+        ((tokens[i - 3]?.value === "." || tokens[i - 3]?.value === "?.") &&
+          isGlobalReceiverChain(tokens, i - 4)));
+
+    const isImportMetaRequire =
+      tok.type === "ident" &&
+      tok.value === "require" &&
+      prev?.type === "punct" &&
+      (prev.value === "." || prev.value === "?.") &&
+      prevPrev?.type === "ident" &&
+      prevPrev.value === "meta" &&
+      tokens[i - 3]?.type === "punct" &&
+      (tokens[i - 3].value === "." || tokens[i - 3].value === "?.") &&
+      tokens[i - 4]?.type === "ident" &&
+      tokens[i - 4].value === "import" &&
+      tokens[i - 5]?.value !== "." &&
+      tokens[i - 5]?.value !== "?.";
 
     if (
       tok.type === "ident" &&
       tok.value === "require" &&
       !typeOnlyIndices.has(i) &&
-      (isAmbientGlobalReference(tokens, i) || isModuleRequire)
+      (isAmbientGlobalReference(tokens, i, braceStack) ||
+        isModuleRequire ||
+        isImportMetaRequire)
     ) {
       const reqParenIdx = findCallParenIndex(tokens, i);
       if (
@@ -2299,13 +2451,16 @@ export function scanPureBoundarySource(
           (closeTok.value === ")" || closeTok.value === ",")
         ) {
           const prevViolationCount = violations.length;
-          checkSpecifier(argTok, "require()");
+          checkSpecifier(
+            argTok,
+            isImportMetaRequire ? "import.meta.require()" : "require()"
+          );
           const specifierFlagged = violations.length > prevViolationCount;
           if (
             !specifierFlagged &&
             (isModuleRequire || isRequireBlockedByGlobalRule(i))
           ) {
-            // 即使載入相對路徑（如 `require("./a.js")`、`globalThis.require("./a.js")` 或 `module.require("./helper")`），只要未在 checkSpecifier 報錯仍須遵循禁止全域 require 規則。
+            // 即使載入相對路徑（如 `require("./a.js")`、`globalThis.require("./a.js")`、`module.require("./helper")` 或 `import.meta.require("./helper")`），只要未在 checkSpecifier 報錯仍須遵循禁止全域 require 規則。
             violations.push({
               rule: "forbidden-global",
               file: filePath,
@@ -2314,7 +2469,9 @@ export function scanPureBoundarySource(
               snippet: snippetAt(tok.line),
               message: isModuleRequire
                 ? "Pure module accesses CommonJS `module.require(...)`."
-                : "Pure module accesses forbidden global `require(...)`.",
+                : isImportMetaRequire
+                  ? "Pure module accesses forbidden `import.meta.require(...)`."
+                  : "Pure module accesses forbidden global `require(...)`.",
               remediation: REMEDIATION_FORBIDDEN_GLOBAL,
             });
           }
@@ -2325,8 +2482,9 @@ export function scanPureBoundarySource(
             line: tok.line,
             column: tok.column,
             snippet: snippetAt(tok.line),
-            message:
-              "Non-literal `require(...)` inside a pure module cannot be statically verified pure.",
+            message: isImportMetaRequire
+              ? "Non-literal `import.meta.require(...)` inside a pure module cannot be statically verified pure."
+              : "Non-literal `require(...)` inside a pure module cannot be statically verified pure.",
             remediation: REMEDIATION_DYNAMIC_NON_LITERAL,
           });
         }
@@ -2345,13 +2503,26 @@ export function scanPureBoundarySource(
         });
         continue;
       }
+
+      if (isImportMetaRequire && isRequireBlockedByGlobalRule(i)) {
+        violations.push({
+          rule: "forbidden-global",
+          file: filePath,
+          line: tok.line,
+          column: tok.column,
+          snippet: snippetAt(tok.line),
+          message: "Pure module references forbidden `import.meta.require`.",
+          remediation: REMEDIATION_FORBIDDEN_GLOBAL,
+        });
+        continue;
+      }
     }
 
     // 4. 禁止的全域副作用 API 與別名參考（例如 `fetch`、`const g = fetch`、`process`、`eval`、`Function`、`Bun`、`Deno`）
     if (
       tok.type === "ident" &&
       !typeOnlyIndices.has(i) &&
-      isAmbientGlobalReference(tokens, i)
+      isAmbientGlobalReference(tokens, i, braceStack)
     ) {
       for (const rule of globalRules) {
         const tailIdx = matchesDottedSegments(tokens, i, rule.segments);
