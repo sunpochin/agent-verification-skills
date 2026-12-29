@@ -148,10 +148,12 @@ class _LexicalScope:
     # 使用原生 __slots__ 取代 @dataclass + PEP 563 字串型別註記，避免 Python 3.10–3.12 在 importlib 動態載入但未註冊 sys.modules 時存取 None.__dict__。
     __slots__ = (
         "bindings",
+        "defn_overlay",
         "globals_declared",
         "scope_kind",
         "canonical",
         "_bindings_shared",
+        "_overlay_shared",
         "_globals_shared",
     )
 
@@ -162,11 +164,14 @@ class _LexicalScope:
     ) -> None:
         # 每個識別字記錄可能出現的綁定狀態集合，以支援條件分支／迴圈合併後仍保留未綁定或危險別名路徑。
         self.bindings: dict[str, set[tuple[str, str | None, bool]]] = {}
+        # 僅保存延後函式定義當下與模組結尾不一致的引用名稱快照，避免對整個模組符號表做 O(N^2) 複製。
+        self.defn_overlay: dict[str, set[tuple[str, str | None, bool]]] | None = None
         self.globals_declared: set[str] = set()
         self.scope_kind = scope_kind
         self.canonical: _LexicalScope = self if canonical is None else canonical
         # 採寫入時複製（CoW）共享不可變快照，避免大量延後函式與分支對整個模組符號表重複做 O(N) 複製。
         self._bindings_shared = False
+        self._overlay_shared = False
         self._globals_shared = False
 
     @property
@@ -184,17 +189,38 @@ class _LexicalScope:
         copied.globals_declared = self.globals_declared
         copied._bindings_shared = True
         copied._globals_shared = True
+        if self.defn_overlay is not None:
+            self._overlay_shared = True
+            copied.defn_overlay = self.defn_overlay
+            copied._overlay_shared = True
         return copied
+
+    def get_binding(self, name: str) -> set[tuple[str, str | None, bool]] | None:
+        if self.defn_overlay is not None and name in self.defn_overlay:
+            return self.defn_overlay[name]
+        return self.bindings.get(name)
+
+    def _drop_overlay(self, name: str) -> None:
+        if self.defn_overlay is None or name not in self.defn_overlay:
+            return
+        if self._overlay_shared:
+            self.defn_overlay = dict(self.defn_overlay)
+            self._overlay_shared = False
+        self.defn_overlay.pop(name, None)
+        if not self.defn_overlay:
+            self.defn_overlay = None
 
     def set_binding(
         self, name: str, states: set[tuple[str, str | None, bool]]
     ) -> None:
+        self._drop_overlay(name)
         if self._bindings_shared:
             self.bindings = dict(self.bindings)
             self._bindings_shared = False
         self.bindings[name] = states
 
     def pop_binding(self, name: str) -> None:
+        self._drop_overlay(name)
         if name not in self.bindings:
             return
         if self._bindings_shared:
@@ -401,29 +427,88 @@ def _merge_scope_chains(
             dst.globals_declared = merged_globals
             dst._globals_shared = False
 
-        if all(b.bindings is first.bindings for b in branch_scopes):
+        same_bindings = all(b.bindings is first.bindings for b in branch_scopes)
+        same_overlay = all(
+            b.defn_overlay is first.defn_overlay for b in branch_scopes
+        )
+        if same_bindings and same_overlay:
             # 所有分支皆未寫入此作用域（例如未含 global 的函式內條件分支）時維持 O(1) 快照共享。
             first._bindings_shared = True
             dst.bindings = first.bindings
             dst._bindings_shared = True
+            if first.defn_overlay is not None:
+                first._overlay_shared = True
+                dst.defn_overlay = first.defn_overlay
+                dst._overlay_shared = True
+            else:
+                dst.defn_overlay = None
+                dst._overlay_shared = False
             continue
 
-        all_names: set[str] = set()
-        for b in branch_scopes:
-            all_names.update(b.bindings.keys())
-        merged_bindings: dict[str, set[tuple[str, str | None, bool]]] = {}
-        for name in all_names:
-            merged_states: set[tuple[str, str | None, bool]] = set()
+        if same_bindings:
+            first._bindings_shared = True
+            dst.bindings = first.bindings
+            dst._bindings_shared = True
+        else:
+            all_names: set[str] = set()
             for b in branch_scopes:
-                states = b.bindings.get(name)
-                if not states:
-                    merged_states.add(_UNBOUND_BINDING)
-                else:
-                    merged_states.update(states)
-            if merged_states != {_UNBOUND_BINDING}:
-                merged_bindings[name] = merged_states
-        dst.bindings = merged_bindings
-        dst._bindings_shared = False
+                all_names.update(b.bindings.keys())
+            merged_bindings: dict[str, set[tuple[str, str | None, bool]]] = {}
+            for name in all_names:
+                merged_states: set[tuple[str, str | None, bool]] = set()
+                for b in branch_scopes:
+                    states = b.bindings.get(name)
+                    if not states:
+                        merged_states.add(_UNBOUND_BINDING)
+                    else:
+                        merged_states.update(states)
+                if merged_states != {_UNBOUND_BINDING}:
+                    merged_bindings[name] = merged_states
+            dst.bindings = merged_bindings
+            dst._bindings_shared = False
+
+        if same_overlay:
+            if first.defn_overlay is not None:
+                first._overlay_shared = True
+                dst.defn_overlay = first.defn_overlay
+                dst._overlay_shared = True
+            else:
+                dst.defn_overlay = None
+                dst._overlay_shared = False
+        else:
+            overlay_names: set[str] = set()
+            for b in branch_scopes:
+                if b.defn_overlay is not None:
+                    overlay_names.update(b.defn_overlay.keys())
+            merged_overlay: dict[str, set[tuple[str, str | None, bool]]] = {}
+            for name in overlay_names:
+                merged_states = set()
+                for b in branch_scopes:
+                    states = b.get_binding(name)
+                    if not states:
+                        merged_states.add(_UNBOUND_BINDING)
+                    else:
+                        merged_states.update(states)
+                if merged_states != {_UNBOUND_BINDING} or name in dst.bindings:
+                    merged_overlay[name] = merged_states
+            dst.defn_overlay = merged_overlay or None
+            dst._overlay_shared = False
+
+
+def _collect_referenced_load_names(fn_node: ast.AST) -> set[str]:
+    """以迭代方式收集函式主體內所有 Load 名稱（含巢狀函式），避免深層遞迴與全符號表複製。"""
+    names: set[str] = set()
+    stack: list[ast.AST] = []
+    if isinstance(fn_node, ast.Lambda):
+        stack.append(fn_node.body)
+    elif isinstance(fn_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        stack.extend(fn_node.body)
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, ast.Name) and isinstance(cur.ctx, ast.Load):
+            names.add(cur.id)
+        stack.extend(ast.iter_child_nodes(cur))
+    return names
 
 
 def _resolve_identifier_states(
@@ -440,7 +525,7 @@ def _resolve_identifier_states(
 
     top = scope_chain[-1]
     if ident in top.globals_declared:
-        mod_states = scope_chain[0].bindings.get(ident)
+        mod_states = scope_chain[0].get_binding(ident)
         if not mod_states:
             return [("ambient", None, False)]
         for state in sorted(mod_states, key=lambda s: (s[0], s[1] or "", s[2])):
@@ -456,7 +541,7 @@ def _resolve_identifier_states(
         # Python 類別區塊（ClassDef）的綁定不會延伸至方法、lambda、巢狀類別或推導式主體作用域，避免 `def open(self)` 遮蔽內建 `open`。
         if scope.is_class_scope and idx != len(scope_chain) - 1:
             continue
-        states = scope.bindings.get(ident)
+        states = scope.get_binding(ident)
         if not states:
             continue
         has_unbound = _UNBOUND_BINDING in states
@@ -699,8 +784,15 @@ def scan_python_bytes(
                 return
 
     root_scope = _LexicalScope()
-    # 延後檢查函式主體（保留預設參數與裝飾器於定義當下作用域），使模組頂層索引完成後才解析閉包／前向參照，並隔離各自 global 副作用。
-    deferred_functions: list[tuple[ast.AST, _LexicalScope, list[_LexicalScope]]] = []
+    # 延後檢查函式主體（保留預設參數與裝飾器於定義當下作用域），同時攜帶定義當下引用名稱快照以防後方同名遮蔽蓋掉內建呼叫。
+    deferred_functions: list[
+        tuple[
+            ast.AST,
+            _LexicalScope,
+            list[_LexicalScope],
+            list[dict[str, frozenset[tuple[str, str | None, bool]] | None] | None],
+        ]
+    ] = []
     # 工作堆疊元素：("node", ast_node, scope_chain) 與各種控制流程／綁定續接指令
     work_stack: list[tuple[str, object, list[_LexicalScope]]] = [
         ("node", stmt, [root_scope]) for stmt in reversed(tree.body)
@@ -711,12 +803,31 @@ def scan_python_bytes(
             if not work_stack:
                 if not deferred_functions:
                     break
-                fn_node, fn_scope, enclosing_canonical_scopes = deferred_functions.pop(0)
+                fn_node, fn_scope, enclosing_canonical_scopes, defn_snapshots = (
+                    deferred_functions.pop(0)
+                )
                 # 每個延後函式各自複製隔離的模組／外層作用域，避免未呼叫函式內的 `global open = str` 污染模組或兄弟函式狀態。
                 isolated_enclosing = [
                     scope.clone(preserve_canonical=False)
                     for scope in enclosing_canonical_scopes
                 ]
+                for iso_scope, defn_snap in zip(isolated_enclosing, defn_snapshots):
+                    if not defn_snap:
+                        continue
+                    # 僅將與模組／外層結尾狀態不同的名稱寫入輕量 overlay，保留定義時未綁定（_UNBOUND_BINDING）與當時別名。
+                    overlay: dict[str, set[tuple[str, str | None, bool]]] = {}
+                    for name, defn_states in defn_snap.items():
+                        end_states = iso_scope.get_binding(name)
+                        if defn_states is None:
+                            if end_states:
+                                overlay[name] = {*end_states, _UNBOUND_BINDING}
+                        elif not end_states:
+                            overlay[name] = {*defn_states, _UNBOUND_BINDING}
+                        elif end_states != defn_states:
+                            overlay[name] = {*defn_states, *end_states}
+                    if overlay:
+                        iso_scope.defn_overlay = overlay
+                        iso_scope._overlay_shared = False
                 inner_scopes = [*isolated_enclosing, fn_scope]
                 if isinstance(fn_node, ast.Lambda):
                     work_stack.append(("node", fn_node.body, inner_scopes))
@@ -1039,9 +1150,30 @@ def scan_python_bytes(
                 for arg in all_args:
                     fn_scope.bindings[arg.arg] = {_LOCAL_BINDING}
 
-                # 記錄規範外層作用域並將函式主體延後至 Pass 2 檢查；裝飾器、預設參數與型別註記仍於定義當下作用域立即檢查。
+                # 記錄規範外層作用域與定義當下引用名稱狀態快照；裝飾器、預設參數與型別註記仍於定義當下作用域立即檢查。
+                ref_names = _collect_referenced_load_names(node)
+                defn_snapshots: list[
+                    dict[str, frozenset[tuple[str, str | None, bool]] | None] | None
+                ] = [
+                    None
+                    if (scope.is_class_scope or not ref_names)
+                    else {
+                        name: (
+                            frozenset(cur_states)
+                            if (cur_states := scope.get_binding(name))
+                            else None
+                        )
+                        for name in ref_names
+                    }
+                    for scope in scopes
+                ]
                 deferred_functions.append(
-                    (node, fn_scope, [scope.canonical for scope in scopes])
+                    (
+                        node,
+                        fn_scope,
+                        [scope.canonical for scope in scopes],
+                        defn_snapshots,
+                    )
                 )
                 if not isinstance(node, ast.Lambda):
                     work_stack.append(("bind_names", [node.name], scopes))

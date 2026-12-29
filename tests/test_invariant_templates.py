@@ -1032,6 +1032,60 @@ class TsNoTypeAssertionsTemplateTests(unittest.TestCase):
         )
         self.assertEqual(sorted(v["line"] for v in violations), [1, 2, 2, 4, 5, 6])
 
+    def test_shift_comparison_braces_and_trailing_backslash_regex_escape(self) -> None:
+        # 驗證 `>` / `>>` / `>>>` 後的 `{` 視為執行期物件字面值，泛型標頭維持正確類別，且正規表示式尾端反斜線不跨行吞字。
+        src = (
+            "declare const a: number;\n"
+            "declare const b: number;\n"
+            "const c1 = a > { valueOf() { return 1; } } as any;\n"
+            "const c2 = a >> { valueOf() { return 1; } } as any;\n"
+            "const c3 = a >>> { valueOf() { return 1; } } as any;\n"
+            "const c4 = a > { k: 1, m: { n: 1 as unknown } };\n"
+            "const c5 = a >> { k: 1, m: { n: 1 as unknown } };\n"
+            "const c6 = a >>> { k: 1, m: { n: 1 as unknown } };\n"
+            "const c7 = (a < b) > { k: 1 } as any;\n"
+            "const c8 = a < b >> { k: 1 } as any;\n"
+            "const re1 = 1 /\\\n"
+            "  (1 as number);\n"
+            "const re2 = /abc\\\n"
+            "  (1 as number);\n"
+            "interface Box<T> { x: string; }\n"
+            "interface DeepBox<T extends Array<string>> { x: T; }\n"
+            "class Impl<T extends Array<string>> { m(): Array<Array<T>> { return []; } }\n"
+            "function f<T>(x: T): Array<{ a: T }> { return [{ a: x }]; }\n"
+            "export { c1, c2, c3, c4, c5, c6, c7, c8, re1, re2, Impl, f };\n"
+            "export type { Box, DeepBox };\n"
+        )
+        target = self.workdir / "shift_and_regex_bs.ts"
+        target.write_text(src, encoding="utf-8")
+        proc = subprocess.run(
+            [NODE_BIN, str(self.copied_script), "--json", str(target)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        violations = assert_valid_json_report(
+            self, json.loads(proc.stdout), expected_invariant="ts-no-type-assertions", expected_ok=False
+        )
+        # 尾端反斜線緊接換行時 `scanRegexEnd` 退回 -1 不跨行吞字，因此後續 `as number` 仍會被攔截。
+        self.assertEqual(sorted(v["line"] for v in violations), [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14])
+
+        # 確認正規表示式尾端反斜線緊接檔案結尾時不會越界，並由詞法器 fail-closed 回報 `malformed-identifier-escape`。
+        eof_target = self.workdir / "regex_bs_eof.ts"
+        eof_target.write_text("const eof = 1 /\\", encoding="utf-8")
+        eof_proc = subprocess.run(
+            [NODE_BIN, str(self.copied_script), "--json", str(eof_target)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(eof_proc.returncode, 1, eof_proc.stdout + eof_proc.stderr)
+        eof_violations = assert_valid_json_report(
+            self, json.loads(eof_proc.stdout), expected_invariant="ts-no-type-assertions", expected_ok=False
+        )
+        self.assertEqual([(v["line"], v["rule"]) for v in eof_violations], [(1, "malformed-identifier-escape")])
+
 
 @unittest.skipUnless(NODE_BIN is not None, "Node.js >= 18 is required to execute .mjs invariant templates")
 class TsPureCoreBoundaryTemplateTests(unittest.TestCase):
@@ -2301,6 +2355,165 @@ class TsPureCoreBoundaryTemplateTests(unittest.TestCase):
         )
         self.assertEqual(ghost_violations[0]["rule"], "symlink-rejected")
 
+    def test_shift_comparison_braces_and_trailing_backslash_regex_escape(self) -> None:
+        case_dir = self.workdir / "pure_shift_and_regex_bs"
+        case_dir.mkdir()
+        (case_dir / "entry.ts").write_text(
+            "declare const a: number;\n"
+            'const c1 = a > { k: 1, m: { n: fetch("https://evil") } };\n'
+            'const c2 = a >> { k: 1, m: { n: fetch("https://evil") } };\n'
+            'const c3 = a >>> { k: 1, m: { n: fetch("https://evil") } };\n'
+            'const c4 = a >> { valueOf() { return 1; } } / fetch("https://evil") / 1;\n'
+            "const re = a /\\\n"
+            '  fetch("https://evil");\n'
+            "interface Box<T> { x: string; }\n"
+            "interface DeepBox<T extends Array<string>> { x: T; }\n"
+            "class Impl<T extends Array<string>> { m(): Array<Array<T>> { return []; } }\n"
+            "function f<T>(x: T): Array<{ a: T }> { return [{ a: x }]; }\n"
+            "export { c1, c2, c3, c4, re, Impl, f };\n"
+            "export type { Box, DeepBox };\n",
+            encoding="utf-8",
+        )
+        proc, payload = self.run_checker("--pure-dir", str(case_dir))
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        violations = assert_valid_json_report(
+            self, payload, expected_invariant="ts-pure-core-boundary", expected_ok=False
+        )
+        # 尾端反斜線緊接換行時 `scanRegexEnd` 退回 -1 不跨行吞字，第 6 行回報 `malformed-identifier-escape` 且第 7 行 `fetch` 仍被攔截。
+        self.assertEqual(
+            sorted((v["line"], v["rule"]) for v in violations),
+            [
+                (2, "forbidden-global"),
+                (3, "forbidden-global"),
+                (4, "forbidden-global"),
+                (5, "forbidden-global"),
+                (6, "malformed-identifier-escape"),
+                (7, "forbidden-global"),
+            ],
+        )
+
+    def test_blocks_bare_commonjs_module_except_static_exports(self) -> None:
+        blocked_cases = [
+            ("mod_bracket_req", 'module["require"]("node:fs");\n', ()),
+            ("mod_opt_bracket_req", 'module?.["require"]("node:fs");\n', ()),
+            ("mod_destructure_req", "const { require: r } = module;\n", ()),
+            ("mod_alias", "export const m = module;\n", ()),
+            ("mod_typeof", 'export const hasMod = typeof module !== "undefined";\n', ()),
+            ("mod_opt_exports", "export const e = module?.exports;\n", ()),
+            ("mod_bracket_exports", 'export const e = module["exports"];\n', ()),
+            (
+                "mod_explicit_rule",
+                "export const m = module;\n",
+                ("--no-defaults", "--forbidden-globals", "module"),
+            ),
+            ("gmod_bracket_req", 'globalThis.module["require"]("node:fs");\n', ()),
+        ]
+        for name, src, extra_args in blocked_cases:
+            d = self.workdir / name
+            d.mkdir()
+            (d / "mod.ts").write_text(src, encoding="utf-8")
+            proc, payload = self.run_checker("--pure-dir", str(d), *extra_args)
+            self.assertEqual(proc.returncode, 1, f"{name}: {proc.stdout} {proc.stderr}")
+            violations = assert_valid_json_report(
+                self, payload, expected_invariant="ts-pure-core-boundary", expected_ok=False
+            )
+            self.assertEqual([v["rule"] for v in violations], ["forbidden-global"], name)
+            if not name.startswith("gmod_"):
+                self.assertIn(
+                    "CommonJS `module` object (only `module.exports` is permitted).",
+                    violations[0]["message"],
+                    name,
+                )
+
+        allowed_cases = [
+            ("mod_exports_assign", "module.exports = { ok: true };\n", ()),
+            ("mod_exports_member", "module.exports.helper = () => 1;\n", ()),
+            (
+                "mod_not_forbidden",
+                "export const m = module;\n",
+                ("--no-defaults", "--forbidden-globals", "fetch"),
+            ),
+            ("obj_mod_prop", "export const m = obj.module;\n", ()),
+            ("obj_mod_key", "export const obj = { module: 1 };\n", ()),
+            ("iface_typeof_mod", "export interface I { x: typeof module; }\n", ()),
+        ]
+        for name, src, extra_args in allowed_cases:
+            d = self.workdir / name
+            d.mkdir()
+            (d / "mod.ts").write_text(src, encoding="utf-8")
+            proc, payload = self.run_checker("--pure-dir", str(d), *extra_args)
+            self.assertEqual(proc.returncode, 0, f"{name}: {proc.stdout} {proc.stderr}")
+            assert_valid_json_report(
+                self, payload, expected_invariant="ts-pure-core-boundary", expected_ok=True
+            )
+
+    def test_normalizes_or_rejects_dot_segments_in_non_relative_specifiers(self) -> None:
+        blocked_cases = [
+            ("node_dotdot", 'import "node:path/../fs";\n', (), "traversal in node: specifier is rejected"),
+            ("node_dot", 'import "node:./fs";\n', (), "traversal in node: specifier is rejected"),
+            ("node_empty", 'import "node:fs//promises";\n', (), "traversal in node: specifier is rejected"),
+            (
+                "node_dotdot_allowed_path",
+                'import "node:path/../fs";\n',
+                ("--no-defaults", "--allowed-imports", "node:path"),
+                "traversal in node: specifier is rejected",
+            ),
+            ("bare_dotdot_empty", 'import "fs/..//child_process";\n', (), "child_process"),
+            ("bare_escape", 'import "foo/../../bar";\n', (), "escaping package or subpath root is rejected"),
+            ("bare_root_dotdot", 'import "pkg/..";\n', (), "escaping package or subpath root is rejected"),
+            (
+                "scoped_cross_pkg",
+                'import "@app/pure/../infra";\n',
+                ("--no-defaults", "--allowed-imports", "@app/pure", "--forbidden-imports", "@app/infra"),
+                "@app/infra",
+            ),
+            (
+                "scoped_internal_norm",
+                'import "@app/pure/sub/../secret";\n',
+                ("--no-defaults", "--forbidden-imports", "@app/pure/secret"),
+                "@app/pure/secret",
+            ),
+            ("scoped_escape", 'import "@app/pure/../../@other/evil";\n', (), "escaping package or subpath root is rejected"),
+            (
+                "hash_cross_subpath",
+                'import "#pure/../adapters/db";\n',
+                ("--no-defaults", "--forbidden-imports", "#adapters"),
+                "#adapters",
+            ),
+            ("hash_escape", 'import "#pure/../../adapters/db";\n', (), "escaping package or subpath root is rejected"),
+        ]
+        for name, src, extra_args, expected_rule_match in blocked_cases:
+            d = self.workdir / name
+            d.mkdir()
+            (d / "mod.ts").write_text(src, encoding="utf-8")
+            proc, payload = self.run_checker("--pure-dir", str(d), *extra_args)
+            self.assertEqual(proc.returncode, 1, f"{name}: {proc.stdout} {proc.stderr}")
+            violations = assert_valid_json_report(
+                self, payload, expected_invariant="ts-pure-core-boundary", expected_ok=False
+            )
+            self.assertEqual([v["rule"] for v in violations], ["forbidden-import"], name)
+            self.assertIn(expected_rule_match, violations[0]["message"], name)
+
+        clean_dir = self.workdir / "clean_non_rel_specs"
+        clean_dir.mkdir()
+        (clean_dir / "mod.ts").write_text(
+            'import path from "node:path";\n'
+            'import { helper } from "@app/pure/sub";\n'
+            "export { path, helper };\n",
+            encoding="utf-8",
+        )
+        ok_proc, ok_payload = self.run_checker(
+            "--pure-dir",
+            str(clean_dir),
+            "--no-defaults",
+            "--forbidden-imports",
+            "node:fs,@app/infra",
+        )
+        self.assertEqual(ok_proc.returncode, 0, ok_proc.stdout + ok_proc.stderr)
+        assert_valid_json_report(
+            self, ok_payload, expected_invariant="ts-pure-core-boundary", expected_ok=True
+        )
+
 
 class PyImportBoundaryTemplateTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -3137,6 +3350,79 @@ class PyImportBoundaryTemplateTests(unittest.TestCase):
             self, payload, expected_invariant="py-import-boundary", expected_ok=False
         )
         self.assertEqual([(v["rule"], v["line"]) for v in violations], [("forbidden-call", 3005)])
+
+    def test_deferred_function_preserves_definition_time_unbound_and_alias(self) -> None:
+        # 驗證函式定義之後才綁定同名 `open` 或覆寫別名時，定義當下未綁定／別名狀態仍不會被模組結尾狀態遮蔽。
+        blocked_cases = [
+            (
+                "shadow_after_def",
+                'def f():\n    return open("secret")\nf()\nopen = lambda x: x\n',
+                [("forbidden-call", 2)],
+            ),
+            (
+                "lambda_shadow_after_def",
+                'fn = lambda: open("secret")\nfn()\ndef open(x):\n    return x\n',
+                [("forbidden-call", 1)],
+            ),
+            (
+                "alias_overwritten_after_def",
+                'import builtins as b\ndef g():\n    return b.open("secret")\ng()\nb = object()\n',
+                [("forbidden-import", 1), ("forbidden-call", 3)],
+            ),
+            (
+                "nested_shadow_after_def",
+                'def outer():\n    def inner():\n        return open("secret")\n    inner()\n    open = lambda x: x\n',
+                [("forbidden-call", 3)],
+            ),
+        ]
+        for name, src, expected in blocked_cases:
+            target = self.pure_dir / f"{name}.py"
+            target.write_text(src, encoding="utf-8")
+            proc, payload = self.run_cli("--pure-file", str(target))
+            self.assertEqual(proc.returncode, 1, f"{name}: {proc.stdout} {proc.stderr}")
+            violations = assert_valid_json_report(
+                self, payload, expected_invariant="py-import-boundary", expected_ok=False
+            )
+            self.assertEqual([(v["rule"], v["line"]) for v in violations], expected, name)
+
+        # 定義在函式之前的本地同名遮蔽與前向參照一般 helper 皆不應誤報。
+        allowed_cases = [
+            (
+                "shadow_before_def",
+                'def open(x):\n    return x\ndef f():\n    return open("ok")\nf()\n',
+            ),
+            (
+                "forward_benign_helper",
+                "def caller():\n    return helper()\ndef helper():\n    return 1\n",
+            ),
+        ]
+        for name, src in allowed_cases:
+            target = self.pure_dir / f"{name}.py"
+            target.write_text(src, encoding="utf-8")
+            proc, payload = self.run_cli("--pure-file", str(target))
+            self.assertEqual(proc.returncode, 0, f"{name}: {proc.stdout} {proc.stderr}")
+            assert_valid_json_report(
+                self, payload, expected_invariant="py-import-boundary", expected_ok=True
+            )
+
+    def test_4000_deferred_functions_referencing_later_helper_stay_fast(self) -> None:
+        many_py = self.pure_dir / "many_helper_refs.py"
+        lines = [f"def f{i}():\n    return helper({i})\n" for i in range(4000)]
+        lines.append("def helper(x):\n    return x\n")
+        many_py.write_text("".join(lines), encoding="utf-8")
+
+        source = "".join(lines)
+        start = time.perf_counter()
+        violations = py_boundary.scan_python_source(
+            source,
+            many_py,
+            pure_boundary=self.pure_dir,
+            forbidden_modules=set(py_boundary.DEFAULT_FORBIDDEN_MODULES),
+            forbidden_calls=set(py_boundary.DEFAULT_FORBIDDEN_CALLS),
+        )
+        elapsed = time.perf_counter() - start
+        self.assertEqual(violations, [])
+        self.assertLess(elapsed, 1.0, f"4,000 deferred functions took {elapsed:.3f}s")
 
 
 class PyCallGraphImpactTemplateTests(unittest.TestCase):

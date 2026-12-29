@@ -446,6 +446,8 @@ function scanRegexEnd(source, slashIdx) {
     const ch = source[i];
     if (isLineTerminator(ch)) return -1;
     if (ch === "\\") {
+      // ECMAScript 正規表示式禁止反斜線跳脫行終止符號或檔案結尾，提前退回除法以免跳過換行檢查。
+      if (i + 1 >= n || isLineTerminator(source[i + 1])) return -1;
       i += 2;
       continue;
     }
@@ -1162,6 +1164,103 @@ function classifyArrowBodyBrace(tokens, arrowIdx, enclosingBraceKind) {
 }
 
 /**
+ * 判斷 `{` 前方的 `>`（含連續 `>>`、`>>>`）是否閉合平衡的泛型型別參數／引數清單，
+ * 且位於合法型別宣告回傳位置（如 `m(): Foo<Bar> { ... }`、`m(): Foo<Array<string>> { ... }`）。
+ * 其餘運算式位置（如 `a > { ... }`、`a >> { ... }`、`a >>> { ... }`、`a < b > { ... }`）一律回傳 false 以視為執行期物件字面值。
+ */
+function isGenericClosingAngleBeforeBrace(tokens, prevIdx) {
+  let angleDepth = 0;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let braceDepth = 0;
+  let openAngleIdx = -1;
+  for (let k = prevIdx; k >= 0; k -= 1) {
+    const t = tokens[k];
+    if (t.type !== "punct") continue;
+    if (t.value === ")") parenDepth += 1;
+    else if (t.value === "(") {
+      if (parenDepth === 0) return false;
+      parenDepth -= 1;
+    } else if (t.value === "]") bracketDepth += 1;
+    else if (t.value === "[") {
+      if (bracketDepth === 0) return false;
+      bracketDepth -= 1;
+    } else if (t.value === "}") braceDepth += 1;
+    else if (t.value === "{") {
+      if (braceDepth === 0) return false;
+      braceDepth -= 1;
+    } else if (parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) {
+      if (t.value === ">") {
+        angleDepth += 1;
+      } else if (t.value === "<") {
+        if (angleDepth === 0) return false;
+        angleDepth -= 1;
+        if (angleDepth === 0) {
+          openAngleIdx = k;
+          break;
+        }
+      } else if (t.value === ";") {
+        return false;
+      }
+    }
+  }
+  if (openAngleIdx <= 0) return false;
+
+  let skipAngle = 0;
+  let skipParen = 0;
+  let skipBracket = 0;
+  let skipBrace = 0;
+  for (let k = openAngleIdx - 1; k >= 0; k -= 1) {
+    const t = tokens[k];
+    if (t.type === "punct") {
+      if (t.value === ")") skipParen += 1;
+      else if (t.value === "(") {
+        if (skipParen === 0) return false;
+        skipParen -= 1;
+      } else if (t.value === "]") skipBracket += 1;
+      else if (t.value === "[") {
+        if (skipBracket === 0) return false;
+        skipBracket -= 1;
+      } else if (t.value === "}") skipBrace += 1;
+      else if (t.value === "{") {
+        if (skipBrace === 0) return false;
+        skipBrace -= 1;
+      } else if (skipParen === 0 && skipBracket === 0 && skipBrace === 0) {
+        if (t.value === ">") {
+          skipAngle += 1;
+        } else if (t.value === "<") {
+          if (skipAngle === 0) return false;
+          skipAngle -= 1;
+        } else if (skipAngle === 0) {
+          if (t.value === ":") {
+            // 僅接受緊接在參數列 `)` 後且非三元冒號的回傳型別註記，避免誤判 `{ p: a < b > { ... } }` 或三元運算。
+            return t.isTernaryColon !== true && tokens[k - 1]?.value === ")";
+          }
+          if (t.value !== "." && t.value !== "|" && t.value !== "&") {
+            return false;
+          }
+        }
+      }
+      continue;
+    }
+    if (
+      skipAngle === 0 &&
+      skipParen === 0 &&
+      skipBracket === 0 &&
+      skipBrace === 0 &&
+      t.type === "ident" &&
+      !t.escaped &&
+      (STATEMENT_BOUNDARY_KEYWORDS.has(t.value) ||
+        t.value === "as" ||
+        t.value === "satisfies")
+    ) {
+      return false;
+    }
+  }
+  return false;
+}
+
+/**
  * 區分型別字面值（`type_body`）、模組匯入大括號（`module_specifiers`）、類別主體（`class_body`）、
  * 執行期物件字面值（`object_literal`）與一般語句區塊（`statement_block`），
  * 確保語句區塊 `}` 之後的 `/.../` 解析為正規表示式，且執行期計算屬性不會誤觸映射型別豁免。
@@ -1232,6 +1331,13 @@ function classifyOpenBrace(
       return { kind: "type_body", isExprBody: false };
     }
     return { kind: "object_literal", isExprBody: false };
+  }
+  if (prev.type === "punct" && prev.value === ">") {
+    // 比較／位移運算子 `>`、`>>`、`>>>` 後的 `{` 為執行期物件字面值，必須避免閉合 `}` 阻斷後方 `as` 或使內部 `:` 誤判為型別主體。
+    if (!isGenericClosingAngleBeforeBrace(tokens, prevIdx)) {
+      return { kind: "object_literal", isExprBody: false };
+    }
+    return { kind: "statement_block", isExprBody: false };
   }
 
   if (prev.type === "punct" && prev.value === ":") {
