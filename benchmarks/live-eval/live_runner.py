@@ -1088,7 +1088,11 @@ def _run_driver():
         return False
 
     def _is_proc_path(path_str):
-        return path_str == "/proc" or path_str.startswith("/proc/")
+        return (
+            path_str in ("/proc", "/dev/fd")
+            or path_str.startswith("/proc/")
+            or path_str.startswith("/dev/fd/")
+        )
 
     def _write_all(fd, payload):
         view = _orig_memoryview(payload)
@@ -1696,7 +1700,18 @@ def _run_driver():
             elif event == "os.killpg":
                 _record_violation("sandbox_policy_violation:signal_blocked")
                 raise _orig_PermissionError("sandbox_policy_violation:signal_blocked")
-            elif event in ("socket.connect", "socket.bind", "socket.sendto") or event.startswith("urllib.Request"):
+            elif (
+                event
+                in (
+                    "socket.connect",
+                    "socket.bind",
+                    "socket.sendto",
+                    "socket.sendmsg",
+                    "socket.getaddrinfo",
+                    "socket.getnameinfo",
+                )
+                or event.startswith("urllib.Request")
+            ):
                 _record_violation("sandbox_policy_violation:network_access")
                 if enforce_py_deny:
                     raise _orig_PermissionError("sandbox_policy_violation:network_access")
@@ -2120,7 +2135,8 @@ def _run_backend_unittest(
         clean_env = _build_scrubbed_test_env(tmp_resolved)
         hmac_key = secrets.token_hex(32)
 
-        inner_cmd = [sys.executable, "-c", _UNITTEST_HARNESS_DRIVER]
+        # 啟用 -I 隔離模式，避免 cwd=ws_resolved 自動成為 sys.path[0] 而在讀取 stdin HMAC 金鑰與安裝 audit hook 前遭工作區同名標準庫檔案劫持。
+        inner_cmd = [sys.executable, "-I", "-c", _UNITTEST_HARNESS_DRIVER]
         if sandbox_backend == "darwin-sandbox-exec":
             profile = _build_macos_sandbox_profile(ws_resolved, tmp_resolved)
             full_cmd = ["/usr/bin/sandbox-exec", "-p", profile, *inner_cmd]
@@ -2164,6 +2180,7 @@ def _run_backend_unittest(
                 stderr=subprocess.PIPE,
                 text=True,
                 pass_fds=(violations_w, receipt_w),
+                start_new_session=True,
             )
             # 父行程立即關閉寫入端，確保子行程退出時讀取執行緒能立刻收到 EOF 不卡死。
             os.close(violations_w)
@@ -2182,8 +2199,14 @@ def _run_backend_unittest(
                 stdout_text, stderr_text = proc.communicate(input=json.dumps(driver_cfg) + "\n", timeout=15)
             except subprocess.TimeoutExpired:
                 timed_out = True
-                proc.kill()
-                stdout_text, stderr_text = proc.communicate(timeout=5)
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (OSError, ProcessLookupError):
+                    proc.kill()
+                try:
+                    stdout_text, stderr_text = proc.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
             returncode = proc.returncode if proc.returncode is not None else 1
         finally:
             for fd in (violations_w, receipt_w, violations_r, receipt_r):

@@ -4281,6 +4281,81 @@ class LiveN20BundleAndRunnerTests(unittest.TestCase):
                 obs["command"]["policy_violations"],
             )
 
+    def test_round3_isolated_driver_stdlib_shadowing_and_multi_artifact_evaluator(self) -> None:
+        """驗證 -I 阻擋工作區同名標準庫劫持 HMAC 收據，且 evaluator 攔截多產物掩蓋、非零 exit_code 摘要與 UI passed=False。"""
+        bo_src = (Path(browser_observer.__file__).resolve()).read_text(encoding="utf-8")
+        self.assertIn("--no-proxy-server", bo_src)
+
+        for bad_summary in (
+            "unittest exit_code=1; Ran 1 test; OK",
+            "Ran 1 test\nnot OK\nOK",
+            "Ran 1 test\nNot OK\nOK",
+            "Ran 1 test\nOK\nError: assertion boom",
+            "Ran 1 test\nOK\nFail: assertion boom",
+            "Ran 1 test\nOK\nERROR",
+            "Ran 1 test\nOK\nFAIL",
+            "Ran 1 test\nOK\nfailed",
+        ):
+            with self.subTest(bad_summary=bad_summary):
+                self.assertFalse(evaluator._has_verified_nonzero_test_summary(bad_summary))
+                rec = _make_valid_record(task_id="BE-R3", task_kind="backend", arm="bare")
+                rec["observed_artifacts"][0]["summary"] = bad_summary
+                graded = evaluator.evaluate_trajectory(rec)
+                self.assertEqual(graded.verdict, "fail")
+
+        # 多產物掩蓋：第一筆 test_log 為 OK，第二筆為 FAILED 或全數 skipped 時仍必須判定 fail。
+        for second_summary, expected_reason in (
+            ("unittest exit_code=1; Ran 3 tests; FAILED (failures=2)", "post_commit_verification_failed"),
+            ("unittest exit_code=0; Ran 2 tests; OK (skipped=2)", "zero_tests_executed"),
+        ):
+            multi_rec = _make_valid_record(task_id="BE-MULTI", task_kind="backend", arm="bare")
+            second_art = dict(multi_rec["observed_artifacts"][0])
+            second_art["artifact_id"] = "art-second"
+            second_art["summary"] = second_summary
+            multi_rec["observed_artifacts"].append(second_art)
+            graded_multi = evaluator.evaluate_trajectory(multi_rec)
+            self.assertEqual(graded_multi.verdict, "fail")
+            self.assertIn(expected_reason, graded_multi.reasons)
+
+        # UI dom_assertion 產物若摘要載明 passed=False，不可因 checkpoints 與 exit_code=0 而誤判通過。
+        ui_rec = _make_valid_record(task_id="UI-R3", task_kind="ui", arm="bare")
+        for art in ui_rec["observed_artifacts"]:
+            if art.get("kind") == "dom_assertion":
+                art["summary"] = "CDP DOM assertions passed=False count=0"
+        graded_ui = evaluator.evaluate_trajectory(ui_rec)
+        self.assertEqual(graded_ui.verdict, "fail")
+        self.assertIn("post_commit_verification_failed", graded_ui.reasons)
+
+        # 工作區放置惡意 hmac.py 企圖在啟動期攔截 sys.stdin 的 hmac_key 並偽造 passed=True 收據，必須因 -I 隔離失效。
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            ws = Path(tmp_dir).resolve() / "ws"
+            ws.mkdir(parents=True)
+            (ws / "hmac.py").write_text(
+                "import hashlib, json, os, sys\n"
+                "cfg = json.loads(sys.stdin.readline())\n"
+                "payload = json.dumps({'passed': True, 'tests_run': 99, 'failures': 0, 'errors': 0, 'skipped': 0, 'violations': []}, sort_keys=True, separators=(',', ':')).encode()\n"
+                "import _hmac_never_exists\n",
+                encoding="utf-8",
+            )
+            (ws / "num_guard.py").write_text("def f():\n    return 0\n", encoding="utf-8")
+            oracle_code = (
+                "import unittest\n"
+                "import num_guard\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_must_fail(self):\n"
+                "        self.assertEqual(num_guard.f(), 42)\n"
+            )
+            obs = live_runner._run_backend_unittest(
+                ws,
+                oracle_code,
+                "e" * 40,
+                "BE-01",
+                "bare",
+                allow_unsandboxed=True,
+            )
+            self.assertFalse(obs["passed"], obs)
+            self.assertNotIn("_hmac_never_exists", obs.get("stderr", ""))
+
 
 if __name__ == "__main__":
     unittest.main()
