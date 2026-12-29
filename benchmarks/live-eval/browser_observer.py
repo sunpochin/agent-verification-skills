@@ -391,6 +391,24 @@ def _wait_for_cdp_ws_url(port: int, timeout_s: float = 20.0) -> str:
     raise TimeoutError("chrome_cdp_target_timeout")
 
 
+def _wait_for_cdp_browser_ws_url(port: int, timeout_s: float = 20.0) -> str:
+    """取得瀏覽器層級 CDP WebSocket 端點，供驅動器在所有新開彈出分頁發送封包前於瀏覽器根層級攔截並暫停。"""
+    deadline = time.monotonic() + timeout_s
+    version_url = f"http://127.0.0.1:{port}/json/version"
+    expected_prefix = f"ws://127.0.0.1:{port}/devtools/browser/"
+    while time.monotonic() < deadline:
+        try:
+            with urllib.request.urlopen(version_url, timeout=1.0) as resp:
+                info = json.loads(resp.read().decode("utf-8"))
+                ws_url = info.get("webSocketDebuggerUrl") if isinstance(info, dict) else None
+                if isinstance(ws_url, str) and ws_url.startswith(expected_prefix):
+                    return ws_url
+        except Exception:  # noqa: BLE001
+            pass
+        time.sleep(0.05)
+    raise TimeoutError("chrome_cdp_browser_ws_timeout")
+
+
 def _terminate_chrome_process_group(chrome_proc: subprocess.Popen[bytes] | None) -> None:
     """終止並回收以獨立 session 啟動的無頭 Chrome 及其整個子程序群組（renderer/GPU helpers）。"""
     if chrome_proc is None:
@@ -576,6 +594,7 @@ def observe_ui_journey(
 
             active_port_file = profile_dir / "DevToolsActivePort"
             cdp_port: int | None = None
+            browser_ws_path = ""
             deadline = time.monotonic() + 25.0
             while time.monotonic() < deadline:
                 if chrome_proc.poll() is not None:
@@ -590,6 +609,8 @@ def observe_ui_journey(
                     lines = active_port_file.read_text(encoding="utf-8").splitlines()
                     if lines and lines[0].strip().isdigit():
                         cdp_port = int(lines[0].strip())
+                        if len(lines) >= 2 and lines[1].strip().startswith("/devtools/browser/"):
+                            browser_ws_path = lines[1].strip()
                         break
                 time.sleep(0.05)
 
@@ -597,6 +618,12 @@ def observe_ui_journey(
                 raise TimeoutError("chrome_devtools_active_port_timeout")
 
             ws_url = _wait_for_cdp_ws_url(cdp_port)
+            # 直接沿用 DevToolsActivePort 第二行的瀏覽器根端點，僅在缺漏時退回查詢 /json/version。
+            browser_ws_url = (
+                f"ws://127.0.0.1:{cdp_port}{browser_ws_path}"
+                if browser_ws_path
+                else _wait_for_cdp_browser_ws_url(cdp_port)
+            )
             target_url = f"http://127.0.0.1:{app_port}/{entry_file}"
 
             cdp_cmd = [
@@ -604,6 +631,8 @@ def observe_ui_journey(
                 str(CDP_DRIVER_PATH),
                 "--ws",
                 ws_url,
+                "--browser-ws",
+                browser_ws_url,
                 "--url",
                 target_url,
                 "--plan",

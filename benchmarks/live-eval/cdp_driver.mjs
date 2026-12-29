@@ -201,12 +201,12 @@ class CdpClient {
           }
         } else if (msg.method) {
           const params = msg.params || {};
-          this.events.push({ method: msg.method, params });
+          this.events.push({ method: msg.method, params, sessionId: msg.sessionId });
           const handlers = this.listeners.get(msg.method);
           if (handlers) {
             for (const fn of handlers) {
               try {
-                fn(params);
+                fn(params, msg.sessionId);
               } catch {
                 // 個別事件處理器例外不得中斷底層 CDP 訊息迴圈。
               }
@@ -218,6 +218,10 @@ class CdpClient {
   }
 
   send(method, params = {}, timeoutMs = 8000) {
+    return this.sendSession(undefined, method, params, timeoutMs);
+  }
+
+  sendSession(sessionId, method, params = {}, timeoutMs = 8000) {
     if (this.closedReason || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
       return Promise.reject(new Error(this.closedReason || "cdp_ws_not_open"));
     }
@@ -230,7 +234,11 @@ class CdpClient {
       }, timeoutMs);
       this.pending.set(id, { resolve, reject, timer });
       try {
-        this.ws.send(JSON.stringify({ id, method, params }));
+        const frame =
+          typeof sessionId === "string" && sessionId.length > 0
+            ? { id, sessionId, method, params }
+            : { id, method, params };
+        this.ws.send(JSON.stringify(frame));
       } catch (err) {
         clearTimeout(timer);
         this.pending.delete(id);
@@ -483,6 +491,35 @@ async function runSteps(client, steps) {
   return { passed, failureReason, checkpoints, domAssertions, stepLog };
 }
 
+async function resolveBrowserWsUrl(args, safePageWsUrl) {
+  // 優先採用顯式傳入的 --browser-ws；若未傳入則向同一個 loopback CDP port 查詢 /json/version，確保跨 target 的彈出分頁也在瀏覽器根層級受 Fetch 攔截。
+  if (args["browser-ws"]) {
+    return { url: assertLoopbackUrl(args["browser-ws"], "ws:", "browser-ws"), required: true };
+  }
+  const parsedPageWs = new URL(safePageWsUrl);
+  if (!parsedPageWs.pathname.startsWith("/devtools/page/")) {
+    return { url: null, required: false };
+  }
+  try {
+    const resp = await fetch(`http://127.0.0.1:${parsedPageWs.port}/json/version`, {
+      signal: AbortSignal.timeout(400),
+    });
+    if (!resp.ok) {
+      return { url: null, required: false };
+    }
+    const info = await resp.json();
+    if (typeof info?.webSocketDebuggerUrl === "string" && info.webSocketDebuggerUrl.length > 0) {
+      return {
+        url: assertLoopbackUrl(info.webSocketDebuggerUrl, "ws:", "browser-ws"),
+        required: false,
+      };
+    }
+  } catch {
+    // 合成單測若使用無 /json/version 的模擬 WebSocket，退回分頁層級攔截；真實無頭 Chrome 皆由 browser_observer 傳入 --browser-ws 強制啟用。
+  }
+  return { url: null, required: false };
+}
+
 async function main() {
   const args = parseArgs(process.argv);
   if (!args.plan || !args.ws || !args.url || !args.out) {
@@ -490,12 +527,20 @@ async function main() {
   }
   const safeWsUrl = assertLoopbackUrl(args.ws, "ws:", "ws");
   const safeTargetUrl = assertLoopbackUrl(args.url, "http:", "url");
+  const browserWsSpec = await resolveBrowserWsUrl(args, safeWsUrl);
   const allowedOrigin = new URL(safeTargetUrl).origin;
   const plan = JSON.parse(fs.readFileSync(args.plan, "utf-8"));
   const client = new CdpClient(safeWsUrl);
+  const browserClient = browserWsSpec.url ? new CdpClient(browserWsSpec.url) : null;
   const policyViolations = [];
   const inflightIntercepts = new Set();
   const initialTargetIds = new Set();
+  const unexpectedTargetIds = new Set();
+  const unexpectedSessionIds = new Set();
+  const trackTask = (task) => {
+    inflightIntercepts.add(task);
+    task.finally(() => inflightIntercepts.delete(task));
+  };
   const recordBlockedRequest = (rawUrl) => {
     const entry = `blocked_cross_origin_request:${sanitizeViolationUrl(rawUrl)}`;
     if (!policyViolations.includes(entry)) {
@@ -510,33 +555,67 @@ async function main() {
       }
     }
   };
-  const closeUnexpectedTarget = (info) => {
-    if (info?.type !== "page" || !info.targetId || initialTargetIds.has(info.targetId)) {
+  const closeUnexpectedTarget = (cdpConn, info, sessionId = undefined, waitingForDebugger = false) => {
+    const tid = info?.targetId;
+    if (!tid) {
       return;
     }
-    recordBlockedRequest(info.url || "popup_target");
-    const closeTask = client.send("Target.closeTarget", { targetId: info.targetId }).catch(() => {});
-    inflightIntercepts.add(closeTask);
-    closeTask.finally(() => inflightIntercepts.delete(closeTask));
+    if (initialTargetIds.has(tid)) {
+      // 初始主分頁若因瀏覽器層級 waitForDebuggerOnStart 暫停，立即放行避免卡住導覽。
+      if (waitingForDebugger && sessionId) {
+        trackTask(cdpConn.sendSession(sessionId, "Runtime.runIfWaitingForDebugger").catch(() => {}));
+      }
+      return;
+    }
+    if (info?.type !== "page" && !sessionId) {
+      return;
+    }
+    unexpectedTargetIds.add(tid);
+    if (sessionId) {
+      unexpectedSessionIds.add(sessionId);
+    }
+    recordBlockedRequest(info?.url || "popup_target");
+    // 不對非預期彈出分頁呼叫 runIfWaitingForDebugger，讓其在啟動暫停狀態下直接被關閉，阻斷任何對其他本機 port 的首發封包。
+    trackTask(cdpConn.send("Target.closeTarget", { targetId: tid }).catch(() => {}));
   };
-
-  // 在導覽前攔截所有瀏覽器請求：封鎖任何非本機專屬 port（含 127.0.0.1 其他 port、localhost、file://、外部網域）的連線並寫入違規紀錄。
-  client.on("Fetch.requestPaused", (params) => {
+  const makeFetchPausedHandler = (cdpConn) => (params, sessionId) => {
     const requestId = params?.requestId;
     if (!requestId) return;
     const reqUrl = String(params?.request?.url ?? "");
-    let task;
-    if (isAllowedBrowserRequestUrl(reqUrl, allowedOrigin)) {
-      task = client.send("Fetch.continueRequest", { requestId }).catch(() => {});
+    const fromUnexpectedTarget =
+      (sessionId && unexpectedSessionIds.has(sessionId)) ||
+      (params?.frameId && unexpectedTargetIds.has(params.frameId));
+    if (!fromUnexpectedTarget && isAllowedBrowserRequestUrl(reqUrl, allowedOrigin)) {
+      trackTask(cdpConn.sendSession(sessionId, "Fetch.continueRequest", { requestId }).catch(() => {}));
     } else {
-      recordBlockedRequest(reqUrl);
-      task = client
-        .send("Fetch.failRequest", { requestId, errorReason: "BlockedByClient" })
-        .catch(() => {});
+      recordBlockedRequest(reqUrl || "popup_request");
+      trackTask(
+        cdpConn
+          .sendSession(sessionId, "Fetch.failRequest", { requestId, errorReason: "BlockedByClient" })
+          .catch(() => {}),
+      );
     }
-    inflightIntercepts.add(task);
-    task.finally(() => inflightIntercepts.delete(task));
-  });
+  };
+
+  // 在導覽前攔截所有瀏覽器請求：封鎖任何非本機專屬 port（含 127.0.0.1 其他 port、localhost、file://、外部網域及彈出分頁）的連線並寫入違規紀錄。
+  client.on("Fetch.requestPaused", makeFetchPausedHandler(client));
+  if (browserClient) {
+    browserClient.on("Fetch.requestPaused", makeFetchPausedHandler(browserClient));
+    browserClient.on("Target.targetCreated", (params) => {
+      closeUnexpectedTarget(browserClient, params?.targetInfo);
+    });
+    browserClient.on("Target.targetInfoChanged", (params) => {
+      closeUnexpectedTarget(browserClient, params?.targetInfo);
+    });
+    browserClient.on("Target.attachedToTarget", (params) => {
+      closeUnexpectedTarget(
+        browserClient,
+        params?.targetInfo,
+        params?.sessionId,
+        Boolean(params?.waitingForDebugger),
+      );
+    });
+  }
 
   // Fetch.requestPaused 無法涵蓋 WebSocket 握手，且嚴格 CSP 會在發送前就攔截違規連線而略過 Fetch/Network 事件，
   // 故同步啟用 Network 與 Audits.issueAdded（ContentSecurityPolicyIssue），確保阻斷與 policy_violations 皆 fail-closed 記錄。
@@ -555,18 +634,23 @@ async function main() {
     const directive = String(details.violatedDirective ?? "").trim();
     recordBlockedRequest(blockedUrl || directive || "csp_violation");
   });
-  // 偵測並關閉任何新開彈出分頁（window.open / target=_blank），避免繞過當前分頁之網路攔截與違規記錄。
+  // 偵測並關閉任何新開彈出分頁（window.open / target=_blank / rel=noopener），避免繞過當前分頁之網路攔截與違規記錄。
   client.on("Page.windowOpen", (params) => {
     recordBlockedRequest(params?.url || "popup_window");
   });
   client.on("Target.targetCreated", (params) => {
-    closeUnexpectedTarget(params?.targetInfo);
+    closeUnexpectedTarget(client, params?.targetInfo);
   });
   client.on("Target.targetInfoChanged", (params) => {
-    closeUnexpectedTarget(params?.targetInfo);
+    closeUnexpectedTarget(client, params?.targetInfo);
   });
   client.on("Target.attachedToTarget", (params) => {
-    closeUnexpectedTarget(params?.targetInfo);
+    closeUnexpectedTarget(
+      client,
+      params?.targetInfo,
+      params?.sessionId,
+      Boolean(params?.waitingForDebugger),
+    );
   });
 
   try {
@@ -581,11 +665,28 @@ async function main() {
         initialTargetIds.add(info.targetId);
       }
     }
+    if (browserClient) {
+      try {
+        await browserClient.connect();
+        // 在瀏覽器根層級啟用全域 Fetch 攔截與 waitForDebuggerOnStart: true 自動掛載，確保 rel="noopener" 彈出分頁在送出任何 TCP 請求前就被暫停並攔截關閉。
+        await browserClient.send("Fetch.enable", { patterns: [{ urlPattern: "*" }] });
+        await browserClient.send("Target.setDiscoverTargets", { discover: true });
+        await browserClient.send("Target.setAutoAttach", {
+          autoAttach: true,
+          waitForDebuggerOnStart: true,
+          flatten: true,
+        });
+      } catch (err) {
+        if (browserWsSpec.required) {
+          throw err;
+        }
+      }
+    }
     await client.send("Target.setDiscoverTargets", { discover: true });
-    // 啟用 autoAttach（flatten 模式）以補抓新建立的彈出分頁／子 target，降低 targetCreated 競態漏檢風險。
+    // 分頁層級同步啟用 waitForDebuggerOnStart: true，與瀏覽器根層級形成雙重防線。
     await client.send("Target.setAutoAttach", {
       autoAttach: true,
-      waitForDebuggerOnStart: false,
+      waitForDebuggerOnStart: true,
       flatten: true,
     });
     await client.send("Fetch.enable", { patterns: [{ urlPattern: "*" }] });
@@ -634,6 +735,9 @@ async function main() {
       await Promise.allSettled([...inflightIntercepts]);
     }
     client.close();
+    if (browserClient) {
+      browserClient.close();
+    }
   }
 }
 

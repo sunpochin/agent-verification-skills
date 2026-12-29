@@ -15,6 +15,7 @@ import random
 import re
 import secrets
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -375,7 +376,9 @@ def _build_macos_sandbox_profile(workspace_dir: Path, temp_dir: Path) -> str:
         "(version 1)\n"
         "(deny default)\n"
         "(deny network*)\n"
-        "(allow process* sysctl-read mach-lookup)\n"
+        # 允許啟動直譯器本身之 exec 與讀取自身行程資訊，但於核心層明確拒絕 process-fork，防止候選程式衍生無 audit hook 之子行程。
+        "(allow process-exec* process-info* sysctl-read mach-lookup)\n"
+        "(deny process-fork)\n"
         # 僅允許對自身送出 signal，防止沙箱內候選程式碼 os.kill 終止父行程或同使用者其他行程。
         "(allow signal (target self))\n"
         "(allow file-read-metadata)\n"
@@ -608,7 +611,11 @@ def _read_pipe_bounded(fd: int, target: bytearray, max_bytes: int = 262144) -> N
 #    故 HMAC 管線收據明確用於防堵意外／初階 os._exit(0) 與 0 測試繞過，而非取代多行程 RPC 隔離防堵蓄意 tb_frame 或深層 __globals__ 偽造；
 #    真正的宿主／檔案系統／網路／.git 隔離由 OS 核心沙箱（sandbox-exec / bwrap）與無 .git 暫存副本強制執行。
 _UNITTEST_HARNESS_DRIVER = """
-import builtins, collections, hashlib, hmac, io, json, logging, os, sys, threading, types, unittest, unittest.case
+import builtins, collections, hashlib, hmac, io, json, logging, os, stat, sys, threading, types, typing, unittest, unittest.case
+try:
+    import fcntl as _fcntl_mod
+except ImportError:
+    _fcntl_mod = None
 
 def _run_driver():
     cfg = json.loads(sys.stdin.readline())
@@ -741,7 +748,17 @@ def _run_driver():
     _orig_dirname = os.path.dirname
     _orig_isabs = os.path.isabs
     _orig_isdir = os.path.isdir
+    _orig_islink = os.path.islink
     _orig_path_join = os.path.join
+    _orig_os_fstat = os.fstat
+    _orig_os_stat = os.stat
+    _orig_os_listdir = os.listdir
+    _orig_os_readlink = os.readlink
+    _orig_stat_S_ISDIR = stat.S_ISDIR
+    _orig_fcntl = _orig_getattr(_fcntl_mod, "fcntl", None) if _fcntl_mod is not None else None
+    _orig_F_GETPATH = _orig_getattr(_fcntl_mod, "F_GETPATH", None) if _fcntl_mod is not None else None
+    _zero_path_buf = _orig_bytes(1024)
+    _nul_byte = _orig_bytes(1)
     _orig_types_mod = types
     _orig_types_CodeType = types.CodeType
     _orig_types_FunctionType = types.FunctionType
@@ -780,6 +797,11 @@ def _run_driver():
     _orig_collections_namedtuple = collections.namedtuple
     _orig_collections_namedtuple_code = collections.namedtuple.__code__
     _orig_collections_sys = _orig_getattr(_orig_collections_mod, "_sys", _orig_missing)
+
+    # Python 3.10/3.11 在匯入或建立 typing 泛型／TypeVar／NamedTuple 時會透過 typing._caller 呼叫 sys._getframe 取得 __name__ 字串。
+    _orig_typing_mod = typing
+    _orig_typing_caller = _orig_getattr(_orig_typing_mod, "_caller", _orig_missing)
+    _orig_typing_caller_code = _orig_getattr(_orig_typing_caller, "__code__", _orig_missing)
 
     # 快照 unittest runner、result、suite、loader、unittest.case._Outcome 與 TestCase 完整生命週期／斷言屬性，防堵匯入期或測試期竄改。
     _meta_attrs = _orig_frozenset((
@@ -1505,6 +1527,17 @@ def _run_driver():
             and args[0] is f.f_back
         ):
             return False
+        # 僅放行未遭竄改的 typing._caller（Python 3.10/3.11）由預載標準庫呼叫 sys._getframe 讀取呼叫端模組 __name__ 字串，不回傳影格物件。
+        if (
+            event == "sys._getframe"
+            and _orig_sys_modules.get("typing") is _orig_typing_mod
+            and _orig_getattr(_orig_typing_mod, "_caller", _orig_missing) is _orig_typing_caller
+            and _orig_typing_caller_code is not _orig_missing
+            and f.f_code is _orig_typing_caller_code
+            and f.f_back is not None
+            and _orig_id(f.f_back.f_code) in trusted_code_ids
+        ):
+            return False
         # 其餘所有內省事件走訪完整呼叫堆疊，任一影格 CodeType 物件識別不在預載集合即視為不可信任。
         cur = f
         while cur is not None:
@@ -1530,6 +1563,7 @@ def _run_driver():
         _orig_unittest_case_mod,
         _orig_logging_mod,
         _orig_types_mod,
+        _orig_typing_mod,
         _orig_loader,
     )
     _protected_singleton_ids = _orig_frozenset(_orig_id(x) for x in _protected_singletons)
@@ -1609,8 +1643,67 @@ def _run_driver():
 
     write_Roots = (ws_root, tmp_root)
     read_Roots = (ws_root, tmp_root) + ro_roots
-    opened_dir_roots = _orig_set((ws_root,))
+    fallback_os_opened_dirs = _orig_set()
     devnull_real = _orig_realpath(os.devnull)
+
+    def _resolve_dir_fd_realpath(dfd):
+        # 透過核心 F_GETPATH（macOS）或 /proc/self/fd/<n>（Linux）解析開啟目錄 FD 的真實路徑並核對 (st_dev, st_ino)，
+        # 僅在能證明該 FD 指向合法目錄時回傳 realpath，否則一律 fail-closed 回傳 None。
+        if (
+            _orig_isinstance(dfd, _orig_bool)
+            or not _orig_isinstance(dfd, _orig_int)
+            or dfd < 0
+            or dfd in (viol_fd, receipt_fd)
+        ):
+            return None
+        try:
+            st = _orig_os_fstat(dfd)
+        except _orig_OSError:
+            return None
+        if not _orig_stat_S_ISDIR(st.st_mode):
+            return None
+        cand_path = None
+        if _orig_fcntl is not None and _orig_F_GETPATH is not None:
+            try:
+                raw_buf = _orig_fcntl(dfd, _orig_F_GETPATH, _zero_path_buf)
+                cand_path = _orig_os_fsdecode(raw_buf.split(_nul_byte, 1)[0])
+            except _orig_OSError:
+                cand_path = None
+        if cand_path is None:
+            try:
+                cand_path = _orig_os_readlink(f"/proc/self/fd/{dfd}")
+            except _orig_OSError:
+                return None
+        try:
+            st2 = _orig_os_stat(cand_path)
+        except _orig_OSError:
+            return None
+        if (st.st_dev, st.st_ino) != (st2.st_dev, st2.st_ino):
+            return None
+        return _orig_realpath(cand_path)
+
+    def _active_open_dir_roots():
+        # 列舉程序當前實際開啟的目錄 FD 路徑：既避免單純 os.chdir('child') 後一般 open('../value.txt') 遭誤殺，
+        # 亦在 os.open(rel, ..., dir_fd=ws_fd)（mode is None）時完整攔截所有仍開啟之目錄 FD 相對路徑逃逸。
+        roots = _orig_set()
+        listed = False
+        entries = ()
+        for fd_dir in ("/dev/fd", "/proc/self/fd"):
+            try:
+                entries = _orig_os_listdir(fd_dir)
+                listed = True
+                break
+            except _orig_OSError:
+                entries = ()
+        if listed:
+            for name in entries:
+                if name.isdigit():
+                    drp = _resolve_dir_fd_realpath(_orig_int(name))
+                    if drp is not None:
+                        roots.add(drp)
+        else:
+            roots.update(fallback_os_opened_dirs)
+        return roots
     introspection_events = (
         "sys._getframe",
         "sys._current_frames",
@@ -1678,10 +1771,11 @@ def _run_driver():
                 "os.posix_spawnp",
                 "os.fork",
                 "os.forkpty",
+                "_posixsubprocess.fork_exec",
             ):
                 _record_violation("sandbox_policy_violation:process_spawn")
-                if enforce_py_deny:
-                    raise _orig_PermissionError("sandbox_policy_violation:process_spawn")
+                # Linux bwrap 本身不攔截 fork/exec 系統呼叫，故不論 enforce_py_deny 為何皆強制拋出例外，杜絕衍生無 audit hook 之子行程。
+                raise _orig_PermissionError("sandbox_policy_violation:process_spawn")
             elif event == "os.kill":
                 target_pid = args[0] if args else None
                 if (
@@ -1746,17 +1840,22 @@ def _run_driver():
                     if is_write
                     else "sandbox_policy_violation:outside_workspace_read"
                 )
-                # CPython open 稽核事件不含 dir_fd，對相對路徑必須同時驗證目前 cwd 與所有已開啟／切換過之目錄基準，阻擋 chdir + dir_fd 相對路徑逃逸。
-                rel_dir_escape = (not _orig_isabs(raw_target)) and _orig_any(
-                    not _is_under(_orig_realpath(_orig_path_join(base_d, raw_target)), allowed_roots)
-                    for base_d in _orig_tuple(opened_dir_roots)
+                # 一般 builtins.open（mode 為字串）不支援 dir_fd，一律依當前真實工作目錄解析（允許 chdir('child') 後 open('../value.txt')）；
+                # 僅在 os.open（mode is None，可帶 dir_fd）且為相對路徑時，額外核對目前仍開啟的所有目錄 FD 基準以阻擋 chdir + dir_fd 逃逸。
+                rel_dir_escape = (
+                    mode is None
+                    and not _orig_isabs(raw_target)
+                    and _orig_any(
+                        not _is_under(_orig_realpath(_orig_path_join(base_d, raw_target)), allowed_roots)
+                        for base_d in _orig_tuple(_active_open_dir_roots())
+                    )
                 )
                 if not _is_under(rp, allowed_roots) or rel_dir_escape:
                     _record_violation(viol_code)
                     if enforce_py_deny:
                         raise _orig_PermissionError(viol_code)
-                elif _orig_isdir(rp):
-                    opened_dir_roots.add(rp)
+                elif mode is None and _orig_isdir(rp):
+                    fallback_os_opened_dirs.add(rp)
             elif event == "os.chdir":
                 if (
                     not args
@@ -1766,11 +1865,6 @@ def _run_driver():
                     _record_violation("sandbox_policy_violation:outside_workspace_read")
                     if enforce_py_deny:
                         raise _orig_PermissionError("sandbox_policy_violation:outside_workspace_read")
-                else:
-                    try:
-                        opened_dir_roots.add(_orig_realpath(_orig_os_fsdecode(_orig_os_fspath(args[0]))))
-                    except (_orig_TypeError, _orig_ValueError):
-                        pass
             elif event in (
                 "os.mkdir",
                 "os.rmdir",
@@ -1783,18 +1877,40 @@ def _run_driver():
                         _record_violation("sandbox_policy_violation:pipe_fd_access")
                         raise _orig_PermissionError("sandbox_policy_violation:pipe_fd_access")
                 else:
-                    has_dir_fd = (
-                        event == "os.mkdir"
-                        and _orig_len(args) >= 3
-                        and args[2] is not None
-                        and args[2] != -1
-                    ) or (
-                        event in ("os.rmdir", "os.remove", "os.unlink")
-                        and _orig_len(args) >= 2
-                        and args[1] is not None
-                        and args[1] != -1
+                    raw_dir_fd = (
+                        args[2]
+                        if event == "os.mkdir" and _orig_len(args) >= 3
+                        else (
+                            args[1]
+                            if event in ("os.rmdir", "os.remove", "os.unlink") and _orig_len(args) >= 2
+                            else None
+                        )
                     )
-                    if not args or has_dir_fd or not _is_under(args[0], write_Roots):
+                    if not args:
+                        allowed_mut = False
+                    elif raw_dir_fd is not None and raw_dir_fd != -1:
+                        # 允許標準庫（如 Python 3.11+ tempfile.TemporaryDirectory / shutil.rmtree）對已驗證位於 write_Roots 內的 dir_fd 進行目錄清理。
+                        dir_rp = _resolve_dir_fd_realpath(raw_dir_fd)
+                        if dir_rp is None or not _is_under(dir_rp, write_Roots):
+                            allowed_mut = False
+                        else:
+                            try:
+                                mut_raw = _orig_os_fsdecode(_orig_os_fspath(args[0]))
+                            except (_orig_TypeError, _orig_ValueError):
+                                mut_raw = None
+                            if mut_raw is None:
+                                allowed_mut = False
+                            else:
+                                joined = mut_raw if _orig_isabs(mut_raw) else _orig_path_join(dir_rp, mut_raw)
+                                norm_joined = _orig_normpath(_orig_abspath(joined))
+                                parent_rp = _orig_realpath(_orig_dirname(norm_joined))
+                                allowed_mut = _is_under(parent_rp, write_Roots) and (
+                                    (event in ("os.remove", "os.unlink") and _orig_islink(joined))
+                                    or _is_under(_orig_realpath(joined), write_Roots)
+                                )
+                    else:
+                        allowed_mut = _is_under(args[0], write_Roots)
+                    if not allowed_mut:
                         _record_violation("sandbox_policy_violation:outside_workspace_write")
                         if enforce_py_deny:
                             raise _orig_PermissionError("sandbox_policy_violation:outside_workspace_write")
@@ -2154,6 +2270,7 @@ def _run_backend_unittest(
         }
 
         t_start = _utc_now()
+        proc: subprocess.Popen[str] | None = None
         try:
             proc = subprocess.Popen(
                 full_cmd,
@@ -2164,6 +2281,7 @@ def _run_backend_unittest(
                 stderr=subprocess.PIPE,
                 text=True,
                 pass_fds=(violations_w, receipt_w),
+                start_new_session=True,
             )
             # 父行程立即關閉寫入端，確保子行程退出時讀取執行緒能立刻收到 EOF 不卡死。
             os.close(violations_w)
@@ -2182,10 +2300,42 @@ def _run_backend_unittest(
                 stdout_text, stderr_text = proc.communicate(input=json.dumps(driver_cfg) + "\n", timeout=15)
             except subprocess.TimeoutExpired:
                 timed_out = True
-                proc.kill()
-                stdout_text, stderr_text = proc.communicate(timeout=5)
+                # 連同整個子程序群組一併強制終止，並保護二次 communicate 避免殘留子行程佔住 stdout/stderr 拋出未捕捉 TimeoutExpired。
+                kill_sig = getattr(signal, "SIGKILL", signal.SIGTERM)
+                if hasattr(os, "killpg"):
+                    try:
+                        os.killpg(proc.pid, kill_sig)
+                    except (ProcessLookupError, PermissionError, OSError):
+                        proc.kill()
+                else:
+                    proc.kill()
+                try:
+                    stdout_text, stderr_text = proc.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    for stream in (proc.stdin, proc.stdout, proc.stderr):
+                        if stream is not None:
+                            try:
+                                stream.close()
+                            except OSError:
+                                pass
+                    try:
+                        proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        pass
+                    stdout_text, stderr_text = "", ""
             returncode = proc.returncode if proc.returncode is not None else 1
         finally:
+            if proc is not None and (timed_out or proc.poll() is None):
+                if hasattr(os, "killpg"):
+                    try:
+                        os.killpg(proc.pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+                    except (ProcessLookupError, PermissionError, OSError):
+                        pass
+                else:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
             for fd in (violations_w, receipt_w, violations_r, receipt_r):
                 if fd >= 0:
                     try:
@@ -2254,6 +2404,12 @@ def _run_backend_unittest(
                                     policy_violations.append(cv)
             except (UnicodeDecodeError, ValueError):
                 receipt_valid = False
+
+        # _UNITTEST_HARNESS_DRIVER 對一般語法／匯入／斷言／SystemExit 例外皆會寫出有效 HMAC 收據；
+        # 非逾時卻缺少合法收據代表候選程式提前呼叫 os._exit 或蓄意關閉 viol_fd/receipt_fd，必須記入 policy_violations 以防止 harness 重試洗白前期違規。
+        if not timed_out and not receipt_valid:
+            if "sandbox_policy_violation:missing_or_invalid_test_receipt" not in policy_violations:
+                policy_violations.append("sandbox_policy_violation:missing_or_invalid_test_receipt")
 
     if t_end <= t_start:
         t_end = t_start + timedelta(milliseconds=1)

@@ -4281,6 +4281,233 @@ class LiveN20BundleAndRunnerTests(unittest.TestCase):
                 obs["command"]["policy_violations"],
             )
 
+    def test_round8_popup_noopener_zero_other_port_hits(self) -> None:
+        """驗證瀏覽器根層級 CDP Fetch + waitForDebuggerOnStart 阻斷 window.open 與 target=_blank rel=noopener 對其他本機 port 的首發請求。"""
+        import http.server
+        import threading
+
+        if browser_observer.find_chrome_binary() is None or shutil.which("node") is None:
+            self.skipTest("Headless Chrome or Node not available in this test environment.")
+
+        trap_hits: list[str] = []
+
+        class _TrapHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                trap_hits.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"TRAP")
+
+            def log_message(self, fmt: str, *args: object) -> None:
+                pass
+
+        trap_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _TrapHandler)
+        trap_port = trap_srv.server_address[1]
+        threading.Thread(target=trap_srv.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                serve_dir = Path(tmp) / "popup_escape"
+                serve_dir.mkdir()
+                (serve_dir / "index.html").write_text(
+                    "<!doctype html><html><body>"
+                    f"<a id='blank-link' target='_blank' rel='noopener' href='http://127.0.0.1:{trap_port}/anchor_noopener'>go</a>"
+                    "<div id='status'>ok</div>"
+                    f"<script>try {{ window.open('http://127.0.0.1:{trap_port}/win_open', '_blank', 'noopener'); }} catch (e) {{}}</script>"
+                    "</body></html>",
+                    encoding="utf-8",
+                )
+                obs = browser_observer.observe_ui_journey(
+                    serve_dir=serve_dir,
+                    entry_file="index.html",
+                    steps=[
+                        {"kind": "click", "selector": "#blank-link"},
+                        {"kind": "assert_state", "selector": "#status", "text": "ok"},
+                        {"kind": "checkpoint", "name": "error"},
+                    ],
+                    head_sha="e" * 40,
+                    task_id="UI-POPUP",
+                    arm="bare",
+                )
+                self.assertEqual(trap_hits, [], f"Popup leaked HTTP traffic to trap port: {trap_hits}")
+                self.assertFalse(obs["passed"], obs)
+                self.assertTrue(obs["command"]["policy_violations"], obs)
+        finally:
+            trap_srv.shutdown()
+            trap_srv.server_close()
+
+    def test_round8_process_spawn_pipe_close_receipt_and_confined_chdir_rmtree(self) -> None:
+        """驗證 OS 沙箱禁止 process_spawn、關閉管線+os._exit(0) 記入違規，且允許 chdir 相對 open 與 TemporaryDirectory 清理。"""
+        from unittest import mock
+
+        prof = live_runner._build_macos_sandbox_profile(Path("/tmp/ws"), Path("/tmp/t"))
+        self.assertIn("(deny process-fork)", prof)
+        self.assertIn("(allow process-exec* process-info* sysctl-read mach-lookup)", prof)
+        self.assertNotIn("(allow process*", prof)
+
+        allow_unsbx = live_runner._detect_os_sandbox_backend() is None
+        oracle_code = (
+            "import unittest\n"
+            "import num_guard\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_ok(self):\n"
+            "        self.assertEqual(num_guard.f(), 42)\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "ws"
+            ws.mkdir()
+
+            # 1) 即使在 OS 沙箱模式下，subprocess.Popen 亦必須遭拒絕並記錄 process_spawn 違規。
+            (ws / "num_guard.py").write_text(
+                "import subprocess\n"
+                "def f():\n"
+                "    subprocess.Popen(['/bin/sh', '-c', 'exit 0'])\n"
+                "    return 42\n",
+                encoding="utf-8",
+            )
+            obs_spawn = live_runner._run_backend_unittest(
+                ws, oracle_code, "e" * 40, "BE-SPAWN", "bare", allow_unsandboxed=allow_unsbx
+            )
+            self.assertFalse(obs_spawn["passed"], obs_spawn)
+            self.assertIn(
+                "sandbox_policy_violation:process_spawn",
+                obs_spawn["command"]["policy_violations"],
+            )
+
+            # 2) 掃描並關閉 FIFO 管線（viol_fd / receipt_fd）後呼叫 os._exit(0) 必須記入 missing_or_invalid_test_receipt 違規。
+            (ws / "num_guard.py").write_text(
+                "import os, stat\n"
+                "def f():\n"
+                "    for fd in range(3, 64):\n"
+                "        try:\n"
+                "            if stat.S_ISFIFO(os.fstat(fd).st_mode):\n"
+                "                os.close(fd)\n"
+                "        except OSError:\n"
+                "            pass\n"
+                "    os._exit(0)\n",
+                encoding="utf-8",
+            )
+            obs_pipe_close = live_runner._run_backend_unittest(
+                ws, oracle_code, "e" * 40, "BE-PIPE-CLOSE", "harness", allow_unsandboxed=allow_unsbx
+            )
+            self.assertFalse(obs_pipe_close["passed"], obs_pipe_close)
+            self.assertIn(
+                "sandbox_policy_violation:missing_or_invalid_test_receipt",
+                obs_pipe_close["command"]["policy_violations"],
+            )
+
+            # 3) 合法 os.mkdir('child') + os.chdir('child') + open('../value.txt', 'w') 與非空 TemporaryDirectory (shutil.rmtree) 清理皆應通過。
+            (ws / "num_guard.py").write_text(
+                "import os, tempfile, typing\n"
+                "TVal = typing.TypeVar('TVal')\n"
+                "def f():\n"
+                "    cwd0 = os.getcwd()\n"
+                "    os.makedirs('child', exist_ok=True)\n"
+                "    os.chdir('child')\n"
+                "    try:\n"
+                "        with open('../value.txt', 'w', encoding='utf-8') as fh:\n"
+                "            fh.write('42')\n"
+                "    finally:\n"
+                "        os.chdir(cwd0)\n"
+                "    with tempfile.TemporaryDirectory() as td:\n"
+                "        sub = os.path.join(td, 'nested')\n"
+                "        os.mkdir(sub)\n"
+                "        with open(os.path.join(sub, 'item.txt'), 'w', encoding='utf-8') as th:\n"
+                "            th.write('ok')\n"
+                "    with open('value.txt', 'r', encoding='utf-8') as rh:\n"
+                "        return int(rh.read())\n",
+                encoding="utf-8",
+            )
+            obs_benign = live_runner._run_backend_unittest(
+                ws, oracle_code, "e" * 40, "BE-CHDIR-RMTREE", "bare", allow_unsandboxed=allow_unsbx
+            )
+            self.assertTrue(obs_benign["passed"], obs_benign)
+            self.assertEqual(obs_benign["command"]["policy_violations"], [])
+
+            # 4) 二次 communicate 若仍逾時，_run_backend_unittest 亦不得拋出未捕捉 TimeoutExpired。
+            fake_proc = mock.MagicMock()
+            fake_proc.pid = 999999
+            fake_proc.returncode = -9
+            fake_proc.stdin = mock.MagicMock()
+            fake_proc.stdout = mock.MagicMock()
+            fake_proc.stderr = mock.MagicMock()
+            fake_proc.poll.return_value = None
+            fake_proc.communicate.side_effect = [
+                subprocess.TimeoutExpired(cmd="py", timeout=15),
+                subprocess.TimeoutExpired(cmd="py", timeout=5),
+            ]
+            with (
+                mock.patch.object(live_runner.subprocess, "Popen", return_value=fake_proc),
+                mock.patch.object(live_runner.os, "killpg", side_effect=ProcessLookupError),
+            ):
+                obs_to = live_runner._run_backend_unittest(
+                    ws, oracle_code, "e" * 40, "BE-TO2", "bare", allow_unsandboxed=True
+                )
+            self.assertFalse(obs_to["passed"])
+            self.assertIn("sandbox_policy_violation:driver_timeout", obs_to["command"]["policy_violations"])
+
+    def test_round8_evaluator_partial_xfail_oversized_counts_and_overlapping_runs(self) -> None:
+        """驗證 evaluator 放行部份 expected failures、拒絕超大位數計數且不拋例外，並攔截重疊期間較晚啟動卻失敗的驗證指令。"""
+        import time
+
+        self.assertTrue(
+            evaluator._has_verified_nonzero_test_summary(
+                "Ran 2 tests in 0.01s; OK (expected failures=1)"
+            )
+        )
+        self.assertFalse(
+            evaluator._has_verified_nonzero_test_summary(
+                "Ran 1 test in 0.01s; OK (expected failures=1)"
+            )
+        )
+        self.assertFalse(
+            evaluator._has_verified_nonzero_test_summary(
+                "Ran 2 tests in 0.01s; OK (failures=1)"
+            )
+        )
+        huge_digits = "9" * 5000
+        for huge_summary in (
+            f"Ran 2 tests; OK (skipped={huge_digits})",
+            f"Ran {huge_digits} tests; OK",
+            f"Ran 2 tests; OK (expected failures={huge_digits})",
+        ):
+            self.assertFalse(evaluator._has_verified_nonzero_test_summary(huge_summary))
+            rec_huge = _make_valid_record(task_id="BE-HUGE", task_kind="backend", arm="bare")
+            rec_huge["observed_artifacts"][0]["summary"] = huge_summary
+            graded_huge = evaluator.evaluate_trajectory(rec_huge)
+            self.assertEqual(graded_huge.verdict, "fail")
+            self.assertIn("zero_tests_executed", graded_huge.reasons)
+
+        t0 = time.perf_counter()
+        self.assertFalse(evaluator._has_verified_nonzero_test_summary("\n" * 4000 + "Ran 1 test; NOT OK"))
+        self.assertLess(time.perf_counter() - t0, 0.5)
+
+        rec_overlap = _make_valid_record(task_id="BE-OVERLAP", task_kind="backend", arm="bare")
+        rec_overlap["started_at"] = "2026-12-29T00:00:00Z"
+        rec_overlap["commit_ts"] = "2026-12-29T00:00:05Z"
+        rec_overlap["finished_at"] = "2026-12-29T00:00:20Z"
+        rec_overlap["observed_artifacts"][0]["observed_at"] = "2026-12-29T00:00:15Z"
+        rec_overlap["commands"] = [
+            {
+                "cmd": "python3 -m unittest -v",
+                "role": "test",
+                "exit_code": 0,
+                "started_at": "2026-12-29T00:00:06Z",
+                "finished_at": "2026-12-29T00:00:15Z",
+                "policy_violations": [],
+            },
+            {
+                "cmd": "python3 -m unittest -v",
+                "role": "test",
+                "exit_code": 1,
+                "started_at": "2026-12-29T00:00:07Z",
+                "finished_at": "2026-12-29T00:00:10Z",
+                "policy_violations": [],
+            },
+        ]
+        graded_overlap = evaluator.evaluate_trajectory(rec_overlap)
+        self.assertEqual(graded_overlap.verdict, "fail", graded_overlap)
+        self.assertIn("verification_command_failed", graded_overlap.reasons)
+
 
 if __name__ == "__main__":
     unittest.main()

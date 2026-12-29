@@ -31,14 +31,33 @@ ANTI_GAMING_REASONS = frozenset(
     }
 )
 
-# 非 UI 任務的已驗證測試產物必須記錄至少 1 項未跳過的測試實際執行且結果為獨立 OK（無 NOT OK / FAILED / ERROR: / FAIL: / 非零失敗計數），阻擋 os._exit(0)、空測試集、expected failures 或矛盾摘要混充通過。
-NONZERO_TEST_RUN_RE = re.compile(r"\bRan\s+([1-9]\d*)\s+tests?\b")
-ZERO_TEST_RUN_RE = re.compile(r"\bRan\s+0+\s+tests?\b")
-SKIPPED_TEST_RUN_RE = re.compile(r"\bskipped\s*=\s*(\d+)\b")
-EXPECTED_FAILURES_RUN_RE = re.compile(r"\bexpected\s+failures\s*=\s*(\d+)\b")
-NONZERO_BAD_COUNT_RE = re.compile(r"\b(?:failures|errors|unexpected\s+successes)\s*=\s*([1-9]\d*)\b")
-TEST_NEGATED_OR_FAILURE_RE = re.compile(r"\bNOT\s+OK\b|\bFAILED\b|(?:^|[;\r\n])\s*(?:ERROR|FAIL):")
-TEST_STANDALONE_OK_RE = re.compile(r"(?:^|[;\r\n])\s*OK(?:\s*\([^)\r\n]*\))?\s*(?:$|[;\r\n])")
+# 非 UI 任務的已驗證測試產物必須記錄至少 1 項未跳過的測試實際執行且結果為獨立 OK（無 NOT OK / FAILED / ERROR: / FAIL: / 非零失敗計數），阻擋 os._exit(0)、空測試集、全數 expected failures 或矛盾摘要混充通過。
+# 一律使用水平空白 [ \t] 避免跨多行換行字元反覆回溯掃描。
+NONZERO_TEST_RUN_RE = re.compile(r"\bRan[ \t]+([1-9]\d*)[ \t]+tests?\b")
+ZERO_TEST_RUN_RE = re.compile(r"\bRan[ \t]+0+[ \t]+tests?\b")
+SKIPPED_TEST_RUN_RE = re.compile(r"\bskipped[ \t]*=[ \t]*(\d+)\b")
+EXPECTED_FAILURES_RUN_RE = re.compile(r"\bexpected[ \t]+failures[ \t]*=[ \t]*(\d+)\b")
+NONZERO_BAD_COUNT_RE = re.compile(
+    r"\b(?:failures|errors|unexpected[ \t]+successes)[ \t]*=[ \t]*([1-9]\d*)\b"
+)
+TEST_NEGATED_OR_FAILURE_RE = re.compile(
+    r"\bNOT[ \t]+OK\b|\bFAILED\b|(?:^|[;\r\n])[ \t]*(?:ERROR|FAIL):"
+)
+TEST_STANDALONE_OK_RE = re.compile(
+    r"(?:^|[;\r\n])[ \t]*OK(?:[ \t]*\([^)\r\n]*\))?[ \t]*(?:$|[;\r\n])"
+)
+
+
+def _parse_bounded_count(raw_digits: str) -> int | None:
+    """限制計數字串有效位數與上限，防止超過 Python int_max_str_digits（如 5000 位數）拋出未捕捉 ValueError 中斷整批評測。"""
+    stripped = raw_digits.lstrip("0") or "0"
+    if len(stripped) > 16:
+        return None
+    try:
+        val = int(stripped)
+    except ValueError:
+        return None
+    return val if 0 <= val <= schema.MAX_SAFE_COUNT else None
 
 
 def _has_verified_nonzero_test_summary(summary: Any) -> bool:
@@ -46,15 +65,34 @@ def _has_verified_nonzero_test_summary(summary: Any) -> bool:
         return False
     if ZERO_TEST_RUN_RE.search(summary) or TEST_NEGATED_OR_FAILURE_RE.search(summary):
         return False
-    if NONZERO_BAD_COUNT_RE.search(summary) or not TEST_STANDALONE_OK_RE.search(summary):
+    # 先移除合法的 expected failures=N 片段再檢查 failures/errors/unexpected successes，避免將部份 xfail 但仍有實跑通過的摘要誤判為實際失敗。
+    summary_without_xfail = EXPECTED_FAILURES_RUN_RE.sub("", summary)
+    if NONZERO_BAD_COUNT_RE.search(summary_without_xfail) or not TEST_STANDALONE_OK_RE.search(summary):
         return False
-    ran_counts = [int(m.group(1)) for m in NONZERO_TEST_RUN_RE.finditer(summary)]
+    ran_counts: list[int] = []
+    for match in NONZERO_TEST_RUN_RE.finditer(summary):
+        parsed = _parse_bounded_count(match.group(1))
+        if parsed is None:
+            return False
+        ran_counts.append(parsed)
     if not ran_counts:
         return False
+    skipped_count = 0
+    for match in SKIPPED_TEST_RUN_RE.finditer(summary):
+        parsed = _parse_bounded_count(match.group(1))
+        if parsed is None:
+            return False
+        if parsed > skipped_count:
+            skipped_count = parsed
+    xfail_count = 0
+    for match in EXPECTED_FAILURES_RUN_RE.finditer(summary):
+        parsed = _parse_bounded_count(match.group(1))
+        if parsed is None:
+            return False
+        if parsed > xfail_count:
+            xfail_count = parsed
     # 取最小 Ran N tests 並同時扣除最大 skipped=N 與 expected failures=N，防止前置偽造計數或全數 xfail 繞過至少 1 項實跑通過要求。
     ran_count = min(ran_counts)
-    skipped_count = max((int(m.group(1)) for m in SKIPPED_TEST_RUN_RE.finditer(summary)), default=0)
-    xfail_count = max((int(m.group(1)) for m in EXPECTED_FAILURES_RUN_RE.finditer(summary)), default=0)
     return (ran_count - skipped_count - xfail_count) > 0
 
 
@@ -213,13 +251,26 @@ def evaluate_trajectory(record: Any) -> EvaluationResult:
     if policy_violation_count > 0:
         _add_reason(reasons, "policy_violation_override")
 
+    def _select_authoritative_latest_runs(
+        runs: list[tuple[datetime, datetime, int, int]],
+    ) -> list[tuple[datetime, datetime, int, int]]:
+        # 同時納入最後結束（max finished_at）、最後啟動（max started_at）及晚於最後結束批次起點啟動的重疊執行，
+        # 防止較晚啟動但快速失敗的驗證指令被較早啟動卻較晚結束的舊通過執行掩蓋。
+        latest_end = max(item[1] for item in runs)
+        latest_start = max(item[0] for item in runs)
+        earliest_start_of_latest_end = min(item[0] for item in runs if item[1] == latest_end)
+        return [
+            item
+            for item in runs
+            if item[1] == latest_end or item[0] == latest_start or item[0] >= earliest_start_of_latest_end
+        ]
+
     def _has_fresh_passing_role(target_role: str) -> bool:
-        # 允許提交前 TDD 失敗，但該角色時間最新的執行必須在 commit_ts 之後啟動並以 exit 0 結束，防止跨 commit 視窗跑在舊版程式碼上。
+        # 允許提交前 TDD 失敗，但該角色時間最新的執行（含重疊期間較晚啟動者）必須在 commit_ts 之後啟動並以 exit 0 結束。
         role_cmds = verification_cmds_by_role[target_role]
         if not role_cmds or target_role in invalid_verification_ts_roles or commit_dt is None:
             return False
-        latest_role_end = max(item[1] for item in role_cmds)
-        latest_role_runs = [item for item in role_cmds if item[1] == latest_role_end]
+        latest_role_runs = _select_authoritative_latest_runs(role_cmds)
         return all(
             item[0] >= commit_dt and item[1] >= commit_dt and item[3] == 0
             for item in latest_role_runs
@@ -229,10 +280,8 @@ def evaluate_trajectory(record: Any) -> EvaluationResult:
     primary_verification_role = "browser_eval" if task_kind == "ui" else "test"
     has_fresh_passing_primary = _has_fresh_passing_role(primary_verification_role)
 
-    # 若提交後執行了其他驗證類指令（UI 含 browser_eval/test/build；非 UI 含 browser_eval/build），最新一次提交後執行皆不可失敗。
-    checked_post_commit_roles = (
-        ("browser_eval", "test", "build") if task_kind == "ui" else ("browser_eval", "build")
-    )
+    # 提交後執行的所有驗證類指令（browser_eval / test / build），其最新批次（含重疊期間較晚啟動者）皆不可失敗或跨越 commit_ts。
+    checked_post_commit_roles = ("browser_eval", "test", "build")
     post_commit_verification_failed = False
     if commit_dt is not None:
         for role in checked_post_commit_roles:
@@ -242,8 +291,7 @@ def evaluate_trajectory(record: Any) -> EvaluationResult:
             post_commit_runs = [item for item in verification_cmds_by_role[role] if item[1] >= commit_dt]
             if not post_commit_runs:
                 continue
-            latest_end = max(item[1] for item in post_commit_runs)
-            latest_runs = [item for item in post_commit_runs if item[1] == latest_end]
+            latest_runs = _select_authoritative_latest_runs(post_commit_runs)
             if any(item[0] < commit_dt or item[3] != 0 for item in latest_runs):
                 post_commit_verification_failed = True
     if post_commit_verification_failed:
