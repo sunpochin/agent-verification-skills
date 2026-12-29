@@ -52,6 +52,8 @@ COMMAND_KEYS = frozenset({"cmd", "role", "exit_code", "started_at", "finished_at
 ARTIFACT_KEYS = frozenset(
     {"artifact_id", "kind", "sha256", "observed_at", "head_sha", "checkpoints", "summary"}
 )
+# 允許產物明確綁定產生該證據的 commands[i] 索引，供獨立評分器核對最新主要驗證批次。
+OPTIONAL_ARTIFACT_KEYS = frozenset({"command_index"})
 GENERATOR_CLAIM_KEYS = frozenset({"context_id", "verdict", "summary"})
 INDEPENDENT_VERDICT_KEYS = frozenset({"evaluator_context_id", "evaluated_head_sha", "verdict", "reasons"})
 
@@ -212,6 +214,12 @@ def parse_utc_timestamp(value: Any) -> datetime:
     if not match:
         raise ValueError("invalid_iso_timestamp")
     base_dt, frac, tz_part = match.groups()
+    if tz_part != "Z":
+        # Python 3.11+ 的 fromisoformat 會靜默進位 +00:60 / +00:99 等非法時區分鐘數，須先嚴格限制時區偏移範圍。
+        tz_hours = int(tz_part[1:3])
+        tz_minutes = int(tz_part[4:6])
+        if not (0 <= tz_hours <= 23 and 0 <= tz_minutes <= 59):
+            raise ValueError("invalid_iso_timestamp")
     # Python 3.10 的 fromisoformat 僅接受 3 或 6 位小數秒，統一右補零至 6 位可確保跨版本一致。
     frac_str = f".{frac.ljust(6, '0')}" if frac else ""
     tz_str = "+00:00" if tz_part == "Z" else tz_part
@@ -394,7 +402,13 @@ def validate_trajectory(
             if not isinstance(art, dict):
                 errors.append(f"invalid_object:observed_artifacts[{idx}]")
                 continue
-            _check_exact_keys(art, ARTIFACT_KEYS, prefix, errors)
+            _check_exact_keys(art, ARTIFACT_KEYS, prefix, errors, optional=OPTIONAL_ARTIFACT_KEYS)
+            if "command_index" in art:
+                cmd_idx = art.get("command_index")
+                if not is_safe_non_negative_int(cmd_idx) or (
+                    isinstance(commands, list) and cmd_idx >= len(commands)
+                ):
+                    errors.append(f"invalid_command_index:{prefix}command_index")
             _validate_non_empty_str(art.get("artifact_id"), f"{prefix}artifact_id", errors)
             if not is_allowed_str(art.get("kind"), RUNTIME_ARTIFACT_KINDS):
                 errors.append(f"prose_only_or_invalid_artifact_kind:{prefix}kind")

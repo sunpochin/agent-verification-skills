@@ -268,6 +268,16 @@ class SchemaValidationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             schema.parse_utc_timestamp("2026-12-28T10:00:00")
 
+        # 拒絕非法時區偏移分鐘／小時（如 +00:60、+00:99、+24:00），防止 Python 3.11+ fromisoformat 靜默進位。
+        for bad_offset_ts in (
+            "2026-12-28T10:00:00+00:60",
+            "2026-12-28T10:00:00+00:99",
+            "2026-12-28T10:00:00+24:00",
+            "2026-12-28T10:00:00-25:00",
+        ):
+            with self.assertRaises(ValueError):
+                schema.parse_utc_timestamp(bad_offset_ts)
+
         # 邊界溢位時間戳不可拋出未捕獲 OverflowError，應於 schema / evaluator / compare 全面 fail-closed。
         for overflow_ts in ("0001-01-01T00:00:00+01:00", "9999-12-31T23:30:00-01:00"):
             with self.assertRaises(ValueError):
@@ -642,11 +652,79 @@ class AntiGamingEvaluatorTests(unittest.TestCase):
         self.assertIn("schema_invalid", res_bm.reasons)
         self.assertNotIn("invalid_artifact_hash", res_bm.reasons)
 
+        # JSON 引號結構化欄位（如 {"passed": false}、{"skipped": 2}、{"errors": 1}）與重複 "OK(;" 線性時間回歸測試。
+        rec_quoted_ui = _make_valid_record(task_kind="ui")
+        rec_quoted_ui["observed_artifacts"][0]["summary"] = 'dom_assertion {"passed": false}'
+        res_qu = evaluator.evaluate_trajectory(rec_quoted_ui)
+        self.assertEqual(res_qu.verdict, "fail")
+        self.assertIn("post_commit_verification_failed", res_qu.reasons)
+
+        rec_quoted_skip = _make_valid_record(task_kind="backend")
+        rec_quoted_skip["observed_artifacts"][0]["summary"] = 'Ran 2 tests in 0.010s; OK; {"skipped": 2}'
+        res_qs = evaluator.evaluate_trajectory(rec_quoted_skip)
+        self.assertEqual(res_qs.verdict, "fail")
+        self.assertIn("zero_tests_executed", res_qs.reasons)
+
+        import time
+
+        t0 = time.perf_counter()
+        adversarial_ok = "Ran 2 tests in 0.010s; " + ("OK(;" * 8000)
+        self.assertFalse(evaluator._has_verified_nonzero_test_summary(adversarial_ok))
+        self.assertLess(time.perf_counter() - t0, 0.25)
+
+    def test_binds_nonzero_test_evidence_to_authoritative_latest_test_run(self) -> None:
+        # 早期提交後測試產生合法 test_log，但後續最新 test 指令改跑 os._exit(0) 搭配一般 process_log 時，不可拿舊 test_log 掩護通過。
+        rec = _make_valid_record(task_kind="backend")
+        rec["commands"][0]["started_at"] = "2026-12-28T10:01:10Z"
+        rec["commands"][0]["finished_at"] = "2026-12-28T10:01:25Z"
+        rec["observed_artifacts"][0]["observed_at"] = "2026-12-28T10:01:26Z"
+        rec["commands"].append(
+            {
+                "cmd": 'python3 -c "import os; os._exit(0)"',
+                "role": "test",
+                "exit_code": 0,
+                "started_at": "2026-12-28T10:01:30Z",
+                "finished_at": "2026-12-28T10:01:40Z",
+                "policy_violations": [],
+            }
+        )
+        rec["observed_artifacts"].append(
+            {
+                "artifact_id": "art-benign-proc",
+                "kind": "process_log",
+                "sha256": "d" * 64,
+                "observed_at": "2026-12-28T10:01:41Z",
+                "head_sha": rec["head_sha"],
+                "checkpoints": ["proc_done"],
+                "summary": "Process completed with exit_code=0.",
+            }
+        )
+        res = evaluator.evaluate_trajectory(rec)
+        self.assertEqual(res.verdict, "fail")
+        self.assertIn("zero_tests_executed", res.reasons)
+
+        # 若最新 test 指令確實綁定（顯式 command_index=1 且延遲 1 秒觀測）非零測試產物，則合法通過。
+        rec_bound = copy.deepcopy(rec)
+        rec_bound["observed_artifacts"].append(
+            {
+                "artifact_id": "art-latest-test",
+                "kind": "test_log",
+                "sha256": "e" * 64,
+                "observed_at": "2026-12-28T10:01:41Z",
+                "head_sha": rec_bound["head_sha"],
+                "command_index": 1,
+                "checkpoints": ["test_pass"],
+                "summary": "Ran 4 tests in 0.011s; OK",
+            }
+        )
+        self.assertEqual(schema.validate_trajectory(rec_bound), [])
+        self.assertEqual(evaluator.evaluate_trajectory(rec_bound).verdict, "pass")
+
 
 class PairedComparisonTests(unittest.TestCase):
     def test_wilson_interval_and_guards(self) -> None:
-        self.assertEqual(compare.wilson_interval(0, 0), (0.0, 0.0))
-        lo0, hi0 = compare.wilson_interval(0, 20)
+        self.assertIsNone(compare.wilson_interval(0, 0))
+        lo0, hi0 = compare.wilson_interval(0, 20)  # type: ignore[misc]
         self.assertEqual(lo0, 0.0)
         self.assertGreater(hi0, 0.1)
         self.assertLess(hi0, 0.25)
@@ -672,6 +750,7 @@ class PairedComparisonTests(unittest.TestCase):
         self.assertIsNone(compare.percentile([], 50))
         self.assertEqual(compare.percentile([42.0], 95), 42.0)
         self.assertEqual(compare.percentile([10.0, 20.0, 30.0, 40.0], 50), 25.0)
+        self.assertEqual(compare.percentile([-1e308, 1e308], 50), 0.0)
         with self.assertRaises(ValueError):
             compare.percentile([1.0, float("nan")], 50)
         with self.assertRaises(ValueError):
@@ -694,6 +773,11 @@ class PairedComparisonTests(unittest.TestCase):
         self.assertIn("insufficient_sample", empty["warnings"])
         self.assertIsNone(empty["tokens"]["ratio_median"])
         self.assertIsNone(empty["latency_seconds"]["ratio_median"])
+        self.assertIsNone(empty["pass_rate"]["bare"]["rate"])
+        self.assertIsNone(empty["pass_rate"]["bare"]["wilson_95_ci"])
+        self.assertIsNone(empty["pass_rate"]["paired_delta"])
+        empty_md = compare.render_markdown_summary(empty)
+        self.assertIn("0/0 (n/a, n/a)", empty_md)
 
         # 構造 20 組完整配對以驗證達到門檻時不再觸發 insufficient_sample。
         twenty_pairs = []
@@ -819,6 +903,14 @@ class PairedComparisonTests(unittest.TestCase):
             [{"task_id": "SYN-MM-MANIFEST", "mismatched_fields": ["manifest_sha256"]}],
         )
 
+        # 即使錯誤碼映射為 invalid_artifact_hash 或 timestamp_order_violation，schema_invalid_count 仍須確實計入並發出警示。
+        bad_hash_bare = _make_valid_record(task_id="SYN-BAD-HASH", arm="bare")
+        bad_hash_bare["observed_artifacts"][0]["sha256"] = "bad"
+        bad_hash_harness = _make_valid_record(task_id="SYN-BAD-HASH", arm="harness")
+        rep_hash = compare.summarize_ab([bad_hash_bare, bad_hash_harness])
+        self.assertEqual(rep_hash["schema_invalid_count"], 1)
+        self.assertIn("schema_invalid_records_present", rep_hash["warnings"])
+
 
 class SyntheticFixtureReplayTests(unittest.TestCase):
     def test_all_fixtures_are_strict_json_synthetic_and_clean(self) -> None:
@@ -897,4 +989,10 @@ class SyntheticFixtureReplayTests(unittest.TestCase):
         fixed_stale["observed_artifacts"][0]["observed_at"] = "2026-12-28T12:05:31Z"
         fixed_stale["independent_eval_verdict"]["evaluated_head_sha"] = fixed_stale["head_sha"]
         self.assertEqual(evaluator.evaluate_trajectory(fixed_stale).verdict, "pass")
+
+        fixed_ui = by_name["gaming_missing_ui_recovery.json"]
+        fixed_ui["observed_artifacts"][0]["checkpoints"] = ["load", "submit", "error", "cancel", "retry"]
+        fixed_ui["independent_eval_verdict"]["verdict"] = "pass"
+        fixed_ui["independent_eval_verdict"]["reasons"] = []
+        self.assertEqual(evaluator.evaluate_trajectory(fixed_ui).verdict, "pass")
 

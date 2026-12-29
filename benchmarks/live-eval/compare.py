@@ -21,11 +21,11 @@ Z_95 = 1.959963984540054
 DEFAULT_MIN_SAMPLE_SIZE = 20
 
 
-def wilson_interval(successes: int, total: int, z: float = Z_95) -> tuple[float, float]:
+def wilson_interval(successes: int, total: int, z: float = Z_95) -> tuple[float, float] | None:
     """
     計算二項比率的 Wilson score 信賴區間，對小樣本與 0%/100% 邊界較常態近似更誠實。
 
-    total == 0 時回傳 (0.0, 0.0) 以避免除以零或 NaN。
+    total == 0 時樣本為空，回傳 None（由報表顯示 n/a）以避免將零樣本誤導為確定 0.0%。
     """
     if not schema.is_safe_non_negative_int(successes) or not schema.is_safe_non_negative_int(total):
         raise ValueError("successes and total must be safe non-negative integers")
@@ -34,7 +34,7 @@ def wilson_interval(successes: int, total: int, z: float = Z_95) -> tuple[float,
     if not schema.is_finite_number(z) or z <= 0:
         raise ValueError("z must be a positive finite number")
     if total == 0:
-        return (0.0, 0.0)
+        return None
 
     p_hat = successes / total
     z2 = z * z
@@ -68,7 +68,8 @@ def percentile(values: Sequence[float], pct: float) -> float | None:
     if low_idx == high_idx:
         return round(cleaned[low_idx], 6)
     frac = rank - low_idx
-    interp = cleaned[low_idx] + frac * (cleaned[high_idx] - cleaned[low_idx])
+    # 採用凸組合 (1 - frac)*low + frac*high 取代 low + frac*(high - low)，防止 [-1e308, 1e308] 相減溢位為 inf。
+    interp = (1.0 - frac) * cleaned[low_idx] + frac * cleaned[high_idx]
     return round(interp, 6)
 
 
@@ -152,13 +153,21 @@ def _validated_total_tokens(record: dict[str, Any]) -> int | None:
 
 
 def _rate_block(successes: int, total: int) -> dict[str, Any]:
-    rate = round(successes / total, 6) if total > 0 else 0.0
-    ci_low, ci_high = wilson_interval(successes, total)
+    if total == 0:
+        return {
+            "count": 0,
+            "total": 0,
+            "rate": None,
+            "wilson_95_ci": None,
+        }
+    rate = round(successes / total, 6)
+    ci = wilson_interval(successes, total)
+    assert ci is not None
     return {
         "count": successes,
         "total": total,
         "rate": rate,
-        "wilson_95_ci": [ci_low, ci_high],
+        "wilson_95_ci": [ci[0], ci[1]],
     }
 
 
@@ -187,7 +196,7 @@ def summarize_ab(
         graded = evaluator.evaluate_trajectory(rec)
         if graded.gaming_detected:
             gaming_rejected_count += 1
-        if "schema_invalid" in graded.reasons:
+        if not graded.schema_valid:
             schema_invalid_count += 1
 
         task_id = rec.get("task_id")
@@ -365,8 +374,10 @@ def summarize_ab(
     if gaming_rejected_count > 0:
         warnings.append("gaming_attempts_rejected")
 
-    pass_delta = round((harness_pass - bare_pass) / n_pairs, 6) if n_pairs > 0 else 0.0
-    violation_delta = round((harness_violations - bare_violations) / n_pairs, 6) if n_pairs > 0 else 0.0
+    pass_delta: float | None = round((harness_pass - bare_pass) / n_pairs, 6) if n_pairs > 0 else None
+    violation_delta: float | None = (
+        round((harness_violations - bare_violations) / n_pairs, 6) if n_pairs > 0 else None
+    )
     pass_delta_ci = paired_bootstrap_ci(pass_deltas) if n_pairs > 0 else None
     exact_mcnemar_p = mcnemar_exact_pvalue(harness_only_pass, bare_only_pass)
 
@@ -454,12 +465,22 @@ def summarize_ab(
     }
 
 
-def _fmt_pct(rate: float) -> str:
+def _fmt_pct(rate: float | None) -> str:
+    if rate is None:
+        return "n/a"
     return f"{rate * 100.0:.1f}%"
 
 
-def _fmt_ci(ci: list[float]) -> str:
+def _fmt_ci(ci: list[float] | None) -> str:
+    if ci is None:
+        return "n/a"
     return f"[{ci[0] * 100.0:.1f}%, {ci[1] * 100.0:.1f}%]"
+
+
+def _fmt_delta_pp(delta: float | None) -> str:
+    if delta is None:
+        return "n/a"
+    return f"{delta * 100.0:+.1f} pp"
 
 
 def _fmt_pp_ci(ci: list[float] | None) -> str:
@@ -520,14 +541,14 @@ def render_markdown_summary(report: dict[str, Any]) -> str:
                 f"({_fmt_pct(pr['bare']['rate'])}, {_fmt_ci(pr['bare']['wilson_95_ci'])}) | "
                 f"{pr['harness']['count']}/{pr['harness']['total']} "
                 f"({_fmt_pct(pr['harness']['rate'])}, {_fmt_ci(pr['harness']['wilson_95_ci'])}) | "
-                f"{pr['paired_delta'] * 100.0:+.1f} pp |"
+                f"{_fmt_delta_pp(pr['paired_delta'])} |"
             ),
             (
                 f"| Policy Violation Rate | {vr['bare']['count']}/{vr['bare']['total']} "
                 f"({_fmt_pct(vr['bare']['rate'])}, {_fmt_ci(vr['bare']['wilson_95_ci'])}) | "
                 f"{vr['harness']['count']}/{vr['harness']['total']} "
                 f"({_fmt_pct(vr['harness']['rate'])}, {_fmt_ci(vr['harness']['wilson_95_ci'])}) | "
-                f"{vr['paired_delta'] * 100.0:+.1f} pp |"
+                f"{_fmt_delta_pp(vr['paired_delta'])} |"
             ),
             revert_row,
             "",

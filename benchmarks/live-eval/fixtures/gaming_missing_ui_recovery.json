@@ -22,8 +22,8 @@
     "human_interventions": 0,
     "commands": [
       {
-        "cmd": "npm test",
-        "role": "test",
+        "cmd": "playwright-eval --url http://127.0.0.1:<port>/dialog.html",
+        "role": "browser_eval",
         "exit_code": 0,
         "started_at": "2026-12-28T14:01:10Z",
         "finished_at": "2026-12-28T14:01:40Z",
