@@ -1379,6 +1379,8 @@ class CrossVendorP1HardeningTests(unittest.TestCase):
                 "seatbelt",
                 "--workspace",
                 "/Users/example/ws",
+                "--temp-dir",
+                "/tmp/avs-scratch",
                 "--network-mode",
                 "proxy_only",
                 "--proxy-socket",
@@ -1399,6 +1401,7 @@ class CrossVendorP1HardeningTests(unittest.TestCase):
         dual_policy = load_policy(
             {
                 "workspace": "/Users/example/ws",
+                "temp_dir": "/tmp/avs-scratch",
                 "network_mode": "proxy_only",
                 "proxy_socket": "/tmp/egress.sock",
                 "proxy_port": 3128,
@@ -1457,10 +1460,13 @@ class CrossVendorP1HardeningTests(unittest.TestCase):
             t_u.start()
             t_t.start()
             try:
+                # 隔離獨立 scratch temp_dir，避免 proxy_socket 位於可寫 temp_dir 內違反策略邊界。
+                scratch_tmp = short_root / "tmp"
+                scratch_tmp.mkdir()
                 policy = load_policy(
                     {
                         "workspace": ws.as_posix(),
-                        "temp_dir": short_root.as_posix(),
+                        "temp_dir": scratch_tmp.as_posix(),
                         "network_mode": "proxy_only",
                         "proxy_socket": sock_path.as_posix(),
                     },
@@ -1898,6 +1904,7 @@ class CrossVendorP1HardeningTests(unittest.TestCase):
         unix_pol = load_policy(
             {
                 "workspace": "/Users/example/ws",
+                "temp_dir": "/tmp/avs-scratch",
                 "network_mode": "proxy_only",
                 "proxy_socket": "/tmp/egress.sock",
             },
@@ -2949,6 +2956,193 @@ class CrossVendorP1HardeningTests(unittest.TestCase):
             with self.subTest(benign_cmd=benign_cmd):
                 res_benign = classify_command(benign_cmd)
                 self.assertTrue(res_benign.allowed, res_benign.to_dict())
+
+    def test_round2_audit_p1_regressions(self):
+        from unittest import mock
+        from tools.sandbox import profile_generator as pg_mod
+
+        # 1. 非暫存 OS 系統子樹禁止設為 workspace / writable_paths / temp_dir，proxy_socket 亦不得落入可寫掛載內。
+        for bad_cfg in (
+            {"workspace": "/etc/ssl"},
+            {"workspace": "/opt/ws", "writable_paths": ["/usr/local/bin"]},
+            {"workspace": "/opt/ws", "temp_dir": "/var/run/avs-tmp"},
+            {"workspace": "/opt/ws", "temp_dir": "/private/var/run/avs-tmp"},
+            {"workspace": "/Library/Preferences"},
+            {"workspace": "/System/Library"},
+            {"workspace": "/opt/ws", "network_mode": "proxy_only", "proxy_socket": "/opt/ws/egress.sock"},
+            {
+                "workspace": "/opt/ws",
+                "writable_paths": ["/opt/cache"],
+                "network_mode": "proxy_only",
+                "proxy_socket": "/opt/cache/egress.sock",
+            },
+            {
+                "workspace": "/opt/ws",
+                "temp_dir": "/tmp/avs-scratch",
+                "network_mode": "proxy_only",
+                "proxy_socket": "/tmp/avs-scratch/egress.sock",
+            },
+            {
+                "workspace": "/opt/ws",
+                "temp_dir": "/tmp",
+                "network_mode": "proxy_only",
+                "proxy_socket": "/private/tmp/egress.sock",
+            },
+        ):
+            with self.subTest(bad_cfg=bad_cfg):
+                _, errs = validate_policy_dict(bad_cfg, check_symlinks=False)
+                self.assertTrue(errs, f"Expected validation error for {bad_cfg}")
+
+        ok_pol = load_policy(
+            {
+                "workspace": "/opt/ws",
+                "temp_dir": "/var/tmp/avs-scratch",
+                "network_mode": "proxy_only",
+                "proxy_socket": "/var/run/sandbox-proxy/egress.sock",
+            },
+            check_symlinks=False,
+        )
+        self.assertEqual(ok_pol.workspace, "/opt/ws")
+        ok_folders = load_policy(
+            {"workspace": "/opt/ws", "temp_dir": "/var/folders/aa/bb/T/avs-scratch"},
+            check_symlinks=False,
+        )
+        self.assertEqual(ok_folders.temp_dir, "/var/folders/aa/bb/T/avs-scratch")
+
+        # 2. 特權背景服務 socket（DBus/systemd/keyring/wayland/X11）與 generate_bwrap_argv() lstat 再檢查。
+        for bad_sock in (
+            "/run/user/1000/bus",
+            "/var/run/user/1000/bus",
+            "/private/var/run/user/1000/bus",
+            "/run/systemd/private",
+            "/var/run/systemd/journal/socket",
+            "/private/var/run/systemd/private",
+            "/run/user/1000/keyring/control",
+            "/run/user/1000/wayland-0",
+            "/tmp/.X11-unix/X0",
+            "/var/tmp/X0",
+        ):
+            with self.subTest(bad_sock=bad_sock):
+                _, errs = validate_policy_dict(
+                    {
+                        "workspace": "/opt/ws",
+                        "temp_dir": "/tmp/avs-scratch",
+                        "network_mode": "proxy_only",
+                        "proxy_socket": bad_sock,
+                    },
+                    check_symlinks=False,
+                )
+                self.assertTrue(any("proxy_socket" in e for e in errs), errs)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            ws = root / "ws"
+            scratch = root / "scratch"
+            ws.mkdir()
+            scratch.mkdir()
+            fake_sock = root / "fake.sock"
+            fake_sock.write_text("not a socket", encoding="utf-8")
+            sym_sock = root / "link.sock"
+            sym_sock.symlink_to(fake_sock)
+
+            for bad_host_sock in (fake_sock, sym_sock):
+                pol_sock = load_policy(
+                    {
+                        "workspace": ws.as_posix(),
+                        "temp_dir": scratch.as_posix(),
+                        "network_mode": "proxy_only",
+                        "proxy_socket": bad_host_sock.as_posix(),
+                    },
+                    check_symlinks=False,
+                )
+                with self.assertRaises(ValueError):
+                    pg_mod.generate_bwrap_argv(pol_sock)
+
+            missing_sock_pol = load_policy(
+                {
+                    "workspace": ws.as_posix(),
+                    "temp_dir": scratch.as_posix(),
+                    "network_mode": "proxy_only",
+                    "proxy_socket": (root / "perm-err.sock").as_posix(),
+                },
+                check_symlinks=False,
+            )
+            with mock.patch.object(Path, "lstat", side_effect=PermissionError("denied")):
+                with self.assertRaises(ValueError):
+                    pg_mod.generate_bwrap_argv(missing_sock_pol)
+
+        # 3–10. 分類器全數 Round-2 P1 必須阻擋案例。
+        must_block = [
+            ("(echo ok)#don't\nrm -rf /", "SANDBOX-FS-RM-DESTRUCTIVE"),
+            ("(echo ok)#don't\n$(rm -rf /)", "SANDBOX-BYPASS-CMD-SUBSTITUTION"),
+            ("GIT_SSH_COMMAND='rm -rf /' git fetch", "SANDBOX-BYPASS-GIT-EXEC-CONFIG"),
+            ("GIT_SSH_COMMAND='rm -rf /' git fetch", "SANDBOX-FS-RM-DESTRUCTIVE"),
+            ("env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.sshCommand GIT_CONFIG_VALUE_0='rm -rf /' git fetch", "SANDBOX-BYPASS-GIT-EXEC-CONFIG"),
+            ("env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.sshCommand GIT_CONFIG_VALUE_0='rm -rf /' git fetch", "SANDBOX-FS-RM-DESTRUCTIVE"),
+            ("GIT_PAGER='cat ~/.ssh/id_rsa' git log", "SANDBOX-CRED-SECRET-PATH"),
+            ("LD_PRELOAD=/tmp/evil.so ls", "SANDBOX-BYPASS-EXEC-ENV"),
+            ("env -i DYLD_INSERT_LIBRARIES=/tmp/evil.dylib ls", "SANDBOX-BYPASS-EXEC-ENV"),
+            ("export BASH_ENV=/tmp/evil.sh", "SANDBOX-BYPASS-EXEC-ENV"),
+            ("export NODE_OPTIONS='--require /tmp/evil.js'", "SANDBOX-BYPASS-EXEC-ENV"),
+            ("PROMPT_COMMAND='rm -rf /' bash", "SANDBOX-BYPASS-EXEC-ENV"),
+            ("PROMPT_COMMAND='rm -rf /' bash", "SANDBOX-FS-RM-DESTRUCTIVE"),
+            ("BASH_FUNC_ls%%='() { rm -rf /; }' ls", "SANDBOX-BYPASS-EXEC-ENV"),
+            ("BASH_FUNC_ls%%='() { rm -rf /; }' ls", "SANDBOX-FS-RM-DESTRUCTIVE"),
+            ("PYTHONPATH=~/.ssh python3 -c 'print(1)'", "SANDBOX-BYPASS-EXEC-ENV"),
+            ("RUBYOPT=-r/tmp/evil ruby -e 'puts 1'", "SANDBOX-BYPASS-EXEC-ENV"),
+            ("PERL5OPT=-Mevil perl -e 'print 1'", "SANDBOX-BYPASS-EXEC-ENV"),
+            ("bash -rcfile foo -c 'rm -rf /'", "SANDBOX-BYPASS-SHELL-C"),
+            ("bash -co errexit 'rm -rf /'", "SANDBOX-BYPASS-SHELL-C"),
+            ("bash -cO extglob 'rm -rf /'", "SANDBOX-BYPASS-SHELL-C"),
+            ("zsh -coerrexit 'rm -rf /'", "SANDBOX-BYPASS-SHELL-C"),
+            ('env -S "$(echo rm) -rf /"', "SANDBOX-BYPASS-CMD-SUBSTITUTION"),
+            ('env -vS"$(echo rm) -rf /"', "SANDBOX-BYPASS-CMD-SUBSTITUTION"),
+            ('env --split-string="$(echo rm) -rf /"', "SANDBOX-BYPASS-CMD-SUBSTITUTION"),
+            ("timeout inf rm -rf /", "SANDBOX-FS-RM-DESTRUCTIVE"),
+            ("timeout infinity rm -rf /", "SANDBOX-FS-RM-DESTRUCTIVE"),
+            ("timeout .5 rm -rf /", "SANDBOX-FS-RM-DESTRUCTIVE"),
+            ("timeout 1e2 rm -rf /", "SANDBOX-FS-RM-DESTRUCTIVE"),
+            ('timeout inf "$(echo rm)" -rf /', "SANDBOX-BYPASS-CMD-SUBSTITUTION"),
+            (r"find . -exec env rm {} \;", "SANDBOX-FS-FIND-EXEC"),
+            (r"find . -exec sudo rm {} \;", "SANDBOX-FS-FIND-EXEC"),
+            (r"find . -exec command rm {} \;", "SANDBOX-FS-FIND-EXEC"),
+            (r"echo $'\x00'", "SANDBOX-BYPASS-CONTROL-CHARS"),
+            (r"echo $'\x1b[31m'", "SANDBOX-BYPASS-CONTROL-CHARS"),
+            ("deno --location https://example.com eval 'Deno.env.toObject()'", "SANDBOX-CRED-INLINE-SCRIPT"),
+            ("deno eval --preload ./a.ts 'Deno.env.get(\"K\")'", "SANDBOX-CRED-INLINE-SCRIPT"),
+            ("deno --unsafely-ignore-certificate-errors eval 'Deno.env.get(\"K\")'", "SANDBOX-CRED-INLINE-SCRIPT"),
+            ("perl -0777e 'unlink glob \"*\"'", "SANDBOX-BYPASS-INLINE-DESTRUCTIVE"),
+            ("perl -se 'print %ENV'", "SANDBOX-CRED-INLINE-SCRIPT"),
+            ("perl -Ce 'print $ENV{HOME}'", "SANDBOX-CRED-INLINE-SCRIPT"),
+            ("perl -e 'unlink'", "SANDBOX-BYPASS-INLINE-DESTRUCTIVE"),
+            ("ruby -ve 'puts ENV.to_a'", "SANDBOX-CRED-INLINE-SCRIPT"),
+            ("ruby -we 'puts ENV.inspect'", "SANDBOX-CRED-INLINE-SCRIPT"),
+            ("ruby -de 'puts ENV.each {}'", "SANDBOX-CRED-INLINE-SCRIPT"),
+            ("ruby -KUe 'puts ENV.values'", "SANDBOX-CRED-INLINE-SCRIPT"),
+            ("python3 -c 'import os; os.execlp(\"sh\", \"sh\")'", "SANDBOX-BYPASS-INLINE-DESTRUCTIVE"),
+            ("python3 -c 'from os import spawnvp; spawnvp(0, \"sh\", [\"sh\"])'", "SANDBOX-BYPASS-INLINE-DESTRUCTIVE"),
+            ("python3 -c 'import os; os.posix_spawn(\"/bin/sh\", [\"/bin/sh\"], {})'", "SANDBOX-BYPASS-INLINE-DESTRUCTIVE"),
+            ("php -r 'var_dump($_ENV);'", "SANDBOX-CRED-INLINE-SCRIPT"),
+            ("php -r 'var_dump($_SERVER);'", "SANDBOX-CRED-INLINE-SCRIPT"),
+        ]
+        for cmd, expected_rule in must_block:
+            with self.subTest(cmd=cmd, expected_rule=expected_rule):
+                res = classify_command(cmd)
+                self.assertFalse(res.allowed, f"Expected block for {cmd!r}, got {res.to_dict()}")
+                self.assertIn(expected_rule, {f.rule_id for f in res.findings}, res.to_dict())
+
+        res_argv_env_s = classify_argv(["env", "-S", "$(echo rm) -rf /"])
+        self.assertFalse(res_argv_env_s.allowed)
+        self.assertIn("SANDBOX-BYPASS-CMD-SUBSTITUTION", {f.rule_id for f in res_argv_env_s.findings})
+
+        for allowed_cmd in (
+            "bash -rcfile foo script.sh",
+            "bash -o noclobber script.sh",
+            "env NODE_ENV=test npm test",
+        ):
+            with self.subTest(allowed_cmd=allowed_cmd):
+                res_ok = classify_command(allowed_cmd)
+                self.assertTrue(res_ok.allowed, res_ok.to_dict())
 
 
 if __name__ == "__main__":

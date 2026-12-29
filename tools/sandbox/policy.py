@@ -94,7 +94,28 @@ DEFAULT_SYSTEM_SECRET_PATHS: tuple[str, ...] = (
     "/var/run/dbus/system_bus_socket",
 )
 
-# 禁止透過 proxy_socket 掛載的宿主機特權背景服務 socket（防止容器逃逸、DBus 提權或 SSH/GPG 代理竊用）。
+# 禁止將系統二進位／設定／核心執行態目錄（含子樹）設為可寫工作區、writable_paths 或 temp_dir；
+# 保留 /tmp、/private/tmp、/var/folders、/var/tmp 與 /opt/* 等合法暫存與專案子路徑。
+NON_SCRATCH_SYSTEM_SUBTREES: tuple[str, ...] = (
+    "/bin",
+    "/boot",
+    "/dev",
+    "/etc",
+    "/lib",
+    "/lib64",
+    "/proc",
+    "/run",
+    "/sbin",
+    "/sys",
+    "/System",
+    "/usr",
+    "/Library",
+    "/private/etc",
+    "/private/var/run",
+    "/var/run",
+)
+
+# 禁止透過 proxy_socket 掛載的宿主機特權背景服務 socket（防止容器逃逸、DBus 提權、桌面通訊或 SSH/GPG 代理竊用）。
 PRIVILEGED_SOCKET_RE = re.compile(
     r"(?:^|/)(?:"
     r"docker\.sock"
@@ -109,7 +130,18 @@ PRIVILEGED_SOCKET_RE = re.compile(
     r"|agent\.\d+"
     r"|listeners"
     r"|com\.apple\.security[^/]*"
+    r"|wayland-[a-z0-9._-]+"
+    r"|X\d+"
     r")$",
+    re.IGNORECASE,
+)
+
+# 依完整路徑比對使用者 DBus/keyring、systemd 與 X11 socket 目錄，封堵任意檔名變體。
+_PRIVILEGED_SOCKET_PATH_RE = re.compile(
+    r"(?:^/(?:private/)?(?:var/)?run/user/\d+/(?:bus|keyring)(?:/|$)"
+    r"|^/(?:private/)?(?:var/)?run/systemd(?:/|$)"
+    r"|/\.X11-unix(?:/|$)"
+    r")",
     re.IGNORECASE,
 )
 
@@ -411,9 +443,14 @@ def _is_benign_dotenv_or_ca_path(path: str) -> bool:
     return False
 
 
+def _in_non_scratch_system_subtree(path: str) -> bool:
+    """檢查路徑是否落入非暫存之 OS 系統目錄或其子樹（避免將 /etc/*、/usr/*、/var/run/* 等掛載為可寫根）。"""
+    return any(_is_path_within_or_equal(path, sys_root) for sys_root in NON_SCRATCH_SYSTEM_SUBTREES)
+
+
 def _is_privileged_socket_path(path: str) -> bool:
-    """檢查路徑是否為 docker/containerd/dbus/ssh-agent/gpg-agent 等宿主機特權 socket。"""
-    if PRIVILEGED_SOCKET_RE.search(path):
+    """檢查路徑是否為 docker/containerd/dbus/systemd/keyring/wayland/X11/ssh-agent/gpg-agent 等宿主機特權 socket。"""
+    if PRIVILEGED_SOCKET_RE.search(path) or _PRIVILEGED_SOCKET_PATH_RE.search(path):
         return True
     lower = path.lower()
     return "/dbus/" in lower or "/ssh-" in lower or "/gnupg/" in lower or "/keychain" in lower
@@ -673,6 +710,8 @@ def validate_policy_dict(
 
     if _is_home_or_ancestor(candidate.workspace):
         errors.append("workspace: must not equal or contain home_dir")
+    elif _in_non_scratch_system_subtree(candidate.workspace):
+        errors.append("workspace: must not reside inside OS system subtree")
     elif _overlaps_sandbox_home(candidate.workspace):
         errors.append("workspace: must not collide with or contain /tmp/sandbox-home")
     if _path_overlaps_secret(candidate.workspace, system_and_home_secrets, bidirectional=True) or _path_overlaps_secret(
@@ -682,6 +721,8 @@ def validate_policy_dict(
 
     if _is_home_or_ancestor(candidate.temp_dir):
         errors.append("temp_dir: must not equal or contain home_dir")
+    elif _in_non_scratch_system_subtree(candidate.temp_dir):
+        errors.append("temp_dir: must not reside inside OS system subtree")
     elif _is_path_within_or_equal(candidate.temp_dir, SANDBOX_HOME_DIR):
         errors.append("temp_dir: must not collide with /tmp/sandbox-home")
     elif _same_canonical_path(candidate.temp_dir, candidate.workspace):
@@ -714,6 +755,8 @@ def validate_policy_dict(
             errors.append(f"writable_paths[{idx}]: must be a dedicated subdirectory, not shared /tmp")
         elif _is_home_or_ancestor(p):
             errors.append(f"writable_paths[{idx}]: must not equal or contain home_dir")
+        elif _in_non_scratch_system_subtree(p):
+            errors.append(f"writable_paths[{idx}]: must not reside inside OS system subtree")
         elif _overlaps_sandbox_home(p):
             errors.append(f"writable_paths[{idx}]: must not collide with or contain /tmp/sandbox-home")
         elif _same_canonical_path(p, candidate.temp_dir):
@@ -730,6 +773,11 @@ def validate_policy_dict(
             errors.append("proxy_socket: must not equal or contain home_dir")
         elif _is_path_within_or_equal(candidate.proxy_socket, SANDBOX_HOME_DIR):
             errors.append("proxy_socket: must not collide with /tmp/sandbox-home")
+        elif any(
+            _is_path_within_or_equal(candidate.proxy_socket, wroot)
+            for wroot in (candidate.workspace, candidate.temp_dir, *candidate.writable_paths)
+        ):
+            errors.append("proxy_socket: must not reside inside workspace, writable_paths, or temp_dir")
         elif (
             _is_privileged_socket_path(candidate.proxy_socket)
             or _path_overlaps_secret(candidate.proxy_socket, system_and_home_secrets, bidirectional=True)

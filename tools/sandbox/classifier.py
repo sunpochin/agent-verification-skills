@@ -82,24 +82,27 @@ DELETE_WITHOUT_WHERE_RE = re.compile(
 # 涵蓋解構匯入、鏈式呼叫、Perl 無括號 unlink、Ruby File.delete/FileUtils.rm 與 Python os.system/subprocess。
 # 注意：帶有左括號的比對不可在 '(' 後再接 \b，否則遇到 ' 或 " 引數時會因非詞元邊界而漏檢。
 INLINE_DESTRUCTIVE_RE = re.compile(
-    r"(?:\b(?:shutil\.rmtree|os\.remove|os\.unlink|os\.rmdir|os\.system|os\.popen|fs\.promises\.rm|rimraf|child_process)\b"
+    r"(?:\b(?:shutil\.rmtree|os\.remove|os\.unlink|os\.rmdir|os\.system|os\.popen|os\.exec[lv][pe]*|os\.spawn[lv][pe]*|os\.posix_spawn(?:p)?|fs\.promises\.rm|rimraf|child_process)\b"
     r"|\bsubprocess\.[A-Za-z_][A-Za-z0-9_]*\b"
-    r"|\bfrom\s+os\s+import\s+[^;\n]*\b(?:system|popen|remove|unlink|rmdir)\b"
+    r"|\bfrom\s+os\s+import\s+[^;\n]*\b(?:system|popen|remove|unlink|rmdir|exec[lv][pe]*|spawn[lv][pe]*|posix_spawn(?:p)?)\b"
     r"|\bfrom\s+subprocess\s+import\b"
     r"|\bFile\.(?:delete|unlink)\b"
     r"|\bFileUtils\.(?:rm|rm_r|rm_f|rm_rf|remove|remove_dir|remove_entry|remove_entry_secure|remove_file)\b"
-    r"|\bunlink\s*(?:\(|['\"$@])"
+    r"|\bunlink(?:\s*(?:\(|['\"$@<;*]|(?:glob|for|if|unless)\b)|$)"
     r"|\b(?:system|shell_exec|passthru|proc_open|popen)\s*(?:\(|['\"])"
     r"|\b(?:rmtree|fs\.rm|rmSync|rmdirSync|unlinkSync)\s*\("
     r"|\.\s*(?:unlink|rmSync|rmdirSync|unlinkSync|rmtree)\s*\()"
 )
 INLINE_CREDENTIAL_RE = re.compile(
-    r"(?:\b(?:os\.environb?|os\.getenv|process\.env|Deno\.env|Bun\.env|ENV\.to_h|ENV\.fetch)\b"
+    r"(?:\b(?:os\.environb?|os\.getenv|process\.env|Deno\.env|Bun\.env|ENV\.(?:to_h|fetch|to_a|each|values|assoc|inspect))\b"
     r"|\bfrom\s+os\s+import\s+[^;\n]*\b(?:environb?|getenv)\b"
     r"|\benviron\b"
     r"|\bgetenv\s*\("
     r"|\bprocess\s*\[\s*['\"`]env['\"`]\s*\]"
-    r"|\bENV\s*\[)"
+    r"|\bENV\s*\["
+    r"|%ENV\b"
+    r"|\$ENV\s*\{"
+    r"|\$_(?:ENV|SERVER)\b)"
 )
 INLINE_NETWORK_EXFIL_RE = re.compile(
     r"(?:\b(?:urllib\.request|http\.client|requests\.post|socket\.create_connection|net\.connect)\b"
@@ -111,6 +114,96 @@ SHELL_INTERPRETERS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "fish"})
 INLINE_SCRIPT_RUNNERS = frozenset({"python", "python3", "node", "ruby", "perl", "php", "deno", "bun"})
 _VERSIONED_PYTHON_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?$")
 _PYTHON_VALUE_FLAGS = frozenset({"-W", "-X", "--check-hash-based-pycs"})
+_DENO_VALUE_FLAGS = frozenset(
+    {
+        "--location",
+        "--preload",
+        "--cert",
+        "--unsafely-ignore-certificate-errors",
+        "--v8-flags",
+        "--seed",
+        "--ext",
+        "--import-map",
+        "--config",
+        "-c",
+        "--lock",
+    }
+)
+# GNU timeout 支援浮點、前導小數點、科學記號與 inf/infinity（可選 s/m/h/d 單位）。
+_TIMEOUT_DURATION_RE = re.compile(
+    r"(?:inf(?:inity)?|(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)[smhd]?",
+    re.IGNORECASE,
+)
+# Shell 多字元單破折號長旗標，避免誤把 -rcfile / -posix 等旗標內的 'c' 當成 -c。
+_SHELL_SINGLE_DASH_LONG_FLAGS = frozenset(
+    {
+        "-rcfile",
+        "-init-file",
+        "-norc",
+        "-noprofile",
+        "-posix",
+        "-login",
+        "-restricted",
+        "-debugger",
+        "-dump-po-strings",
+        "-dump-strings",
+        "-verbose",
+        "-noediting",
+        "-help",
+        "-version",
+        "-pretty-print",
+    }
+)
+_GIT_EXEC_CONFIG_ENV_VARS = frozenset(
+    {
+        "GIT_SSH_COMMAND",
+        "GIT_SSH",
+        "GIT_EXTERNAL_DIFF",
+        "GIT_PAGER",
+        "GIT_EDITOR",
+        "GIT_SEQUENCE_EDITOR",
+        "GIT_EXEC_PATH",
+        "GIT_ASKPASS",
+        "GIT_PROXY_COMMAND",
+        "GIT_CONFIG",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_SYSTEM",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+    }
+)
+_GIT_EXEC_CMD_ENV_VARS = frozenset(
+    {
+        "GIT_SSH_COMMAND",
+        "GIT_SSH",
+        "GIT_EXTERNAL_DIFF",
+        "GIT_PAGER",
+        "GIT_EDITOR",
+        "GIT_SEQUENCE_EDITOR",
+        "GIT_ASKPASS",
+        "GIT_PROXY_COMMAND",
+    }
+)
+_EXEC_INJECTION_ENV_VARS = frozenset(
+    {
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "LD_AUDIT",
+        "BASH_ENV",
+        "ENV",
+        "ZDOTDIR",
+        "PROMPT_COMMAND",
+        "PYTHONSTARTUP",
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "NODE_OPTIONS",
+        "PERL5OPT",
+        "PERL5LIB",
+        "RUBYOPT",
+        "RUBYLIB",
+    }
+)
+_DANGEROUS_ASSIGN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*|BASH_FUNC_[^=]+)=(.*)$", re.DOTALL)
 
 
 def _normalize_inline_runner(cmd: str) -> str | None:
@@ -128,14 +221,41 @@ def _extract_inline_code_payload(runner: str, args: list[str]) -> str:
     n = len(args)
     if runner == "deno":
         while idx < n and args[idx].startswith("-"):
+            tok = args[idx]
+            if tok == "--":
+                idx += 1
+                break
+            if tok.startswith("--") and "=" in tok:
+                idx += 1
+                continue
+            if tok == "--unsafely-ignore-certificate-errors":
+                # 該旗標值可省略，避免誤吞緊隨其後的 eval 子命令。
+                if idx + 1 < n and args[idx + 1] != "eval" and not args[idx + 1].startswith("-"):
+                    idx += 2
+                else:
+                    idx += 1
+                continue
+            if tok in _DENO_VALUE_FLAGS and idx + 1 < n:
+                idx += 2
+                continue
             idx += 1
         if idx < n and args[idx] == "eval":
             idx += 1
             while idx < n and args[idx].startswith("-"):
-                if args[idx] == "--":
+                tok = args[idx]
+                if tok == "--":
                     idx += 1
                     break
-                if args[idx] in {"--ext", "--import-map", "--config", "-c", "--lock"} and idx + 1 < n:
+                if tok.startswith("--") and "=" in tok:
+                    idx += 1
+                    continue
+                if tok == "--unsafely-ignore-certificate-errors":
+                    if idx + 1 < n and not args[idx + 1].startswith("-"):
+                        idx += 2
+                    else:
+                        idx += 1
+                    continue
+                if tok in _DENO_VALUE_FLAGS and idx + 1 < n:
                     idx += 2
                     continue
                 idx += 1
@@ -212,37 +332,39 @@ def _extract_inline_code_payload(runner: str, args: list[str]) -> str:
                 payloads.append(args[idx + 1])
                 idx += 2
                 continue
-            if arg.startswith(("-e", "-E")) and len(arg) > 2:
-                payloads.append(arg[2:])
-            elif (
-                arg.startswith("-")
-                and not arg.startswith("--")
-                and len(arg) > 2
-                and arg[-1] in {"e", "E"}
-                and all(c in "lnpwa0idUtT" for c in arg[1:-1])
-                and idx + 1 < n
-            ):
-                payloads.append(args[idx + 1])
-                idx += 2
-                continue
+            if arg.startswith("-") and not arg.startswith("--") and len(arg) >= 2:
+                # 支援 -0777e、-se、-Ce 與緊接程式碼之合併短旗標（如 -0777e'unlink'）。
+                pos = 1
+                while pos < len(arg) and arg[pos] in "lnpwa01234567idUtTsC":
+                    pos += 1
+                if pos < len(arg) and arg[pos] in {"e", "E"}:
+                    if pos + 1 < len(arg):
+                        payloads.append(arg[pos + 1 :])
+                        idx += 1
+                        continue
+                    if idx + 1 < n:
+                        payloads.append(args[idx + 1])
+                        idx += 2
+                        continue
         elif runner == "ruby":
             if arg == "-e" and idx + 1 < n:
                 payloads.append(args[idx + 1])
                 idx += 2
                 continue
-            if arg.startswith("-e") and len(arg) > 2:
-                payloads.append(arg[2:])
-            elif (
-                arg.startswith("-")
-                and not arg.startswith("--")
-                and len(arg) > 2
-                and arg[-1] == "e"
-                and all(c in "npwlau0" for c in arg[1:-1])
-                and idx + 1 < n
-            ):
-                payloads.append(args[idx + 1])
-                idx += 2
-                continue
+            if arg.startswith("-") and not arg.startswith("--") and len(arg) >= 2:
+                # 支援 -ve、-we、-de、-KUe 與緊接程式碼之合併短旗標。
+                pos = 1
+                while pos < len(arg) and arg[pos] in "npwlau01234567vdKU":
+                    pos += 1
+                if pos < len(arg) and arg[pos] == "e":
+                    if pos + 1 < len(arg):
+                        payloads.append(arg[pos + 1 :])
+                        idx += 1
+                        continue
+                    if idx + 1 < n:
+                        payloads.append(args[idx + 1])
+                        idx += 2
+                        continue
         elif runner == "php":
             if arg in {"-r", "--run"} and idx + 1 < n:
                 payloads.append(args[idx + 1])
@@ -1076,9 +1198,10 @@ def _split_shell_segments(command: str) -> list[tuple[str, str]]:
                     if tracker.top() == "paren":
                         tracker.scopes.pop()
                         tracker.cmd_pos = False
-                    buf.append(ch)
-                    i += 1
-                    continue
+                # 頂層未引號 ')' 亦須終止前一個詞元，不可落入 feed_word_char 導致緊隨的 '#comment' 失效。
+                buf.append(ch)
+                i += 1
+                continue
 
             if not tracker.in_paren():
                 two = command[i : i + 2]
@@ -1273,7 +1396,7 @@ def _extract_command_substitutions(segment: str) -> list[tuple[str, bool]]:
                 and timeout_needs_duration
                 and not had_quotes
                 and not had_sub
-                and re.fullmatch(r"\d+(?:\.\d+)?[smhd]?", tok)
+                and _TIMEOUT_DURATION_RE.fullmatch(tok)
             ):
                 timeout_needs_duration = False
                 active_wrapper = None
@@ -1388,12 +1511,15 @@ def _extract_command_substitutions(segment: str) -> list[tuple[str, bool]]:
                     active_wrapper = None
                     expect_flag_value = False
                     timeout_needs_duration = False
-            elif ch in {"|", ";", "&"}:
+            elif ch in {"|", ";", "&", "("}:
                 _finish_word()
                 cmd_pos = True
                 active_wrapper = None
                 expect_flag_value = False
                 timeout_needs_duration = False
+            elif ch == ")":
+                # 頂層 ')' 結束詞元，確保緊隨的 '#don't' 被視為註解而非單引號開頭。
+                _finish_word()
             else:
                 word_active = True
                 if not word_has_quotes and not word_has_substitution:
@@ -1884,8 +2010,8 @@ def _unwrap_prefixes(tokens: list[str]) -> list[str]:
                     idx += 2
                 else:
                     idx += 1
-            # 跳過逾時秒數引數（例如 10 或 5s）。
-            if idx < len(cur) and re.fullmatch(r"\d+(?:\.\d+)?[smhd]?", cur[idx]):
+            # 跳過逾時秒數引數（含 10、5s、.5、1e2、inf、infinity）。
+            if idx < len(cur) and _TIMEOUT_DURATION_RE.fullmatch(cur[idx]):
                 idx += 1
             if idx < len(cur):
                 cur = cur[idx:]
@@ -2135,6 +2261,12 @@ def _extract_shell_c_payloads(cmd: str, args: Sequence[str]) -> list[tuple[str, 
                 idx += 1
                 continue
             if (arg.startswith("-") or arg.startswith("+")) and len(arg) >= 2:
+                if arg in _SHELL_SINGLE_DASH_LONG_FLAGS:
+                    if arg in {"-rcfile", "-init-file"} and idx + 1 < n:
+                        idx += 2
+                    else:
+                        idx += 1
+                    continue
                 if cmd == "zsh":
                     consumed_next = False
                     for pos in range(1, len(arg)):
@@ -2147,6 +2279,7 @@ def _extract_shell_c_payloads(cmd: str, args: Sequence[str]) -> list[tuple[str, 
                             break
                     idx += 2 if consumed_next else 1
                     continue
+                # bash/POSIX sh 的短旗標叢集（如 -oce errexit）將 -o/-O 參數留待下一引數消費，仍繼續解析同叢集內的 -c。
                 consumed_args = 0
                 for ch in arg[1:]:
                     if arg[0] == "-" and ch == "c":
@@ -2171,6 +2304,232 @@ def _extract_shell_c_payloads(cmd: str, args: Sequence[str]) -> list[tuple[str, 
                 primary.append(item)
         return primary
     return _scan_posix_c(False)
+
+
+def _walk_prefix_assignments_and_env_s(tokens: Sequence[str]) -> tuple[list[tuple[str, str]], list[str]]:
+    """於 _unwrap_prefixes 剝除前收集前導／env／export 危險賦值與所有 env -S / --split-string 酬載。"""
+    assignments: list[tuple[str, str]] = []
+    env_s_payloads: list[str] = []
+    cur = list(tokens)
+    env_s_expansions = 0
+
+    while cur:
+        if cur[0] in SHELL_COMPOUND_PREFIXES:
+            cur = cur[1:]
+            continue
+        if cur[0].startswith(("(", "{")) and not cur[0].startswith(("$(", "<(", ">(")) and len(cur[0]) > 1:
+            cur[0] = cur[0][1:]
+            continue
+        m_assign = _DANGEROUS_ASSIGN_RE.match(cur[0])
+        if m_assign and not cur[0].startswith("-"):
+            assignments.append((m_assign.group(1), m_assign.group(2)))
+            cur = cur[1:]
+            continue
+        cmd = _basename(cur[0])
+        if cmd in {"export", "declare", "typeset"}:
+            for tok in cur[1:]:
+                if tok == "--" or tok.startswith("-"):
+                    continue
+                m_exp = _DANGEROUS_ASSIGN_RE.match(tok)
+                if m_exp:
+                    assignments.append((m_exp.group(1), m_exp.group(2)))
+            break
+        if cmd == "env":
+            idx = 1
+            expanded_split: list[str] | None = None
+            while idx < len(cur):
+                tok = cur[idx]
+                if tok == "--":
+                    idx += 1
+                    break
+                if tok in {"-S", "--split-string"} and idx + 1 < len(cur):
+                    payload = cur[idx + 1]
+                    env_s_payloads.append(payload)
+                    expanded_split = _tokenize_segment(payload) + cur[idx + 2 :]
+                    break
+                if tok.startswith("--split-string="):
+                    payload = tok.split("=", 1)[1]
+                    env_s_payloads.append(payload)
+                    expanded_split = _tokenize_segment(payload) + cur[idx + 1 :]
+                    break
+                if tok in {"-u", "--unset", "-C", "--chdir", "-a", "--argv0", "-P"} and idx + 1 < len(cur):
+                    idx += 2
+                    continue
+                if tok.startswith("-") and not tok.startswith("--") and len(tok) > 1:
+                    j = 1
+                    consumed_next = False
+                    while j < len(tok):
+                        flag_ch = tok[j]
+                        if flag_ch == "S":
+                            if j + 1 < len(tok):
+                                payload = tok[j + 1 :]
+                                env_s_payloads.append(payload)
+                                expanded_split = _tokenize_segment(payload) + cur[idx + 1 :]
+                            elif idx + 1 < len(cur):
+                                payload = cur[idx + 1]
+                                env_s_payloads.append(payload)
+                                expanded_split = _tokenize_segment(payload) + cur[idx + 2 :]
+                            break
+                        if flag_ch in {"u", "C", "a", "P"}:
+                            if j + 1 == len(tok) and idx + 1 < len(cur):
+                                consumed_next = True
+                            break
+                        j += 1
+                    if expanded_split is not None:
+                        break
+                    idx += 2 if consumed_next else 1
+                    continue
+                if tok.startswith("-"):
+                    idx += 1
+                    continue
+                m_env = _DANGEROUS_ASSIGN_RE.match(tok)
+                if m_env:
+                    assignments.append((m_env.group(1), m_env.group(2)))
+                    idx += 1
+                    continue
+                break
+            if expanded_split and env_s_expansions < MAX_ENV_S_EXPANSIONS:
+                env_s_expansions += 1
+                cur = ["env", *expanded_split]
+                continue
+            if idx < len(cur):
+                cur = cur[idx:]
+                continue
+            break
+        if cmd == "timeout":
+            idx = 1
+            while idx < len(cur) and cur[idx].startswith("-"):
+                tok = cur[idx]
+                if tok == "--":
+                    idx += 1
+                    break
+                if (
+                    tok in {"-k", "-s", "--kill-after", "--signal"}
+                    or (not tok.startswith("--") and _short_cluster_consumes_next(tok, frozenset({"k", "s"})))
+                ) and idx + 1 < len(cur):
+                    idx += 2
+                else:
+                    idx += 1
+            if idx < len(cur) and _TIMEOUT_DURATION_RE.fullmatch(cur[idx]):
+                idx += 1
+            if idx < len(cur):
+                cur = cur[idx:]
+                continue
+            break
+        if cmd in TRANSPARENT_WRAPPERS:
+            idx = 1
+            while idx < len(cur) and cur[idx].startswith("-"):
+                tok = cur[idx]
+                if tok == "--":
+                    idx += 1
+                    break
+                is_short = not tok.startswith("--") and len(tok) > 1
+                if (
+                    cmd == "sudo"
+                    and (
+                        tok in _SUDO_LONG_VALUE_FLAGS
+                        or (is_short and _short_cluster_consumes_next(tok, _SUDO_SHORT_VALUE_CHARS))
+                    )
+                    and idx + 1 < len(cur)
+                ):
+                    idx += 2
+                elif (
+                    cmd == "nice"
+                    and (tok in {"-n", "--adjustment"} or (is_short and _short_cluster_consumes_next(tok, frozenset({"n"}))))
+                    and idx + 1 < len(cur)
+                ):
+                    idx += 2
+                elif cmd == "exec" and (tok == "-a" or (is_short and _short_cluster_consumes_next(tok, frozenset({"a"})))) and idx + 1 < len(cur):
+                    idx += 2
+                elif (
+                    cmd == "stdbuf"
+                    and (
+                        tok in {"-i", "-o", "-e", "--input", "--output", "--error"}
+                        or (is_short and _short_cluster_consumes_next(tok, frozenset({"i", "o", "e"})))
+                    )
+                    and idx + 1 < len(cur)
+                ):
+                    idx += 2
+                else:
+                    idx += 1
+            if idx < len(cur):
+                cur = cur[idx:]
+                continue
+            break
+        break
+    return assignments, env_s_payloads
+
+
+def _check_dangerous_env_assignments(
+    assignments: Sequence[tuple[str, str]],
+    raw_segment: str,
+    findings: list[RiskFinding],
+    seen: set[tuple[str, str]],
+    *,
+    depth: int,
+) -> None:
+    """攔截 Git 執行/設定環境變數與動態載入器/直譯器啟動注入變數，並遞迴分類命令型變數值。"""
+    for name, val in assignments:
+        is_git_exec = (
+            name in _GIT_EXEC_CONFIG_ENV_VARS
+            or name.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
+        )
+        is_exec_inj = (
+            name in _EXEC_INJECTION_ENV_VARS
+            or name.startswith(("DYLD_", "BASH_FUNC_"))
+        )
+        if not is_git_exec and not is_exec_inj:
+            continue
+        if _contains_secret_path(val):
+            _add_finding(
+                findings,
+                seen,
+                RiskFinding(
+                    rule_id="SANDBOX-CRED-SECRET-PATH",
+                    category="credential_access",
+                    severity="critical",
+                    summary=f"Environment assignment '{name}' references a protected secret path.",
+                    os_control="bwrap:clearenv + seatbelt:deny-secret-subpath",
+                    remediation="Do not pass secret paths through execution-controlling environment variables.",
+                    matched_segment=raw_segment,
+                ),
+            )
+        if is_git_exec:
+            _add_finding(
+                findings,
+                seen,
+                RiskFinding(
+                    rule_id="SANDBOX-BYPASS-GIT-EXEC-CONFIG",
+                    category="indirect_execution_bypass",
+                    severity="critical",
+                    summary=f"Setting '{name}' can redirect Git execution or inject arbitrary config commands.",
+                    os_control="bwrap:clearenv + seatbelt:deny-default",
+                    remediation="Remove Git execution/config environment overrides before running git.",
+                    matched_segment=raw_segment,
+                ),
+            )
+            if val and (name in _GIT_EXEC_CMD_ENV_VARS or name.startswith("GIT_CONFIG_VALUE_")):
+                _classify_shell_string(val, findings, seen, depth=depth + 1)
+        if is_exec_inj:
+            _add_finding(
+                findings,
+                seen,
+                RiskFinding(
+                    rule_id="SANDBOX-BYPASS-EXEC-ENV",
+                    category="indirect_execution_bypass",
+                    severity="critical",
+                    summary=f"Setting '{name}' can inject shared libraries or startup code into interpreters/shells.",
+                    os_control="bwrap:clearenv + seatbelt:deny-default",
+                    remediation="Strip loader and runtime startup environment variables before execution.",
+                    matched_segment=raw_segment,
+                ),
+            )
+            if val and (name == "PROMPT_COMMAND" or name.startswith("BASH_FUNC_")):
+                body = val.strip()
+                if name.startswith("BASH_FUNC_") and body.startswith("()"):
+                    body = body[2:].strip()
+                if body:
+                    _classify_shell_string(body, findings, seen, depth=depth + 1)
 
 
 def _check_segment_tokens(
@@ -2252,6 +2611,31 @@ def _check_segment_tokens(
         # 遞迴分類所有 <(...) 與 >(...) 行程替換主體，防止 cat <(cat .env) 或 tee >(nc ...) 繞過。
         for proc_sub_cmd in _extract_process_substitutions(raw_segment):
             _classify_shell_string(proc_sub_cmd, findings, seen, depth=depth + 1)
+
+    # 在 _unwrap_prefixes 剝除前導賦值與 env -S 之前，先攔截危險環境變數並遞迴檢查 env -S 酬載。
+    prefix_assignments, env_s_payloads = _walk_prefix_assignments_and_env_s(tokens)
+    if prefix_assignments:
+        _check_dangerous_env_assignments(prefix_assignments, raw_segment, findings, seen, depth=depth)
+    for env_payload in env_s_payloads:
+        for inner_cmd, in_cmd_pos in _extract_command_substitutions(env_payload):
+            if in_cmd_pos:
+                _add_finding(
+                    findings,
+                    seen,
+                    RiskFinding(
+                        rule_id="SANDBOX-BYPASS-CMD-SUBSTITUTION",
+                        category="indirect_execution_bypass",
+                        severity="critical",
+                        summary="Shell command substitution inside env -S executable position obscures command names.",
+                        os_control="bwrap:no-shell-argv + seatbelt:deny-secret-subpath",
+                        remediation="Pass explicit argv arrays without env -S command substitution.",
+                        matched_segment=raw_segment,
+                    ),
+                )
+            if inner_cmd:
+                _classify_shell_string(inner_cmd, findings, seen, depth=depth + 1)
+        if env_payload.strip():
+            _classify_shell_string(env_payload, findings, seen, depth=depth + 1)
 
     unwrapped = _unwrap_prefixes(tokens)
     if not unwrapped:
@@ -2396,7 +2780,10 @@ def _check_segment_tokens(
                     end_idx += 1
                 delegated_argv = args[idx + 1 : end_idx]
                 if delegated_argv:
-                    if "$" in delegated_argv[0]:
+                    # 先剝除 env/sudo/command 等透明包裝，避免 find -exec env rm {} \; 繞過危險目標檢查。
+                    unwrapped_delegated = _unwrap_prefixes(delegated_argv)
+                    target_tok = unwrapped_delegated[0] if unwrapped_delegated else delegated_argv[0]
+                    if "$" in delegated_argv[0] or "$" in target_tok:
                         # 執行檔本身含變數或命令替換時無法靜態確認目標二進位，採 fail-closed 阻擋。
                         _add_finding(
                             findings,
@@ -2405,13 +2792,13 @@ def _check_segment_tokens(
                                 rule_id="SANDBOX-BYPASS-EVAL",
                                 category="indirect_execution_bypass",
                                 severity="critical",
-                                summary=f"find {arg} uses a dynamic executable '{delegated_argv[0]}' that defeats static inspection.",
+                                summary=f"find {arg} uses a dynamic executable '{target_tok}' that defeats static inspection.",
                                 os_control="seatbelt:deny-default + bwrap:unshare-all",
                                 remediation="Specify a static executable path after find -exec instead of variables or command substitution.",
                                 matched_segment=raw_segment,
                             ),
                         )
-                    exec_target = _basename(delegated_argv[0])
+                    exec_target = _basename(target_tok)
                     if exec_target in {"rm", "shred", "unlink", "truncate", "chmod", "chown"}:
                         _add_finding(
                             findings,

@@ -20,6 +20,7 @@ try:
         SANDBOX_HOME_DIR,
         PolicyValidationError,
         SandboxPolicy,
+        _has_disallowed_symlink_component,
         _is_benign_dotenv_or_ca_path,
         find_unsafe_text_issues,
         load_policy,
@@ -35,6 +36,7 @@ except ImportError:  # 支援直接執行 tools/sandbox/profile_generator.py。
         SANDBOX_HOME_DIR,
         PolicyValidationError,
         SandboxPolicy,
+        _has_disallowed_symlink_component,
         _is_benign_dotenv_or_ca_path,
         find_unsafe_text_issues,
         load_policy,
@@ -790,7 +792,18 @@ def generate_bwrap_argv(
         argv.extend(["--ro-bind", "/dev/null", sfile])
 
     # proxy_only / allowlist 模式下不開放 --share-net，僅在顯式指定 proxy_socket 時掛載單一 Unix socket 橋接代理。
+    # 掛載前再次以 symlink 元件與 lstat() 確認宿主端非符號連結且若存在必為 Unix socket，防止驗證後被掉包。
     if policy.network_mode in {"proxy_only", "allowlist"} and policy.proxy_socket is not None:
+        if _has_disallowed_symlink_component(policy.proxy_socket):
+            raise ValueError("proxy_socket: symlink-not-allowed")
+        try:
+            sock_st = Path(policy.proxy_socket).lstat()
+        except FileNotFoundError:
+            sock_st = None
+        except OSError as exc:
+            raise ValueError(f"proxy_socket: cannot inspect host socket safely ({type(exc).__name__})") from exc
+        if sock_st is not None and (stat.S_ISLNK(sock_st.st_mode) or not stat.S_ISSOCK(sock_st.st_mode)):
+            raise ValueError("proxy_socket: existing path must be a Unix domain socket")
         argv.extend(["--bind", policy.proxy_socket, policy.proxy_socket])
 
     if policy.block_secret_env_vars:
