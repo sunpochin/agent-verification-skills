@@ -36,7 +36,11 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.check:
-        ok, errors = tta.check_against_committed(RESULTS_PATH, read_cap_bytes=args.read_cap_bytes)
+        ok, errors = tta.check_against_committed(
+            RESULTS_PATH,
+            read_cap_bytes=args.read_cap_bytes,
+            report_path=REPORT_PATH,
+        )
         if args.json:
             print(json.dumps({"ok": ok, "errors": errors}, ensure_ascii=False))
         elif ok:

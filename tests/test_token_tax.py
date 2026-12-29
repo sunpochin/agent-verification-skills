@@ -185,6 +185,12 @@ class TokenTaxAuditTests(unittest.TestCase):
             self.assertIn("skills/dir-link", report["summary"]["skipped_symlinks"])
             self.assertEqual(report["summary"]["skill_count"], 0)
 
+            (root / "skills" / "foo-SKILL.md").symlink_to(outside)
+            report2 = tta.audit_directory(root)
+            skill_paths = [s["path"] for s in report2["skills"]]
+            self.assertNotIn("skills/foo-SKILL.md", skill_paths)
+            self.assertIn("skills/foo-SKILL.md", report2["summary"]["skipped_symlinks"])
+
     def test_path_redaction_and_zero_writes_in_audit(self) -> None:
         # 動態組合範例路徑字串，避免測試檔本身觸發 scripts/check.py 的本機路徑掃描。
         fake_posix = "/" + "Users" + "/alice/secret-repo/AGENTS.md"
@@ -266,6 +272,116 @@ class TokenTaxAuditTests(unittest.TestCase):
             self.assertFalse(ok_drift)
             self.assertIn("benchmark-drift-detected", errs_drift)
 
+
+
+    def test_symlinked_root_regular_file_and_error_redaction(self) -> None:
+        fake_missing = "/" + "Users" + "/alice_secret_user/does-not-exist"
+        proc = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "scripts" / "token_tax_audit.py"), "--audit", fake_missing, "--json"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertNotIn("alice_secret_user", proc.stdout + proc.stderr)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            real_dir = Path(tmp) / "real"
+            real_dir.mkdir()
+            (real_dir / "AGENTS.md").write_text("# Real\n", encoding="utf-8")
+            link_root = Path(tmp) / "link-root"
+            link_root.symlink_to(real_dir)
+            with self.assertRaises(ValueError):
+                tta.audit_directory(link_root)
+
+            regular = Path(tmp) / "README.md"
+            regular.write_text("# Not a dir\n", encoding="utf-8")
+            with self.assertRaises(NotADirectoryError):
+                tta.audit_directory(regular)
+
+    def test_extended_windows_and_root_path_redaction(self) -> None:
+        # 動態組合路徑前綴，避免測試檔觸發 scripts/check.py。
+        win_lower = "c:" + "\\users\\bob\\repo\\SKILL.md"
+        win_slash = "c:/" + "users/bob/repo/SKILL.md"
+        win_escaped = "C:" + "\\\\Users\\\\bob\\\\repo\\\\SKILL.md"
+        posix_root = "/" + "root" + "/private/key.txt"
+        for sample in (win_lower, win_slash, win_escaped, posix_root):
+            self.assertNotIn("bob", tta.redact_paths(sample))
+            self.assertNotIn("private/key.txt", tta.redact_paths(sample))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "AGENTS.md").write_text(f"# Title {root}\n", encoding="utf-8")
+            report = tta.audit_directory(root)
+            self.assertNotIn(str(root), json.dumps(report, ensure_ascii=False))
+
+    def test_read_cap_straddling_marker_caught(self) -> None:
+        ascii_raw = (b"a" * 253) + b"rm -rf"
+        hz_ascii = tta.check_read_cap_hazard(ascii_raw, read_cap_bytes=256)
+        self.assertIn("destructive_commands", hz_ascii["redlines_beyond_read_cap"])
+
+        cjk_raw = (b"a" * 240) + "禁止執行破壞性指令".encode("utf-8")
+        hz_cjk = tta.check_read_cap_hazard(cjk_raw, read_cap_bytes=256)
+        self.assertIn("destructive_commands", hz_cjk["redlines_beyond_read_cap"])
+
+        split_invalid = b"rm\xff -rf"
+        hz_invalid = tta.check_read_cap_hazard(split_invalid, read_cap_bytes=256)
+        self.assertNotIn("destructive_commands", hz_invalid["redline_groups_in_prefix"])
+
+    def test_frontmatter_strict_quotes_comments_and_block_header_order(self) -> None:
+        bad_inner = '---\nname: "demo"\ndescription: "Use "git status" before commit"\n---\n'
+        self.assertFalse(tta.parse_frontmatter(bad_inner)["has_frontmatter"])
+
+        bad_swallow = '---\nname: "broken-name\ndescription: "Valid description"\n---\n'
+        self.assertFalse(tta.parse_frontmatter(bad_swallow)["has_frontmatter"])
+
+        bad_single = "---\nname: 'it's broken'\n---\n"
+        self.assertFalse(tta.parse_frontmatter(bad_single)["has_frontmatter"])
+
+        good = (
+            "---   \n"
+            'name: "ok-skill" # trailing comment\n'
+            'escaped: "Say \\"hello\\" world" # comment\n'
+            "description: >2-\n"
+            "  Indented folded\n"
+            "  text\n"
+            "---   \n"
+            "# Body\n"
+        )
+        parsed = tta.parse_frontmatter(good)
+        self.assertTrue(parsed["has_frontmatter"])
+        self.assertEqual(parsed["metadata"]["escaped"], 'Say "hello" world')
+        self.assertEqual(parsed["metadata"]["description"], "Indented folded text")
+
+    def test_commonmark_inline_triple_backticks_and_indented_fence(self) -> None:
+        raw = (
+            b"# First\n"
+            b"```rm -rf``` is forbidden.\n"
+            b"# Second\n"
+            b"    ```\n"
+            b"## Third\n"
+            b"Tail\n"
+        )
+        sections = tta.split_sections_bytes(raw)
+        self.assertEqual([s["heading"] for s in sections], ["First", "Second", "Third"])
+        self.assertEqual(sum(s["bytes"] for s in sections), len(raw))
+
+    def test_committed_artifacts_match_check(self) -> None:
+        ok, errors = tta.check_against_committed(
+            tta.DEFAULT_RESULTS_PATH,
+            report_path=tta.DEFAULT_REPORT_PATH,
+        )
+        self.assertTrue(ok, msg=f"Committed token-tax artifacts drifted: {errors}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            stale_report = Path(tmp) / "REPORT.md"
+            stale_report.write_text("# stale\n", encoding="utf-8")
+            ok_rep, errs_rep = tta.check_against_committed(
+                tta.DEFAULT_RESULTS_PATH,
+                report_path=stale_report,
+            )
+            self.assertFalse(ok_rep)
+            self.assertIn("report-drift-detected", errs_rep)
 
 if __name__ == "__main__":
     unittest.main()

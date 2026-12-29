@@ -7,6 +7,7 @@ import json
 import math
 import os
 import re
+import stat
 import sys
 import tempfile
 from pathlib import Path
@@ -18,11 +19,16 @@ DEFAULT_RESULTS_PATH = REPO_ROOT / "benchmarks" / "token-tax" / "results.json"
 DEFAULT_REPORT_PATH = REPO_ROOT / "benchmarks" / "token-tax" / "REPORT.md"
 
 # 刻意在正規表達式內拆開前綴特徵，避免工具原始碼本身誤觸 scripts/check.py 的本機路徑掃描。
-POSIX_HOME_RE = re.compile(r"/(?:Users|home)/(?!example(?:/|\b))[^/\s]+")
-WINDOWS_HOME_RE = re.compile(r"[A-Za-z]:\\Users\\(?!example(?:\\|\b))[^\\\s]+")
-FENCE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})")
-HEADING_RE = re.compile(r"^[ \t]{0,3}(#{1,6})(?:[ \t]+(.*?)|[ \t]*)$")
-BLOCK_SCALAR_RE = re.compile(r"^([>|])([+-]?)([1-9]?)[ \t]*(?:#.*)?$")
+POSIX_HOME_RE = re.compile(r"/(?:Users|home|root)/(?!example(?:/|\b))[^/\s]+")
+WINDOWS_HOME_RE = re.compile(
+    r"[A-Za-z]:(?:\\\\|\\|/)Users(?:\\\\|\\|/)(?!example(?:\\\\|\\|/|\b))[^\\/\s]+",
+    re.IGNORECASE,
+)
+# CommonMark §4.5：僅允許 0~3 個前導空白的圍欄與 ATX 標題，避免 4 空白縮排範例鎖死圍欄狀態。
+FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+HEADING_RE = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*?)|[ \t]*)$")
+# 支援 YAML 1.2 兩種 chomp/indent 指示字順序（例如 >-2 與 >2-）。
+BLOCK_SCALAR_RE = re.compile(r"^([>|])(?:([+-])([1-9]?)|([1-9])([+-]?))?[ \t]*(?:#.*)?$")
 
 # 四組不可因層級化拆分而靜默遺漏的核心安全紅線關鍵字。
 MANDATORY_REDLINE_GROUPS: dict[str, tuple[str, ...]] = {
@@ -108,9 +114,13 @@ OBLIGATION_RULES: tuple[dict[str, Any], ...] = (
 )
 
 
-def redact_paths(text: str) -> str:
-    """遮蔽輸出文字中可能意外出現的本機 POSIX 或 Windows 家目錄路徑。"""
-    redacted = POSIX_HOME_RE.sub("<HOME>", text)
+def redact_paths(text: str, extra_redactions: tuple[str, ...] = ()) -> str:
+    """遮蔽輸出文字中的本機 POSIX/Windows 家目錄與額外指定之稽核根目錄絕對路徑。"""
+    redacted = text
+    # 先替換較長的完整根目錄路徑，避免 /opt/private-root 等非家目錄絕對路徑外洩。
+    for secret_prefix in sorted({p for p in extra_redactions if p and len(p) > 1}, key=len, reverse=True):
+        redacted = redacted.replace(secret_prefix, "<ROOT>")
+    redacted = POSIX_HOME_RE.sub("<HOME>", redacted)
     redacted = WINDOWS_HOME_RE.sub("<HOME>", redacted)
     return redacted
 
@@ -177,12 +187,15 @@ def check_read_cap_hazard(raw: bytes, read_cap_bytes: int = DEFAULT_READ_CAP_BYT
 
     total_bytes = len(raw)
     exceeds = total_bytes > read_cap_bytes
-    prefix_text = raw[:read_cap_bytes].decode("utf-8", errors="ignore")
-    tail_text = raw[read_cap_bytes:].decode("utf-8", errors="ignore") if exceeds else ""
+    # 使用 errors="replace" 並以完整全文對比前綴，避免跨越 read_cap_bytes 的 ASCII/CJK 紅線被切斷而靜默放行。
+    full_text = raw.decode("utf-8", errors="replace")
+    prefix_text = raw[:read_cap_bytes].decode("utf-8", errors="replace")
+    tail_text = raw[read_cap_bytes:].decode("utf-8", errors="replace") if exceeds else ""
 
+    full_groups = detect_redline_groups(full_text)
     prefix_groups = detect_redline_groups(prefix_text)
     tail_groups = detect_redline_groups(tail_text) if exceeds else []
-    redlines_beyond_read_cap = [g for g in tail_groups if g not in prefix_groups]
+    redlines_beyond_read_cap = [g for g in full_groups if g not in prefix_groups] if exceeds else []
 
     return {
         "read_cap_bytes": read_cap_bytes,
@@ -194,7 +207,7 @@ def check_read_cap_hazard(raw: bytes, read_cap_bytes: int = DEFAULT_READ_CAP_BYT
     }
 
 
-def split_sections_bytes(raw: bytes) -> list[dict[str, Any]]:
+def split_sections_bytes(raw: bytes, extra_redactions: tuple[str, ...] = ()) -> list[dict[str, Any]]:
     """依原始位元組切分 Markdown 標題段落，確保各段位元組加總精確等於 total_bytes。"""
     if not raw:
         return []
@@ -234,15 +247,25 @@ def split_sections_bytes(raw: bytes) -> list[dict[str, Any]]:
         fence_match = FENCE_RE.match(line_text)
         if fence_match:
             marker = fence_match.group(1)
+            suffix = line_text[fence_match.end():]
             if fence_char is None:
-                fence_char = marker[0]
-                fence_len = len(marker)
-            elif marker[0] == fence_char and len(marker) >= fence_len and not line_text[fence_match.end():].strip():
+                # CommonMark §4.5：反引號圍欄的 info string 不得含反引號，避免行首 inline code span 鎖死圍欄。
+                if marker[0] != "`" or "`" not in suffix:
+                    fence_char = marker[0]
+                    fence_len = len(marker)
+                    current_chunks.append(line_bytes)
+                    offset += len(line_bytes)
+                    continue
+            elif marker[0] == fence_char and len(marker) >= fence_len and not suffix.strip():
                 fence_char = None
                 fence_len = 0
-            current_chunks.append(line_bytes)
-            offset += len(line_bytes)
-            continue
+                current_chunks.append(line_bytes)
+                offset += len(line_bytes)
+                continue
+            elif marker[0] == fence_char:
+                current_chunks.append(line_bytes)
+                offset += len(line_bytes)
+                continue
 
         if fence_char is None:
             heading_match = HEADING_RE.match(line_text)
@@ -250,7 +273,7 @@ def split_sections_bytes(raw: bytes) -> list[dict[str, Any]]:
                 flush(offset)
                 current_level = len(heading_match.group(1))
                 title = (heading_match.group(2) or "").strip()
-                current_heading = redact_paths(title) if title else f"(h{current_level})"
+                current_heading = redact_paths(title, extra_redactions) if title else f"(h{current_level})"
                 current_start = offset
                 current_chunks = [line_bytes]
                 offset += len(line_bytes)
@@ -277,6 +300,9 @@ def _parse_single_quoted_multiline(lines: list[str], start_idx: int, initial: st
                     out.append("'")
                     pos += 2
                     continue
+                # 閉合引號後方僅允許空白或註解，避免未跳脫內引號靜默截斷或吞併下一行欄位。
+                if not re.match(r"^[ \t]*(?:#.*)?$", buf[pos + 1 :]):
+                    return "", idx + 1, False
                 return "".join(out), idx + 1, True
             out.append(ch)
             pos += 1
@@ -287,18 +313,11 @@ def _parse_single_quoted_multiline(lines: list[str], start_idx: int, initial: st
 
 
 def _parse_double_quoted_multiline(lines: list[str], start_idx: int, initial: str) -> tuple[str, int, bool]:
-    """解析 JSON/YAML 雙引號字串（支援跨行），回傳 (值, 下一行索引, 是否成功閉合)。"""
+    """解析 JSON/YAML 雙引號字串（支援跨行與行尾註解），遇到未跳脫內引號時 fail-closed。"""
     buf = initial
     idx = start_idx
     while True:
         stripped = buf.strip()
-        try:
-            decoded = json.loads(stripped)
-            if isinstance(decoded, str):
-                return decoded, idx + 1, True
-        except json.JSONDecodeError:
-            pass
-        # 偵測未跳脫結尾雙引號，避免無效跳脫字元被誤判成未閉合跨行字串。
         escaped = False
         closed_at = -1
         for pos, ch in enumerate(stripped):
@@ -314,7 +333,16 @@ def _parse_double_quoted_multiline(lines: list[str], start_idx: int, initial: st
                 closed_at = pos
                 break
         if closed_at != -1:
-            return stripped[1:closed_at], idx + 1, True
+            # 閉合雙引號後只允許空白或 # 註解，避免吞掉下一個 key 或靜默截斷內容。
+            if not re.match(r"^[ \t]*(?:#.*)?$", stripped[closed_at + 1 :]):
+                return "", idx + 1, False
+            token = stripped[: closed_at + 1]
+            try:
+                decoded = json.loads(token)
+                if isinstance(decoded, str):
+                    return decoded, idx + 1, True
+            except json.JSONDecodeError:
+                return token[1:-1], idx + 1, True
         idx += 1
         if idx >= len(lines):
             return "", idx, False
@@ -387,17 +415,19 @@ def parse_frontmatter(text: str) -> dict[str, Any]:
 
     # 統一以 \n 判斷分隔線，確保成對 CRLF 與 LF 檔案解析結果一致。
     normalized = text.replace("\r\n", "\n")
-    if not normalized.startswith("---\n"):
-        if normalized == "---":
+    open_match = re.match(r"^---[ \t]*\n", normalized)
+    if not open_match:
+        if re.fullmatch(r"---[ \t]*", normalized):
             return {"has_frontmatter": False, "status": "unterminated", "metadata": {}, "warnings": ["unterminated-frontmatter"], "body": ""}
         return {"has_frontmatter": False, "status": "missing", "metadata": {}, "warnings": [], "body": text}
 
-    close_match = re.search(r"\n---(?:\n|\Z)", normalized[3:])
+    header_start = open_match.end()
+    close_match = re.search(r"(?:^|\n)---[ \t]*(?:\n|\Z)", normalized[header_start:])
     if not close_match:
         return {"has_frontmatter": False, "status": "unterminated", "metadata": {}, "warnings": ["unterminated-frontmatter"], "body": ""}
 
-    raw_header = normalized[4 : 3 + close_match.start()]
-    body = normalized[3 + close_match.end() :]
+    raw_header = normalized[header_start : header_start + close_match.start()]
+    body = normalized[header_start + close_match.end() :]
     lines = raw_header.splitlines()
     metadata: dict[str, Any] = {}
     warnings: list[str] = []
@@ -426,9 +456,9 @@ def parse_frontmatter(text: str) -> dict[str, Any]:
 
         block_match = BLOCK_SCALAR_RE.match(val_str)
         if block_match:
-            value, next_idx = _parse_block_scalar(
-                lines, idx, block_match.group(1), block_match.group(2), block_match.group(3)
-            )
+            chomp = block_match.group(2) or block_match.group(5) or ""
+            indent_hint = block_match.group(3) or block_match.group(4) or ""
+            value, next_idx = _parse_block_scalar(lines, idx, block_match.group(1), chomp, indent_hint)
             metadata[key] = value
             idx = next_idx
             continue
@@ -491,8 +521,14 @@ def _skipped_symlink_record(rel_path: str, read_cap_bytes: int, is_skill: bool) 
     return record
 
 
-def _audit_markdown_file(path: Path, root: Path, read_cap_bytes: int, is_skill: bool = False) -> dict[str, Any]:
-    """讀取單一 Markdown 檔案（先驗 symlink 再開檔）並計算完整度量與截斷風險。"""
+def _audit_markdown_file(
+    path: Path,
+    root: Path,
+    read_cap_bytes: int,
+    is_skill: bool = False,
+    extra_redactions: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """讀取單一 Markdown 檔案（先驗 symlink 與一般檔案再開檔）並計算完整度量與截斷風險。"""
     rel_path = safe_relative_posix(path, root)
     if path.is_symlink():
         # 絕對不在 symlink 上呼叫 read_bytes()/read_text()，避免讀取稽核範圍外的敏感檔。
@@ -500,7 +536,7 @@ def _audit_markdown_file(path: Path, root: Path, read_cap_bytes: int, is_skill: 
 
     raw = path.read_bytes()
     metrics = measure_bytes(raw)
-    sections = split_sections_bytes(raw)
+    sections = split_sections_bytes(raw, extra_redactions=extra_redactions)
     hazard = check_read_cap_hazard(raw, read_cap_bytes)
 
     record: dict[str, Any] = {
@@ -525,11 +561,11 @@ def _audit_markdown_file(path: Path, root: Path, read_cap_bytes: int, is_skill: 
         manifest_raw = manifest_entry.encode("utf-8")
         record.update(
             {
-                "skill_name": redact_paths(skill_name),
+                "skill_name": redact_paths(skill_name, extra_redactions),
                 "has_frontmatter": fm["has_frontmatter"],
                 "frontmatter_status": fm["status"],
                 "frontmatter_warnings": fm["warnings"],
-                "metadata": {k: redact_paths(v) if isinstance(v, str) else v for k, v in metadata.items()},
+                "metadata": {k: redact_paths(v, extra_redactions) if isinstance(v, str) else v for k, v in metadata.items()},
                 "manifest_entry_bytes": len(manifest_raw),
                 "manifest_entry_metrics": measure_bytes(manifest_raw),
             }
@@ -570,7 +606,8 @@ def _discover_skill_files(skills_root: Path, audit_root: Path) -> tuple[list[Pat
                 if entry.name in {".git", "__pycache__", ".venv", "node_modules"}:
                     continue
                 stack.append(entry_path)
-            elif entry.name == "SKILL.md":
+            elif entry.name == "SKILL.md" and entry.is_file(follow_symlinks=False):
+                # 排除 named pipe / FIFO 等非一般檔案，避免 read_bytes() 永久阻塞。
                 found.append(entry_path)
 
     found.sort(key=lambda p: safe_relative_posix(p, audit_root))
@@ -583,23 +620,40 @@ def audit_directory(target_dir: str | Path, read_cap_bytes: int = DEFAULT_READ_C
         raise ValueError("read_cap_bytes must be a positive integer")
 
     root = Path(target_dir)
+    # 先拒絕 symlink 根目錄與非目錄目標，並避免在錯誤訊息中放入 root.name 外洩使用者名稱。
+    if root.is_symlink():
+        raise ValueError("Audit target must not be a symlink: <REDACTED_PATH>")
     if not root.exists():
-        raise FileNotFoundError(f"Audit target does not exist: {redact_paths(str(root.name))}")
+        raise FileNotFoundError("Audit target does not exist: <REDACTED_PATH>")
+    if not root.is_dir():
+        raise NotADirectoryError("Audit target is not a directory: <REDACTED_PATH>")
+
+    extra_redactions = tuple({str(root), str(root.absolute()), str(root.resolve())})
 
     agents_path = root / "AGENTS.md"
     agents_report: dict[str, Any] | None = None
-    # 先檢查 is_symlink() 再檢查 is_file()，確保斷裂的 symlink 也會被記錄且不開啟。
-    if agents_path.is_symlink() or agents_path.is_file():
-        agents_report = _audit_markdown_file(agents_path, root, read_cap_bytes=read_cap_bytes, is_skill=False)
+    # 先檢查 is_symlink()，非 symlink 再確認 lstat 為一般檔案，避免讀取 symlink 或阻塞於 FIFO。
+    if agents_path.is_symlink():
+        agents_report = _audit_markdown_file(
+            agents_path, root, read_cap_bytes=read_cap_bytes, is_skill=False, extra_redactions=extra_redactions
+        )
+    elif agents_path.exists() and stat.S_ISREG(agents_path.lstat().st_mode):
+        agents_report = _audit_markdown_file(
+            agents_path, root, read_cap_bytes=read_cap_bytes, is_skill=False, extra_redactions=extra_redactions
+        )
 
     skills_root = root / "skills"
     skill_paths, skipped_entries = _discover_skill_files(skills_root, root)
     skills_reports: list[dict[str, Any]] = []
     for skipped in skipped_entries:
-        if skipped["path"].endswith("SKILL.md"):
+        if Path(skipped["path"]).name == "SKILL.md":
             skills_reports.append(_skipped_symlink_record(skipped["path"], read_cap_bytes, is_skill=True))
     for skill_path in skill_paths:
-        skills_reports.append(_audit_markdown_file(skill_path, root, read_cap_bytes=read_cap_bytes, is_skill=True))
+        skills_reports.append(
+            _audit_markdown_file(
+                skill_path, root, read_cap_bytes=read_cap_bytes, is_skill=True, extra_redactions=extra_redactions
+            )
+        )
 
     skills_reports.sort(key=lambda r: r["path"])
 
@@ -681,8 +735,12 @@ def audit_directory(target_dir: str | Path, read_cap_bytes: int = DEFAULT_READ_C
             "skills_total_bytes": skills_total_bytes,
             "manifest_total_bytes": manifest_total_bytes,
             "manifest_total_chars": manifest_total_chars,
+            "manifest_non_ascii_chars": manifest_total_non_ascii,
             "manifest_est_tokens_chars_div_4": _ceil_div(manifest_total_chars, 4),
             "manifest_est_tokens_bytes_div_4": _ceil_div(manifest_total_bytes, 4),
+            "manifest_est_tokens_cjk_weighted": 0
+            if manifest_total_chars == 0
+            else math.ceil(((manifest_total_chars - manifest_total_non_ascii) / 4.0) + (manifest_total_non_ascii / 1.5)),
             "eager_total_bytes": eager_total_bytes,
             "eager_total_chars": eager_total_chars,
             "eager_non_ascii_chars": eager_total_non_ascii,
@@ -1236,8 +1294,10 @@ def run_synthetic_benchmark(read_cap_bytes: int = DEFAULT_READ_CAP_BYTES) -> dic
                     "domains": list(DOMAINS),
                     "bytes": mono_summary["manifest_total_bytes"],
                     "chars": mono_summary["manifest_total_chars"],
+                    "non_ascii_chars": mono_summary["manifest_non_ascii_chars"],
                     "est_tokens_chars_div_4": mono_summary["manifest_est_tokens_chars_div_4"],
                     "est_tokens_bytes_div_4": mono_summary["manifest_est_tokens_bytes_div_4"],
+                    "est_tokens_cjk_weighted": mono_summary["manifest_est_tokens_cjk_weighted"],
                 },
                 "monolithic_total_per_turn": {
                     "bytes": mono_bytes,
@@ -1326,12 +1386,12 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         "| Component | Measured Bytes | Measured Chars | Non-ASCII Chars | Modeled `chars/4` | Modeled `bytes/4` | Modeled CJK-Weighted |",
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
         f"| Monolithic `AGENTS.md` | {ma['bytes']:,} | {ma['chars']:,} | {ma['non_ascii_chars']:,} | {ma['est_tokens_chars_div_4']:,} | {ma['est_tokens_bytes_div_4']:,} | {ma['est_tokens_cjk_weighted']:,} |",
-        f"| Monolithic skill manifest ({mm['skill_count']} skills) | {mm['bytes']:,} | {mm['chars']:,} | 0 | {mm['est_tokens_chars_div_4']:,} | {mm['est_tokens_bytes_div_4']:,} | {mm['est_tokens_chars_div_4']:,} |",
+        f"| Monolithic skill manifest ({mm['skill_count']} skills) | {mm['bytes']:,} | {mm['chars']:,} | {mm['non_ascii_chars']:,} | {mm['est_tokens_chars_div_4']:,} | {mm['est_tokens_bytes_div_4']:,} | {mm['est_tokens_cjk_weighted']:,} |",
         f"| **Monolithic total / turn** | **{mt['bytes']:,}** | **{mt['chars']:,}** | **{mt['non_ascii_chars']:,}** | **{mt['est_tokens_chars_div_4']:,}** | **{mt['est_tokens_bytes_div_4']:,}** | **{mt['est_tokens_cjk_weighted']:,}** |",
         f"| Layered always-on core | {core['bytes']:,} | {core['chars']:,} | {core['non_ascii_chars']:,} | {core['est_tokens_chars_div_4']:,} | {core['est_tokens_bytes_div_4']:,} | {core['est_tokens_cjk_weighted']:,} |",
-        f"| Compact 40-skill index only | {ci['bytes']:,} | {ci['chars']:,} | 0 | {ci['est_tokens_chars_div_4']:,} | {ci['est_tokens_bytes_div_4']:,} | {ci['est_tokens_chars_div_4']:,} |",
-        f"| Surface-only router table | {sr['bytes']:,} | {sr['chars']:,} | 0 | {sr['est_tokens_chars_div_4']:,} | {sr['est_tokens_bytes_div_4']:,} | {sr['est_tokens_chars_div_4']:,} |",
-        f"| Obligation-aware router table | {obr['bytes']:,} | {obr['chars']:,} | 0 | {obr['est_tokens_chars_div_4']:,} | {obr['est_tokens_bytes_div_4']:,} | {obr['est_tokens_chars_div_4']:,} |",
+        f"| Compact {mm['skill_count']}-skill index only | {ci['bytes']:,} | {ci['chars']:,} | {ci['non_ascii_chars']:,} | {ci['est_tokens_chars_div_4']:,} | {ci['est_tokens_bytes_div_4']:,} | {ci['est_tokens_cjk_weighted']:,} |",
+        f"| Surface-only router table | {sr['bytes']:,} | {sr['chars']:,} | {sr['non_ascii_chars']:,} | {sr['est_tokens_chars_div_4']:,} | {sr['est_tokens_bytes_div_4']:,} | {sr['est_tokens_cjk_weighted']:,} |",
+        f"| Obligation-aware router table | {obr['bytes']:,} | {obr['chars']:,} | {obr['non_ascii_chars']:,} | {obr['est_tokens_chars_div_4']:,} | {obr['est_tokens_bytes_div_4']:,} | {obr['est_tokens_cjk_weighted']:,} |",
         f"| Avg. on-demand load unit (1 slice + 1 skill body) | {unit['bytes']:,} | {unit['chars']:,} | — | {unit['est_tokens_chars_div_4']:,} | {unit['est_tokens_bytes_div_4']:,} | — |",
         "",
         f"Host read-cap check (`{report['read_cap_bytes']:,}` bytes): monolithic `AGENTS.md` exceeds cap = **{ma['exceeds_read_cap']}** (`{ma['unread_tail_bytes']:,}` bytes past cap). Put mandatory redlines first.",
@@ -1376,6 +1436,7 @@ def render_markdown_report(report: dict[str, Any]) -> str:
     rs = sv["routing_scenarios"]
     os_ = sv["obligation_scenarios"]
     fi = sv["fault_injections"]
+    fault_pct = (fi["caught"] / fi["total"] * 100.0) if fi["total"] else 0.0
     lines.extend(
         [
             "",
@@ -1383,7 +1444,7 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             "",
             f"- **Core & adversarial routing**: `{rs['passed']}/{rs['total']}` passed (`{rs['silent_drops']}` silent drops of mandatory redlines).",
             f"- **Cross-cutting semantic obligations**: surface-only caught `{os_['surface_only_caught']}/{os_['total']}` vs. obligation-aware caught **`{os_['obligation_aware_caught']}/{os_['total']}`**.",
-            f"- **Single-site fault injections**: **`{fi['caught']}/{fi['total']}`** caught fail-closed (`100%` mutation detection when all pass).",
+            f"- **Single-site fault injections**: **`{fi['caught']}/{fi['total']}`** caught fail-closed (`{fault_pct:.1f}%` mutation detection).",
             "",
             "| Obligation Scenario | Expected Domains | Surface-Only Routed | Obligation-Aware Routed | Triggered Cues |",
             "| --- | --- | --- | --- | --- |",
@@ -1420,8 +1481,12 @@ def render_markdown_report(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def check_against_committed(results_path: Path = DEFAULT_RESULTS_PATH, read_cap_bytes: int = DEFAULT_READ_CAP_BYTES) -> tuple[bool, list[str]]:
-    """比對目前確定性基準結果與已提交的 results.json，任何漂移或紅線漏檢皆回傳失敗。"""
+def check_against_committed(
+    results_path: Path = DEFAULT_RESULTS_PATH,
+    read_cap_bytes: int = DEFAULT_READ_CAP_BYTES,
+    report_path: Path | None = None,
+) -> tuple[bool, list[str]]:
+    """比對目前確定性基準結果與已提交的 results.json（及選用 REPORT.md），任何漂移或紅線漏檢皆失敗。"""
     errors: list[str] = []
     if not results_path.is_file():
         return False, [f"missing-results-file: {results_path.name}"]
@@ -1435,6 +1500,17 @@ def check_against_committed(results_path: Path = DEFAULT_RESULTS_PATH, read_cap_
         errors.append("safety-verification-failed")
     if deterministic_projection(fresh) != deterministic_projection(committed):
         errors.append("benchmark-drift-detected")
+    if report_path is not None:
+        if not report_path.is_file():
+            errors.append(f"missing-report-file: {report_path.name}")
+        else:
+            try:
+                committed_report = report_path.read_text(encoding="utf-8")
+            except OSError:
+                errors.append("unreadable-report-file")
+            else:
+                if committed_report != render_markdown_report(fresh):
+                    errors.append("report-drift-detected")
     return not errors, errors
 
 
@@ -1516,7 +1592,16 @@ def main(argv: list[str] | None = None) -> int:
     if args.audit:
         try:
             report = audit_directory(args.audit, read_cap_bytes=args.read_cap_bytes)
-        except (OSError, ValueError) as exc:
+        except OSError as exc:
+            # 僅輸出 strerror，避免 exc.filename 將非家目錄之絕對路徑外洩至終端或 JSON。
+            detail = exc.strerror or type(exc).__name__
+            msg = redact_paths(f"{type(exc).__name__}: {detail}")
+            if args.json:
+                print(json.dumps({"ok": False, "error": msg}, ensure_ascii=False))
+            else:
+                print(f"Audit failed: {msg}", file=sys.stderr)
+            return 1
+        except ValueError as exc:
             msg = redact_paths(str(exc))
             if args.json:
                 print(json.dumps({"ok": False, "error": msg}, ensure_ascii=False))
@@ -1537,7 +1622,11 @@ def main(argv: list[str] | None = None) -> int:
             print(_format_benchmark_human(report))
         return 0 if report["all_safety_passed"] else 1
 
-    ok, errors = check_against_committed(DEFAULT_RESULTS_PATH, read_cap_bytes=args.read_cap_bytes)
+    ok, errors = check_against_committed(
+        DEFAULT_RESULTS_PATH,
+        read_cap_bytes=args.read_cap_bytes,
+        report_path=DEFAULT_REPORT_PATH,
+    )
     if args.json:
         print(json.dumps({"ok": ok, "errors": errors}, ensure_ascii=False))
     elif ok:

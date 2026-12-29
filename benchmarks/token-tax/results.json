@@ -25,8 +25,10 @@
       ],
       "bytes": 11208,
       "chars": 11208,
+      "non_ascii_chars": 0,
       "est_tokens_chars_div_4": 2802,
-      "est_tokens_bytes_div_4": 2802
+      "est_tokens_bytes_div_4": 2802,
+      "est_tokens_cjk_weighted": 2802
     },
     "monolithic_total_per_turn": {
       "bytes": 26283,

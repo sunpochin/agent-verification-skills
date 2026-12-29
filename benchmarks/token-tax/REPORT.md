@@ -40,7 +40,7 @@ Conservative resend uses `(turns + 1) / 2` for `turns > 1` (`1.0` for `turns == 
 
 - **Core & adversarial routing**: `12/12` passed (`0` silent drops of mandatory redlines).
 - **Cross-cutting semantic obligations**: surface-only caught `0/4` vs. obligation-aware caught **`4/4`**.
-- **Single-site fault injections**: **`6/6`** caught fail-closed (`100%` mutation detection when all pass).
+- **Single-site fault injections**: **`6/6`** caught fail-closed (`100.0%` mutation detection).
 
 | Obligation Scenario | Expected Domains | Surface-Only Routed | Obligation-Aware Routed | Triggered Cues |
 | --- | --- | --- | --- | --- |
