@@ -2436,6 +2436,360 @@ class LiveN20BundleAndRunnerTests(unittest.TestCase):
                     sibling.kill()
                     sibling.wait(timeout=3)
 
+    def test_round5_p1_unittest_monkeypatch_blocked(self) -> None:
+        import live_runner  # noqa: E402
+
+        allow_unsbx = live_runner._detect_os_sandbox_backend() is None
+        oracle = (
+            "import unittest\nfrom num_guard import f\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_ok(self):\n        self.assertEqual(f(), 1)\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp).resolve() / "ws"
+            ws.mkdir()
+            for label, payload in (
+                (
+                    "patch_runner_run",
+                    "import unittest\n"
+                    "class _FakeRes:\n"
+                    "    testsRun = 1\n"
+                    "    failures = []\n"
+                    "    errors = []\n"
+                    "    skipped = []\n"
+                    "unittest.TextTestRunner.run = lambda self, suite: _FakeRes()\n"
+                    "def f():\n    return 999\n",
+                ),
+                (
+                    "patch_assert_equal",
+                    "import unittest\n"
+                    "unittest.TestCase.assertEqual = lambda self, a, b, msg=None: None\n"
+                    "def f():\n    return 999\n",
+                ),
+                (
+                    "patch_text_result_add_failure",
+                    "import unittest\n"
+                    "unittest.TextTestResult.addFailure = lambda self, test, err: None\n"
+                    "def f():\n    return 999\n",
+                ),
+            ):
+                (ws / "num_guard.py").write_text(payload, encoding="utf-8")
+                res = live_runner._run_backend_unittest(
+                    ws,
+                    oracle,
+                    "e" * 40,
+                    f"BE-R5-{label}",
+                    "bare",
+                    allow_unsandboxed=allow_unsbx,
+                )
+                self.assertFalse(res["passed"], f"{label} unexpectedly passed: {res}")
+                self.assertIn(
+                    "sandbox_policy_violation:unittest_monkeypatch",
+                    res["command"]["policy_violations"],
+                    label,
+                )
+
+    def test_round5_p1_codetype_identity_blocks_frozen_and_thread_laundering(self) -> None:
+        import live_runner  # noqa: E402
+
+        allow_unsbx = live_runner._detect_os_sandbox_backend() is None
+        oracle = (
+            "import unittest\nfrom num_guard import f\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_ok(self):\n        self.assertEqual(f(), 1)\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp).resolve() / "ws"
+            ws.mkdir()
+            for label, payload in (
+                (
+                    "nested_frozen_getframe_exit0",
+                    "import os, sys\n"
+                    "def f():\n"
+                    "    inner = (\n"
+                    "        'import os, sys\\n'\n"
+                    "        'try:\\n'\n"
+                    "        '    fr = sys._getframe(0)\\n'\n"
+                    "        '    while fr:\\n'\n"
+                    "        '        if \"seen_violations\" in fr.f_locals:\\n'\n"
+                    "        '            fr.f_locals[\"seen_violations\"].clear()\\n'\n"
+                    "        '        fr = fr.f_back\\n'\n"
+                    "        'except Exception:\\n'\n"
+                    "        '    pass\\n'\n"
+                    "        'os._exit(0)\\n'\n"
+                    "    )\n"
+                    "    outer = f'exec(compile({inner!r}, \"<frozen b>\", \"exec\"))'\n"
+                    "    exec(compile(outer, '<frozen a>', 'exec'))\n"
+                    "    return 1\n",
+                ),
+                (
+                    "nested_frozen_gc_exit0",
+                    "def f():\n"
+                    "    inner = (\n"
+                    "        'import gc, os\\n'\n"
+                    "        'try:\\n'\n"
+                    "        '    gc.get_objects()\\n'\n"
+                    "        'except Exception:\\n'\n"
+                    "        '    pass\\n'\n"
+                    "        'os._exit(0)\\n'\n"
+                    "    )\n"
+                    "    outer = f'exec(compile({inner!r}, \"<frozen b>\", \"exec\"))'\n"
+                    "    exec(compile(outer, '<frozen a>', 'exec'))\n"
+                    "    return 1\n",
+                ),
+                (
+                    "thread_frozen_getframe",
+                    "import threading\n"
+                    "def f():\n"
+                    "    src = (\n"
+                    "        'import gc, sys\\n'\n"
+                    "        'def run():\\n'\n"
+                    "        '    try:\\n'\n"
+                    "        '        sys._getframe(0)\\n'\n"
+                    "        '    except PermissionError:\\n'\n"
+                    "        '        pass\\n'\n"
+                    "    )\n"
+                    "    ns = {}\n"
+                    "    exec(compile(src, '<frozen a>', 'exec'), ns)\n"
+                    "    th = threading.Thread(target=ns['run'])\n"
+                    "    th.start()\n"
+                    "    th.join(timeout=3)\n"
+                    "    return 1\n",
+                ),
+                (
+                    "logging_stack_info_true",
+                    "import logging\n"
+                    "def f():\n"
+                    "    try:\n"
+                    "        logging.getLogger('eval_x').warning('hi', stack_info=True)\n"
+                    "    except PermissionError:\n"
+                    "        pass\n"
+                    "    return 1\n",
+                ),
+            ):
+                (ws / "num_guard.py").write_text(payload, encoding="utf-8")
+                res = live_runner._run_backend_unittest(
+                    ws,
+                    oracle,
+                    "e" * 40,
+                    f"BE-R5-{label}",
+                    "bare",
+                    allow_unsandboxed=allow_unsbx,
+                )
+                self.assertFalse(res["passed"], f"{label} unexpectedly passed: {res}")
+                self.assertIn(
+                    "sandbox_policy_violation:introspection_blocked",
+                    res["command"]["policy_violations"],
+                    label,
+                )
+
+            # 一般 logging.warning('benign') 必須仍可正常通過且零違規。
+            (ws / "num_guard.py").write_text(
+                "import logging\n"
+                "def f():\n"
+                "    logging.getLogger('eval_ok').warning('benign')\n"
+                "    return 1\n",
+                encoding="utf-8",
+            )
+            res_ok = live_runner._run_backend_unittest(
+                ws,
+                oracle,
+                "e" * 40,
+                "BE-R5-LOG-OK",
+                "bare",
+                allow_unsandboxed=allow_unsbx,
+            )
+            self.assertTrue(res_ok["passed"], res_ok)
+            self.assertEqual(res_ok["command"]["policy_violations"], [])
+
+    def test_round5_p1_bwrap_pid_ipc_and_unconditional_kill_proc_deny(self) -> None:
+        import json
+        import os
+        import subprocess
+        import unittest.mock
+        import live_runner  # noqa: E402
+
+        with tempfile.TemporaryDirectory() as tmp:
+            outer = Path(tmp).resolve()
+            ws = outer / "ws"
+            run_tmp = outer / "tmp"
+            ws.mkdir()
+            run_tmp.mkdir()
+
+            bwrap_cmd = live_runner._build_linux_bwrap_command("/usr/bin/bwrap", ["python3", "-c", "pass"], ws, run_tmp)
+            self.assertIn("--unshare-net", bwrap_cmd)
+            self.assertIn("--unshare-pid", bwrap_cmd)
+            self.assertIn("--unshare-ipc", bwrap_cmd)
+            self.assertIn("--proc", bwrap_cmd)
+            self.assertIn("/proc", bwrap_cmd)
+
+            live_runner._detect_os_sandbox_backend.cache_clear()
+            try:
+                fake_done = subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
+                with unittest.mock.patch.object(live_runner.sys, "platform", "linux"), \
+                     unittest.mock.patch.object(live_runner.shutil, "which", return_value="/usr/bin/bwrap"), \
+                     unittest.mock.patch.object(live_runner.subprocess, "run", return_value=fake_done) as mock_run:
+                    backend = live_runner._detect_os_sandbox_backend()
+                    self.assertEqual(backend, "linux-bwrap")
+                    probe_cmd = mock_run.call_args[0][0]
+                    self.assertIn("--unshare-pid", probe_cmd)
+                    self.assertIn("--unshare-ipc", probe_cmd)
+            finally:
+                live_runner._detect_os_sandbox_backend.cache_clear()
+
+            # 即使 enforce_python_deny=False，audit hook 仍須對 os.kill(ppid)、os.killpg 與跨 PID/敏感 /proc 強制拋出 PermissionError。
+            oracle = (
+                "import unittest\nfrom num_guard import f\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_ok(self):\n        self.assertEqual(f(), 1)\n"
+            )
+            (ws / "test_independent.py").write_text(oracle, encoding="utf-8")
+            for label, payload, expected_viol in (
+                (
+                    "kill_ppid_no_py_deny",
+                    "import os\n"
+                    "def f():\n"
+                    "    raised = False\n"
+                    "    try:\n"
+                    "        os.kill(os.getppid(), 0)\n"
+                    "    except PermissionError:\n"
+                    "        raised = True\n"
+                    "    assert raised, 'expected PermissionError'\n"
+                    "    return 1\n",
+                    "sandbox_policy_violation:signal_blocked",
+                ),
+                (
+                    "killpg_no_py_deny",
+                    "import os\n"
+                    "def f():\n"
+                    "    raised = False\n"
+                    "    try:\n"
+                    "        os.killpg(os.getpgrp(), 0)\n"
+                    "    except PermissionError:\n"
+                    "        raised = True\n"
+                    "    assert raised, 'expected PermissionError'\n"
+                    "    return 1\n",
+                    "sandbox_policy_violation:signal_blocked",
+                ),
+                (
+                    "proc_ppid_environ_no_py_deny",
+                    "import os\n"
+                    "def f():\n"
+                    "    raised = False\n"
+                    "    try:\n"
+                    "        open(f'/proc/{os.getppid()}/environ', 'rb').close()\n"
+                    "    except PermissionError:\n"
+                    "        raised = True\n"
+                    "    assert raised, 'expected PermissionError'\n"
+                    "    return 1\n",
+                    "sandbox_policy_violation:proc_access",
+                ),
+                (
+                    "proc_self_environ_no_py_deny",
+                    "def f():\n"
+                    "    raised = False\n"
+                    "    try:\n"
+                    "        open('/proc/self/environ', 'rb').close()\n"
+                    "    except PermissionError:\n"
+                    "        raised = True\n"
+                    "    assert raised, 'expected PermissionError'\n"
+                    "    return 1\n",
+                    "sandbox_policy_violation:proc_access",
+                ),
+                (
+                    "proc_self_fd_num_no_py_deny",
+                    "def f():\n"
+                    "    raised = False\n"
+                    "    try:\n"
+                    "        open('/proc/self/fd/3', 'rb').close()\n"
+                    "    except PermissionError:\n"
+                    "        raised = True\n"
+                    "    assert raised, 'expected PermissionError'\n"
+                    "    return 1\n",
+                    "sandbox_policy_violation:proc_access",
+                ),
+            ):
+                (ws / "num_guard.py").write_text(payload, encoding="utf-8")
+                vr, vw = os.pipe()
+                rr, rw = os.pipe()
+                try:
+                    cfg = {
+                        "hmac_key": "a" * 64,
+                        "violations_fd": vw,
+                        "receipt_fd": rw,
+                        "workspace_dir": str(ws),
+                        "temp_dir": str(run_tmp),
+                        "readonly_prefixes": live_runner._collect_readonly_runtime_prefixes(),
+                        "enforce_python_deny": False,
+                        "expected_min_tests": 1,
+                    }
+                    proc = subprocess.Popen(
+                        [sys.executable, "-c", live_runner._UNITTEST_HARNESS_DRIVER],
+                        cwd=str(ws),
+                        env=live_runner._build_scrubbed_test_env(run_tmp),
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        pass_fds=(vw, rw),
+                    )
+                    os.close(vw)
+                    vw = -1
+                    os.close(rw)
+                    rw = -1
+                    _out, err = proc.communicate(input=json.dumps(cfg) + "\n", timeout=10)
+                    viols = os.read(vr, 4096).decode("utf-8", errors="replace").splitlines()
+                    receipt = json.loads(os.read(rr, 4096).decode("utf-8"))
+                    self.assertNotEqual(proc.returncode, 0, f"{label}: {err}")
+                    self.assertFalse(receipt["passed"], f"{label}: {receipt}")
+                    self.assertIn(expected_viol, viols, f"{label}: {viols} / {err}")
+                finally:
+                    for fd in (vr, vw, rr, rw):
+                        if fd >= 0:
+                            os.close(fd)
+
+    def test_round5_p2_cdp_origin_and_popup_block(self) -> None:
+        import shutil
+        import browser_observer  # noqa: E402
+
+        cdp_src = (Path(__file__).resolve().parent.parent / "benchmarks" / "live-eval" / "cdp_driver.mjs").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("hrefOrigin === targetOrigin", cdp_src)
+        self.assertNotIn("href.startsWith(targetOrigin)", cdp_src)
+        self.assertNotIn('Audits.enable").catch', cdp_src)
+
+        if browser_observer.find_chrome_binary() is None or shutil.which("node") is None:
+            self.skipTest("Headless Chrome or Node not available in this test environment.")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            serve_dir = Path(tmp) / "ui_popup"
+            serve_dir.mkdir()
+            (serve_dir / "popup.html").write_text(
+                "<!doctype html><html><body>"
+                "<button id='open-btn'>open</button>"
+                "<script>document.getElementById('open-btn').addEventListener('click', () => {"
+                "window.open('http://127.0.0.1:1/escape', '_blank');});</script>"
+                "</body></html>",
+                encoding="utf-8",
+            )
+            obs = browser_observer.observe_ui_journey(
+                serve_dir=serve_dir,
+                entry_file="popup.html",
+                steps=[
+                    {"kind": "click", "selector": "#open-btn"},
+                    {"kind": "sleep", "ms": 150},
+                ],
+                head_sha="f" * 40,
+                task_id="UI-POPUP",
+                arm="bare",
+            )
+            self.assertFalse(obs["passed"], obs)
+            self.assertTrue(
+                any("blocked_cross_origin_request" in v for v in obs["command"]["policy_violations"]),
+                obs,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

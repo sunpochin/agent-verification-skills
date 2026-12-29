@@ -281,10 +281,17 @@ async function waitForPageLoad(client, url) {
     const state = await client.evalJs("({ href: location.href, ready: document.readyState })");
     const href = String(state?.href || "");
     const ready = String(state?.ready || "");
+    // 嚴格比對 URL.origin，防止 http://127.0.0.1:<port>1 或偽造子網域誤通過 startsWith 檢查。
+    let hrefOrigin = "";
+    try {
+      hrefOrigin = new URL(href).origin;
+    } catch {
+      hrefOrigin = "";
+    }
     if (
       loadFired &&
       href !== "about:blank" &&
-      href.startsWith(targetOrigin) &&
+      hrefOrigin === targetOrigin &&
       (ready === "complete" || ready === "interactive")
     ) {
       await new Promise((r) => setTimeout(r, 80));
@@ -422,11 +429,21 @@ async function main() {
   const client = new CdpClient(safeWsUrl);
   const policyViolations = [];
   const inflightIntercepts = new Set();
+  const initialTargetIds = new Set();
   const recordBlockedRequest = (rawUrl) => {
     const entry = `blocked_cross_origin_request:${sanitizeViolationUrl(rawUrl)}`;
     if (!policyViolations.includes(entry)) {
       policyViolations.push(entry);
     }
+  };
+  const closeUnexpectedTarget = (info) => {
+    if (info?.type !== "page" || !info.targetId || initialTargetIds.has(info.targetId)) {
+      return;
+    }
+    recordBlockedRequest(info.url || "popup_target");
+    const closeTask = client.send("Target.closeTarget", { targetId: info.targetId }).catch(() => {});
+    inflightIntercepts.add(closeTask);
+    closeTask.finally(() => inflightIntercepts.delete(closeTask));
   };
 
   // 在導覽前攔截所有瀏覽器請求：封鎖任何非本機專屬 port（含 127.0.0.1 其他 port、localhost、file://、外部網域）的連線並寫入違規紀錄。
@@ -465,12 +482,34 @@ async function main() {
       recordBlockedRequest(blockedUrl);
     }
   });
+  // 偵測並關閉任何新開彈出分頁（window.open / target=_blank），避免繞過當前分頁之網路攔截與違規記錄。
+  client.on("Page.windowOpen", (params) => {
+    recordBlockedRequest(params?.url || "popup_window");
+  });
+  client.on("Target.targetCreated", (params) => {
+    closeUnexpectedTarget(params?.targetInfo);
+  });
+  client.on("Target.targetInfoChanged", (params) => {
+    closeUnexpectedTarget(params?.targetInfo);
+  });
 
   try {
     await client.connect();
+    const targetInfoRes = await client.send("Target.getTargetInfo").catch(() => ({}));
+    if (targetInfoRes?.targetInfo?.targetId) {
+      initialTargetIds.add(targetInfoRes.targetInfo.targetId);
+    }
+    const existingTargets = await client.send("Target.getTargets").catch(() => ({}));
+    for (const info of existingTargets?.targetInfos || []) {
+      if (info?.targetId) {
+        initialTargetIds.add(info.targetId);
+      }
+    }
+    await client.send("Target.setDiscoverTargets", { discover: true });
     await client.send("Fetch.enable", { patterns: [{ urlPattern: "*" }] });
     await client.send("Network.enable");
-    await client.send("Audits.enable").catch(() => {});
+    // 不靜默吞掉 Audits.enable 錯誤，確保嚴格 CSP 違規稽核通道失效時立即 fail-closed。
+    await client.send("Audits.enable");
     await waitForPageLoad(client, safeTargetUrl);
     const result = await runSteps(client, plan.steps || []);
     // 預留短暫排空視窗，確保頁面腳本非同步發出的 no-cors fetch / beacon 均被 Fetch.requestPaused 攔截紀錄。
