@@ -566,7 +566,8 @@ def _index_module(mod_info: ModuleInfo, *, check_decorated: bool) -> None:
                     mod_info.class_bases.setdefault(stmt.name, []).extend(stmt.bases)
 
                 has_custom_new_or_init = [False]
-                has_bases = len(stmt.bases) > 0
+                # 含 metaclass=... 等類別關鍵字參數時可能由 __prepare__/__call__ 決定建構子參數，不可視為 0 參數預設建構子。
+                has_bases = len(stmt.bases) > 0 or len(stmt.keywords) > 0
                 cls_decs = [_decorator_short_name(d) for d in stmt.decorator_list]
                 has_cls_dec = len(cls_decs) > 0
                 index_class_stmts(
@@ -860,6 +861,13 @@ def _collect_local_scope_bindings(
                     _collect_assigned_names(item.optional_vars, non_import_locals)
         elif isinstance(cur, ast.ExceptHandler) and cur.name:
             non_import_locals.add(cur.name)
+        elif isinstance(cur, ast.MatchAs) and cur.name:
+            # 收集 match/case 模式綁定名稱，避免將區域變數誤判為同名外層函式呼叫。
+            non_import_locals.add(cur.name)
+        elif isinstance(cur, ast.MatchStar) and cur.name:
+            non_import_locals.add(cur.name)
+        elif isinstance(cur, ast.MatchMapping) and cur.rest:
+            non_import_locals.add(cur.rest)
         elif isinstance(cur, ast.Import):
             for alias in cur.names:
                 if alias.asname:
@@ -1618,9 +1626,16 @@ def _analyze_workspace(
                 scoped_from_imports=scoped_from_imports,
                 has_dynamic_exports=info.has_dynamic_exports,
             )
-            if mock_kind is None or not call_node.args:
+            if mock_kind is None:
                 return
-            first_arg = call_node.args[0]
+            if call_node.args:
+                first_arg = call_node.args[0]
+            else:
+                # 支援 `patch(target="pkg.mod.missing")` 等僅使用關鍵字參數的呼叫形式。
+                first_arg = next(
+                    (kw.value for kw in call_node.keywords if kw.arg == "target"),
+                    None,
+                )
             if not isinstance(first_arg, ast.Constant) or not isinstance(first_arg.value, str):
                 return
             target_str = first_arg.value

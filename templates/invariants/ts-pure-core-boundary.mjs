@@ -138,6 +138,7 @@ const OBJECT_EXPR_PRECEDING_PUNCT = new Set([
   "^",
   "~",
   "!",
+  "...",
 ]);
 const OBJECT_EXPR_PRECEDING_KEYWORDS = new Set([
   "return",
@@ -151,6 +152,10 @@ const OBJECT_EXPR_PRECEDING_KEYWORDS = new Set([
   "new",
   "await",
   "yield",
+]);
+const EXPR_BODY_PRECEDING_KEYWORDS = new Set([
+  ...OBJECT_EXPR_PRECEDING_KEYWORDS,
+  "extends",
 ]);
 
 // 上下文識別字 `of` 不列入此集合，改於 `for...of` 標頭語境精確標記 `isForOfKeyword`。
@@ -570,7 +575,7 @@ function isModuleSpecifierBraceAt(tokens, prevIdx) {
   return false;
 }
 
-function isClassHeaderBeforeBrace(tokens, prevIdx) {
+function findClassHeaderStart(tokens, prevIdx) {
   let depthParen = 0;
   let depthBracket = 0;
   let depthAngle = 0;
@@ -579,11 +584,11 @@ function isClassHeaderBeforeBrace(tokens, prevIdx) {
     if (t.type === "punct") {
       if (t.value === ")") depthParen += 1;
       else if (t.value === "(") {
-        if (depthParen === 0) return false;
+        if (depthParen === 0) return -1;
         depthParen -= 1;
       } else if (t.value === "]") depthBracket += 1;
       else if (t.value === "[") {
-        if (depthBracket === 0) return false;
+        if (depthBracket === 0) return -1;
         depthBracket -= 1;
       } else if (t.value === ">") depthAngle += 1;
       else if (t.value === "<") {
@@ -594,7 +599,7 @@ function isClassHeaderBeforeBrace(tokens, prevIdx) {
         depthAngle === 0 &&
         (t.value === ";" || t.value === "{" || t.value === "}")
       ) {
-        return false;
+        return -1;
       }
       continue;
     }
@@ -610,7 +615,7 @@ function isClassHeaderBeforeBrace(tokens, prevIdx) {
         tokens[k - 1]?.value !== "." &&
         tokens[k - 1]?.value !== "?."
       ) {
-        return true;
+        return k;
       }
       if (
         t.value === "function" ||
@@ -621,9 +626,433 @@ function isClassHeaderBeforeBrace(tokens, prevIdx) {
         t.value === "var" ||
         t.value === "return"
       ) {
+        return -1;
+      }
+    }
+  }
+  return -1;
+}
+
+function isArrowReturnTypeBrace(tokens, closeBraceIdx) {
+  let braceDepth = 1;
+  let m = closeBraceIdx - 1;
+  while (m >= 0 && braceDepth > 0) {
+    if (tokens[m].type === "punct") {
+      if (tokens[m].value === "}") braceDepth += 1;
+      else if (tokens[m].value === "{") braceDepth -= 1;
+    }
+    m -= 1;
+  }
+  while (m >= 0 && tokens[m].type === "punct" && tokens[m].value === "=>") {
+    let p = m - 1;
+    if (tokens[p]?.type !== "punct" || tokens[p].value !== ")") {
+      return false;
+    }
+    let pd = 1;
+    p -= 1;
+    while (p >= 0 && pd > 0) {
+      if (tokens[p].type === "punct") {
+        if (tokens[p].value === ")") pd += 1;
+        else if (tokens[p].value === "(") pd -= 1;
+      }
+      p -= 1;
+    }
+    if (p < 0) return false;
+    // 僅接受 `function(...): (...) => { ... }` 鏈式回傳型別，避免誤跳過一般箭頭函式主體。
+    if (
+      tokens[p].type === "punct" &&
+      tokens[p].value === ":" &&
+      tokens[p - 1]?.type === "punct" &&
+      tokens[p - 1].value === ")"
+    ) {
+      return true;
+    }
+    m = p;
+  }
+  return false;
+}
+
+function findFunctionHeaderStart(tokens, prevIdx) {
+  let depthParen = 0;
+  let depthBracket = 0;
+  let depthAngle = 0;
+  let depthBrace = 0;
+  let sawParamClose = false;
+  let sawReturnColon = false;
+  let sawArrowInReturn = false;
+  for (let k = prevIdx; k >= 0; k -= 1) {
+    const t = tokens[k];
+    if (t.type === "punct") {
+      if (t.value === ")") {
+        if (
+          depthParen === 0 &&
+          depthBracket === 0 &&
+          depthAngle === 0 &&
+          depthBrace === 0
+        ) {
+          if (sawParamClose && !sawReturnColon) return -1;
+          sawParamClose = true;
+        }
+        depthParen += 1;
+        continue;
+      }
+      if (t.value === "(") {
+        if (depthParen === 0) return -1;
+        depthParen -= 1;
+        continue;
+      }
+      if (t.value === "]") {
+        depthBracket += 1;
+        continue;
+      }
+      if (t.value === "[") {
+        if (depthBracket === 0) return -1;
+        depthBracket -= 1;
+        continue;
+      }
+      if (t.value === ">") {
+        depthAngle += 1;
+        continue;
+      }
+      if (t.value === "<") {
+        if (depthAngle > 0) depthAngle -= 1;
+        continue;
+      }
+      if (t.value === "}") {
+        // 僅跳過型別回傳註記（例如 `function(): { a: number } {` 或 `function(): (x: number) => { a: number } {`），禁止跨過前一個語句區塊。
+        if (
+          depthParen === 0 &&
+          depthBracket === 0 &&
+          depthAngle === 0 &&
+          depthBrace === 0 &&
+          t.closedBraceKind !== "type_body" &&
+          !isArrowReturnTypeBrace(tokens, k)
+        ) {
+          return -1;
+        }
+        depthBrace += 1;
+        continue;
+      }
+      if (t.value === "{") {
+        if (depthBrace === 0) return -1;
+        depthBrace -= 1;
+        continue;
+      }
+      if (
+        depthParen === 0 &&
+        depthBracket === 0 &&
+        depthAngle === 0 &&
+        depthBrace === 0
+      ) {
+        if (t.value === "=>") {
+          if (k === prevIdx) return -1;
+          sawArrowInReturn = true;
+          sawParamClose = false;
+          sawReturnColon = true;
+          continue;
+        }
+        if (t.value === ":") {
+          if (!sawParamClose) {
+            sawReturnColon = true;
+            continue;
+          }
+          if (sawArrowInReturn) {
+            sawArrowInReturn = false;
+            sawParamClose = false;
+            continue;
+          }
+          return -1;
+        }
+        if (t.value === ";" || t.value === "=" || t.value === ",") {
+          return -1;
+        }
+      }
+      continue;
+    }
+    if (
+      depthParen === 0 &&
+      depthBracket === 0 &&
+      depthAngle === 0 &&
+      depthBrace === 0 &&
+      t.type === "ident" &&
+      !t.escaped
+    ) {
+      if (
+        sawParamClose &&
+        t.value === "function" &&
+        tokens[k - 1]?.value !== "." &&
+        tokens[k - 1]?.value !== "?."
+      ) {
+        const prev = tokens[k - 1];
+        if (
+          prev?.type === "ident" &&
+          !prev.escaped &&
+          prev.value === "async" &&
+          prev.endLine === t.line &&
+          tokens[k - 2]?.value !== "." &&
+          tokens[k - 2]?.value !== "?."
+        ) {
+          return k - 1;
+        }
+        return k;
+      }
+      if (
+        t.value === "class" ||
+        t.value === "interface" ||
+        t.value === "enum" ||
+        t.value === "const" ||
+        t.value === "let" ||
+        t.value === "var" ||
+        t.value === "return" ||
+        t.value === "if" ||
+        t.value === "while" ||
+        t.value === "for" ||
+        t.value === "switch" ||
+        t.value === "catch"
+      ) {
+        return -1;
+      }
+    }
+  }
+  return -1;
+}
+
+function isExpressionPrecedingToken(tokens, idx, enclosingBraceKind) {
+  const tok = tokens[idx];
+  if (!tok) return false;
+  if (tok.type === "tpl_head") return true;
+  if (tok.type === "punct") {
+    if (tok.value === ":") {
+      return (
+        enclosingBraceKind === "object_literal" || tok.isTernaryColon === true
+      );
+    }
+    return tok.value === "=>" || OBJECT_EXPR_PRECEDING_PUNCT.has(tok.value);
+  }
+  if (tok.type === "ident") {
+    const prev = tokens[idx - 1];
+    if (prev?.type === "punct" && (prev.value === "." || prev.value === "?.")) {
+      return false;
+    }
+    if (tok.escaped) return false;
+    return (
+      EXPR_BODY_PRECEDING_KEYWORDS.has(tok.value) ||
+      tok.isForOfKeyword === true
+    );
+  }
+  return false;
+}
+
+function skipWsAndComments(source, startPos) {
+  const n = source.length;
+  let pos = startPos;
+  while (pos < n) {
+    const ch = source[pos];
+    if (
+      ch === " " ||
+      ch === "\t" ||
+      ch === "\r" ||
+      ch === "\n" ||
+      ch === "\u2028" ||
+      ch === "\u2029" ||
+      ch === "\f" ||
+      ch === "\v"
+    ) {
+      pos += 1;
+      continue;
+    }
+    if (ch === "/" && source[pos + 1] === "/") {
+      pos += 2;
+      while (pos < n && !isLineTerminator(source[pos])) pos += 1;
+      continue;
+    }
+    if (ch === "/" && source[pos + 1] === "*") {
+      const end = source.indexOf("*/", pos + 2);
+      if (end === -1) return n;
+      pos = end + 2;
+      continue;
+    }
+    break;
+  }
+  return pos;
+}
+
+function skipStringLiteral(source, startPos, quote) {
+  const n = source.length;
+  let pos = startPos + 1;
+  while (pos < n) {
+    const ch = source[pos];
+    if (ch === "\\") {
+      pos += 2;
+      continue;
+    }
+    if (ch === quote) return pos + 1;
+    pos += 1;
+  }
+  return n;
+}
+
+/**
+ * 判斷 `ident < { ... }` 中的 `{` 是否真為泛型型別引數（閉合 `}` 後緊接 `>`，或 `,` 且後續存在平衡 `>`），
+ * 避免將 JS 比較式 `a < { b: 1 } / fetch(...) / 2` 誤判為 `type_body`。
+ */
+function isFollowedByGenericTypeArgEnd(source, openBraceIdx) {
+  const n = source.length;
+  let braceDepth = 1;
+  const tplBraceStack = [];
+  let pos = openBraceIdx + 1;
+
+  while (pos < n && braceDepth > 0) {
+    const ch = source[pos];
+    if (ch === "/" && source[pos + 1] === "/") {
+      pos += 2;
+      while (pos < n && !isLineTerminator(source[pos])) pos += 1;
+      continue;
+    }
+    if (ch === "/" && source[pos + 1] === "*") {
+      const end = source.indexOf("*/", pos + 2);
+      if (end === -1) return false;
+      pos = end + 2;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      pos = skipStringLiteral(source, pos, ch);
+      continue;
+    }
+    if (ch === "`") {
+      pos += 1;
+      while (pos < n) {
+        const tch = source[pos];
+        if (tch === "\\") {
+          pos += 2;
+          continue;
+        }
+        if (tch === "`") {
+          pos += 1;
+          break;
+        }
+        if (tch === "$" && source[pos + 1] === "{") {
+          tplBraceStack.push(braceDepth);
+          braceDepth += 1;
+          pos += 2;
+          break;
+        }
+        pos += 1;
+      }
+      continue;
+    }
+    if (ch === "{") {
+      braceDepth += 1;
+      pos += 1;
+      continue;
+    }
+    if (ch === "}") {
+      braceDepth -= 1;
+      pos += 1;
+      if (
+        tplBraceStack.length > 0 &&
+        braceDepth === tplBraceStack[tplBraceStack.length - 1]
+      ) {
+        tplBraceStack.pop();
+        while (pos < n) {
+          const tch = source[pos];
+          if (tch === "\\") {
+            pos += 2;
+            continue;
+          }
+          if (tch === "`") {
+            pos += 1;
+            break;
+          }
+          if (tch === "$" && source[pos + 1] === "{") {
+            tplBraceStack.push(braceDepth);
+            braceDepth += 1;
+            pos += 2;
+            break;
+          }
+          pos += 1;
+        }
+      }
+      continue;
+    }
+    pos += 1;
+  }
+
+  if (braceDepth !== 0) return false;
+  const after = skipWsAndComments(source, pos);
+  const nextCh = source[after];
+  if (nextCh === ">") return true;
+  if (nextCh !== ",") return false;
+
+  // 若為 `,`（例如 `Map<{ a: 1 }, string>`），須確認後續存在平衡閉合之 `>`，避免誤判 `f(a < { b: 1 }, c)`。
+  let angleDepth = 1;
+  let bDepth = 0;
+  let pDepth = 0;
+  let brDepth = 0;
+  pos = after + 1;
+  while (pos < n) {
+    const ch = source[pos];
+    if (ch === "/" && source[pos + 1] === "/") {
+      pos += 2;
+      while (pos < n && !isLineTerminator(source[pos])) pos += 1;
+      continue;
+    }
+    if (ch === "/" && source[pos + 1] === "*") {
+      const end = source.indexOf("*/", pos + 2);
+      if (end === -1) return false;
+      pos = end + 2;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      pos = skipStringLiteral(source, pos, ch);
+      continue;
+    }
+    if (ch === "`") {
+      pos += 1;
+      while (pos < n) {
+        const tch = source[pos];
+        if (tch === "\\") {
+          pos += 2;
+          continue;
+        }
+        if (tch === "`") {
+          pos += 1;
+          break;
+        }
+        if (tch === "$" && source[pos + 1] === "{") {
+          return false;
+        }
+        pos += 1;
+      }
+      continue;
+    }
+    if (ch === "{") bDepth += 1;
+    else if (ch === "}") {
+      if (bDepth === 0) return false;
+      bDepth -= 1;
+    } else if (ch === "(") pDepth += 1;
+    else if (ch === ")") {
+      if (pDepth === 0) return false;
+      pDepth -= 1;
+    } else if (ch === "[") brDepth += 1;
+    else if (ch === "]") {
+      if (brDepth === 0) return false;
+      brDepth -= 1;
+    } else if (bDepth === 0 && pDepth === 0 && brDepth === 0) {
+      if (ch === "<") angleDepth += 1;
+      else if (ch === ">") {
+        // 忽略箭頭函式型別 `=>` 中的 `>`，以免 `Map<{ a: 1 }, () => void>` 提早結束平衡。
+        if (source[pos - 1] === "=") {
+          pos += 1;
+          continue;
+        }
+        angleDepth -= 1;
+        if (angleDepth === 0) return true;
+      } else if (ch === ";" || (ch === "=" && source[pos + 1] !== ">")) {
         return false;
       }
     }
+    pos += 1;
   }
   return false;
 }
@@ -655,15 +1084,37 @@ function isTypeAliasEqualsBeforeBrace(tokens, prevIdx) {
   );
 }
 
-function classifyOpenBrace(tokens, enclosingBraceKind) {
+function classifyOpenBrace(
+  tokens,
+  enclosingBraceKind,
+  source,
+  openBraceIdx
+) {
   const prevIdx = tokens.length - 1;
   const prev = tokens[prevIdx];
-  if (!prev) return "statement_block";
+  if (!prev) return { kind: "statement_block", isExprBody: false };
 
-  if (enclosingBraceKind === "type_body") return "type_body";
-  if (isModuleSpecifierBraceAt(tokens, prevIdx)) return "module_specifiers";
-  if (isTypeAliasEqualsBeforeBrace(tokens, prevIdx)) return "type_body";
-  if (isClassHeaderBeforeBrace(tokens, prevIdx)) return "class_body";
+  if (enclosingBraceKind === "type_body") {
+    return { kind: "type_body", isExprBody: false };
+  }
+  if (isModuleSpecifierBraceAt(tokens, prevIdx)) {
+    return { kind: "module_specifiers", isExprBody: false };
+  }
+  if (isTypeAliasEqualsBeforeBrace(tokens, prevIdx)) {
+    return { kind: "type_body", isExprBody: false };
+  }
+  const classStartIdx = findClassHeaderStart(tokens, prevIdx);
+  if (classStartIdx !== -1) {
+    // 類別運算式維持 `class_body` 讓成員修飾詞判斷生效，並另標 `isExprBody` 使閉合 `}` 不阻斷後方運算子判定。
+    return {
+      kind: "class_body",
+      isExprBody: isExpressionPrecedingToken(
+        tokens,
+        classStartIdx - 1,
+        enclosingBraceKind
+      ),
+    };
+  }
 
   const beforePrev = tokens[prevIdx - 1];
   const prevIsKeyword =
@@ -676,7 +1127,7 @@ function classifyOpenBrace(tokens, enclosingBraceKind) {
     prevIsKeyword &&
     (prev.value === "as" || prev.value === "satisfies" || prev.value === "extends")
   ) {
-    return "type_body";
+    return { kind: "type_body", isExprBody: false };
   }
 
   if (
@@ -684,16 +1135,19 @@ function classifyOpenBrace(tokens, enclosingBraceKind) {
     prev.value === "<" &&
     (beforePrev?.type === "ident" || beforePrev?.value === ">")
   ) {
-    return "type_body";
+    if (isFollowedByGenericTypeArgEnd(source, openBraceIdx)) {
+      return { kind: "type_body", isExprBody: false };
+    }
+    return { kind: "object_literal", isExprBody: false };
   }
 
   if (prev.type === "punct" && prev.value === ":") {
     // 直接讀取掛在 `:` token 上的 isTernaryColon，避免跨迴圈區域旗標在空白、換行或註解後於 `{` 抵達前被重置。
     if (enclosingBraceKind === "object_literal" || prev.isTernaryColon === true) {
-      return "object_literal";
+      return { kind: "object_literal", isExprBody: false };
     }
     if (beforePrev?.type === "ident" && !beforePrev.escaped && beforePrev.value === "default") {
-      return "statement_block";
+      return { kind: "statement_block", isExprBody: false };
     }
     for (let k = prevIdx - 1; k >= 0; k -= 1) {
       const t = tokens[k];
@@ -701,7 +1155,7 @@ function classifyOpenBrace(tokens, enclosingBraceKind) {
         break;
       }
       if (t.type === "ident" && !t.escaped && t.value === "case") {
-        return "statement_block";
+        return { kind: "statement_block", isExprBody: false };
       }
     }
     if (
@@ -716,22 +1170,24 @@ function classifyOpenBrace(tokens, enclosingBraceKind) {
             beforeLabel.value === "{" ||
             beforeLabel.value === "}"))
       ) {
-        return "statement_block";
+        return { kind: "statement_block", isExprBody: false };
       }
     }
-    return "type_body";
+    return { kind: "type_body", isExprBody: false };
   }
 
-  if (prev.type === "tpl_head") return "object_literal";
+  if (prev.type === "tpl_head") {
+    return { kind: "object_literal", isExprBody: false };
+  }
   if (prev.type === "punct" && OBJECT_EXPR_PRECEDING_PUNCT.has(prev.value)) {
-    return "object_literal";
+    return { kind: "object_literal", isExprBody: false };
   }
   if (
     prevIsKeyword &&
     (OBJECT_EXPR_PRECEDING_KEYWORDS.has(prev.value) ||
       prev.isForOfKeyword === true)
   ) {
-    return "object_literal";
+    return { kind: "object_literal", isExprBody: false };
   }
   if (
     prevIsKeyword &&
@@ -740,9 +1196,16 @@ function classifyOpenBrace(tokens, enclosingBraceKind) {
     !beforePrev.escaped &&
     beforePrev.value === "export"
   ) {
-    return "object_literal";
+    return { kind: "object_literal", isExprBody: false };
   }
-  return "statement_block";
+  const funcStartIdx = findFunctionHeaderStart(tokens, prevIdx);
+  if (
+    funcStartIdx !== -1 &&
+    isExpressionPrecedingToken(tokens, funcStartIdx - 1, enclosingBraceKind)
+  ) {
+    return { kind: "statement_block", isExprBody: true };
+  }
+  return { kind: "statement_block", isExprBody: false };
 }
 
 export function tokenizeModule(source) {
@@ -1222,15 +1685,20 @@ export function tokenizeModule(source) {
         braceKindStack.length > 0
           ? braceKindStack[braceKindStack.length - 1].kind
           : null;
-      const braceKind = classifyOpenBrace(tokens, enclosingKind);
+      const braceInfo = classifyOpenBrace(tokens, enclosingKind, source, i);
       braceDepth += 1;
       groupSeq += 1;
-      braceKindStack.push({ kind: braceKind, ternaryCount: 0, seq: groupSeq });
+      braceKindStack.push({
+        kind: braceInfo.kind,
+        ...(braceInfo.isExprBody ? { isExprBody: true } : {}),
+        ternaryCount: 0,
+        seq: groupSeq,
+      });
       advanceUnits(1);
       tokens.push({
         type: "punct",
         value: "{",
-        braceKind,
+        braceKind: braceInfo.kind,
         line: startLine,
         column: startCol,
         endLine: line,
@@ -1242,12 +1710,15 @@ export function tokenizeModule(source) {
       if (braceDepth > 0) braceDepth -= 1;
       const poppedBrace = braceKindStack.pop();
       const closesNonExprBlock =
-        poppedBrace !== undefined && poppedBrace.kind !== "object_literal";
+        poppedBrace !== undefined &&
+        poppedBrace.kind !== "object_literal" &&
+        poppedBrace.isExprBody !== true;
       advanceUnits(1);
       tokens.push({
         type: "punct",
         value: "}",
         closesNonExprBlock,
+        ...(poppedBrace?.kind ? { closedBraceKind: poppedBrace.kind } : {}),
         line: startLine,
         column: startCol,
         endLine: line,
@@ -2396,6 +2867,109 @@ export function scanPureBoundarySource(
             column: tok.column,
             snippet: snippetAt(tok.line),
             message: `Pure module accesses forbidden global \`${globalModuleReceivers.join(".")}.module\`.`,
+            remediation: REMEDIATION_FORBIDDEN_GLOBAL,
+          });
+          continue;
+        }
+      }
+    }
+
+    // 2.8. 保護 `import.meta`（含 `import?.meta`）免於計算屬性繞過與值別名外逸；
+    // 僅允許直接靜態屬性讀取（如 `import.meta.url`），`.require` 仍交由區段 3 判定。
+    if (
+      tok.type === "ident" &&
+      tok.value === "meta" &&
+      !typeOnlyIndices.has(i) &&
+      prev?.type === "punct" &&
+      (prev.value === "." || prev.value === "?.") &&
+      prevPrev?.type === "ident" &&
+      prevPrev.value === "import" &&
+      !typeOnlyIndices.has(i - 2) &&
+      tokens[i - 3]?.value !== "." &&
+      tokens[i - 3]?.value !== "?."
+    ) {
+      const isDirectStaticPropAccess =
+        next?.type === "punct" &&
+        (next.value === "." || next.value === "?.") &&
+        tokens[i + 2]?.type === "ident";
+
+      if (!isDirectStaticPropAccess) {
+        const bracketOpenIdx =
+          next?.type === "punct" && next.value === "["
+            ? i + 1
+            : next?.type === "punct" &&
+                next.value === "?." &&
+                tokens[i + 2]?.type === "punct" &&
+                tokens[i + 2].value === "["
+              ? i + 2
+              : -1;
+        if (bracketOpenIdx !== -1) {
+          violations.push({
+            rule: "forbidden-global",
+            file: filePath,
+            line: tok.line,
+            column: tok.column,
+            snippet: snippetAt(tok.line),
+            message:
+              "Computed bracket access on `import.meta[...]` cannot be statically verified pure.",
+            remediation: REMEDIATION_FORBIDDEN_GLOBAL,
+          });
+          const keyTok = tokens[bracketOpenIdx + 1];
+          const closeBracketTok = tokens[bracketOpenIdx + 2];
+          if (
+            keyTok?.type === "string" &&
+            keyTok.literalValue === "require" &&
+            closeBracketTok?.type === "punct" &&
+            closeBracketTok.value === "]"
+          ) {
+            const callParenIdx = findCallParenIndex(tokens, bracketOpenIdx + 2);
+            if (callParenIdx !== -1) {
+              const argTok = tokens[callParenIdx + 1];
+              const closeTok = tokens[callParenIdx + 2];
+              if (
+                argTok?.type === "string" &&
+                argTok.literalValue !== null &&
+                closeTok?.type === "punct" &&
+                (closeTok.value === ")" || closeTok.value === ",")
+              ) {
+                checkSpecifier(argTok, "import.meta.require()");
+              } else {
+                violations.push({
+                  rule: "non-literal-require",
+                  file: filePath,
+                  line: tok.line,
+                  column: tok.column,
+                  snippet: snippetAt(tok.line),
+                  message:
+                    'Non-literal `import.meta["require"](...)` inside a pure module cannot be statically verified pure.',
+                  remediation: REMEDIATION_DYNAMIC_NON_LITERAL,
+                });
+              }
+            }
+          }
+          continue;
+        }
+
+        const isImportMetaBlockedByGlobalRule = globalRules.some((rule) => {
+          if (rule.mode === "call" || rule.mode === "member") return false;
+          if (rule.segments.length === 1 && rule.segments[0] === "require") {
+            return true;
+          }
+          return (
+            rule.segments.length === 2 &&
+            rule.segments[0] === "import" &&
+            rule.segments[1] === "meta"
+          );
+        });
+        if (isImportMetaBlockedByGlobalRule) {
+          violations.push({
+            rule: "forbidden-global",
+            file: filePath,
+            line: tok.line,
+            column: tok.column,
+            snippet: snippetAt(tok.line),
+            message:
+              "Aliasing, destructuring, or passing `import.meta` as a value cannot be statically verified pure.",
             remediation: REMEDIATION_FORBIDDEN_GLOBAL,
           });
           continue;

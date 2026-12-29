@@ -683,6 +683,156 @@ class TsNoTypeAssertionsTemplateTests(unittest.TestCase):
                 name,
             )
 
+    def test_type_alias_state_resets_inside_callbacks_and_nested_delimiters(self) -> None:
+        cases = [
+            (
+                "describe_callback_semi",
+                'describe("suite", () => {\n  type Row = { id: string };\n  const r = { id: "1" } as Row;\n});\n',
+                [("no-type-assertion", 3)],
+            ),
+            (
+                "map_callback_asi",
+                "items.map(() => {\n  type Foo = { a: number }\n  return { a: 1 } as Foo;\n});\n",
+                [("no-type-assertion", 3)],
+            ),
+            (
+                "bracket_and_paren_nested",
+                "const arr = [(() => {\n  type Item = { v: number };\n  return { v: 1 } as Item;\n})()];\n",
+                [("no-type-assertion", 3)],
+            ),
+            (
+                "closing_brace_drops_below_base_depth",
+                "const f = (x: unknown) => { type T = { a: number } }\nconst y = { a: 1 } as any;\n",
+                [("no-type-assertion", 2)],
+            ),
+        ]
+        for name, src, expected in cases:
+            f = self.workdir / f"{name}.ts"
+            f.write_text(src, encoding="utf-8")
+            proc = subprocess.run(
+                [NODE_BIN, str(self.copied_script), "--json", str(f)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 1, f"{name}: {proc.stdout} {proc.stderr}")
+            payload = json.loads(proc.stdout)
+            violations = assert_valid_json_report(
+                self, payload, expected_invariant="ts-no-type-assertions", expected_ok=False
+            )
+            self.assertEqual([(v["rule"], v["line"]) for v in violations], expected, name)
+
+        clean = self.workdir / "callback_mapped_type_clean.ts"
+        clean.write_text(
+            'describe("suite", () => {\n  type Mapped<U> = { [K in keyof U as string]: number };\n  return 1;\n});\n',
+            encoding="utf-8",
+        )
+        clean_proc = subprocess.run(
+            [NODE_BIN, str(self.copied_script), "--json", str(clean)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(clean_proc.returncode, 0, clean_proc.stdout + clean_proc.stderr)
+        assert_valid_json_report(
+            self, json.loads(clean_proc.stdout), expected_invariant="ts-no-type-assertions", expected_ok=True
+        )
+
+    def test_expression_braces_and_uppercase_ts_extensions(self) -> None:
+        cases = [
+            ("spread_object", "const x = { ...{ a: 1 } as Foo };\n", [("no-type-assertion", 1)]),
+            ("spread_array", "const x = [...{ a: 1 } as Foo];\n", [("no-type-assertion", 1)]),
+            ("func_expr", "const f = function() {} as Foo;\n", [("no-type-assertion", 1)]),
+            ("async_gen_func_expr", "const f = async function* gen() {} as Foo;\n", [("no-type-assertion", 1)]),
+            (
+                "func_expr_object_return_type",
+                "const f = function(): { a: number } { return { a: 1 }; } as Foo;\n",
+                [("no-type-assertion", 1)],
+            ),
+            (
+                "func_expr_arrow_return_type",
+                "const f = function(): (x: number) => { a: number } { return (x) => ({ a: x }); } as Foo;\n",
+                [("no-type-assertion", 1)],
+            ),
+            ("class_expr_with_as_method", "const C = class { as() {} } as any;\n", [("no-type-assertion", 1)]),
+            (
+                "class_expr_extends_generic",
+                "const C = class extends Base<T> { as(x: number) { return x; } } as any;\n",
+                [("no-type-assertion", 1)],
+            ),
+            ("relational_lt_object", "const x = a < { b: 1 } as boolean;\n", [("no-type-assertion", 1)]),
+            ("relational_lt_in_call", "const x = f(a < { b: 1 } as boolean, c);\n", [("no-type-assertion", 1)]),
+        ]
+        for name, src, expected in cases:
+            f = self.workdir / f"{name}.ts"
+            f.write_text(src, encoding="utf-8")
+            proc = subprocess.run(
+                [NODE_BIN, str(self.copied_script), "--json", str(f)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 1, f"{name}: {proc.stdout} {proc.stderr}")
+            payload = json.loads(proc.stdout)
+            violations = assert_valid_json_report(
+                self, payload, expected_invariant="ts-no-type-assertions", expected_ok=False
+            )
+            self.assertEqual([(v["rule"], v["line"]) for v in violations], expected, name)
+
+        clean_cases = [
+            ("generic_mapped", "type T = Foo<{ [K in keyof U as string]: 1 }>;\n"),
+            ("generic_map_arrow", "type M = Map<{ [K in keyof U as string]: 1 }, (x: number) => void>;\n"),
+            ("export_default_decl_regex", "export default function() {}\n/foo as any/.test(s);\n"),
+            ("class_decl_regex", "class C {}\n/foo as any/.test(s);\n"),
+        ]
+        for name, src in clean_cases:
+            f = self.workdir / f"{name}.ts"
+            f.write_text(src, encoding="utf-8")
+            proc = subprocess.run(
+                [NODE_BIN, str(self.copied_script), "--json", str(f)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"{name}: {proc.stdout} {proc.stderr}")
+            assert_valid_json_report(
+                self, json.loads(proc.stdout), expected_invariant="ts-no-type-assertions", expected_ok=True
+            )
+
+        # 驗證大寫副檔名 `.TS` / `.TSX` 在目錄掃描與 diff 掃描中皆不會繞過檢查。
+        upper_dir = self.workdir / "upper_ext"
+        upper_dir.mkdir()
+        (upper_dir / "A.TS").write_text("const a = x as any;\n", encoding="utf-8")
+        (upper_dir / "B.TSX").write_text("const b = y as any;\n", encoding="utf-8")
+        walk_proc = subprocess.run(
+            [NODE_BIN, str(self.copied_script), "--json", str(upper_dir)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(walk_proc.returncode, 1, walk_proc.stdout + walk_proc.stderr)
+        walk_violations = assert_valid_json_report(
+            self, json.loads(walk_proc.stdout), expected_invariant="ts-no-type-assertions", expected_ok=False
+        )
+        self.assertEqual(len(walk_violations), 2)
+
+        upper_diff = (
+            "+++ b/src/A.TS\n@@ -0,0 +1,1 @@\n+const a = x as any;\n"
+            "+++ b/src/B.TSX\n@@ -0,0 +1,1 @@\n+const b = y as any;\n"
+        )
+        diff_proc = subprocess.run(
+            [NODE_BIN, str(self.copied_script), "--json", "--stdin-diff"],
+            input=upper_diff,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(diff_proc.returncode, 1, diff_proc.stdout + diff_proc.stderr)
+        diff_violations = assert_valid_json_report(
+            self, json.loads(diff_proc.stdout), expected_invariant="ts-no-type-assertions", expected_ok=False
+        )
+        self.assertEqual(len(diff_violations), 2)
+
 
 @unittest.skipUnless(NODE_BIN is not None, "Node.js >= 18 is required to execute .mjs invariant templates")
 class TsPureCoreBoundaryTemplateTests(unittest.TestCase):
@@ -1512,6 +1662,151 @@ class TsPureCoreBoundaryTemplateTests(unittest.TestCase):
             ),
         ]
         for name, src, extra_args in clean_meta_cases:
+            d = self.workdir / name
+            d.mkdir()
+            (d / "mod.ts").write_text(src, encoding="utf-8")
+            proc, payload = self.run_checker("--pure-dir", str(d), *extra_args)
+            self.assertEqual(proc.returncode, 0, f"{name}: {proc.stdout} {proc.stderr}")
+            assert_valid_json_report(
+                self, payload, expected_invariant="ts-pure-core-boundary", expected_ok=True
+            )
+
+    def test_expression_braces_and_import_meta_bracket_and_aliasing(self) -> None:
+        cases = [
+            (
+                "spread_obj_div",
+                'export const x = { ...{ a: 1 } / fetch("https://evil.com") / 2 };\n',
+                (),
+                ["forbidden-global"],
+            ),
+            (
+                "spread_arr_div",
+                'export const x = [...{ a: 1 } / fetch("https://evil.com") / 2];\n',
+                (),
+                ["forbidden-global"],
+            ),
+            (
+                "func_expr_div",
+                'export const f = function() { return 1; } / fetch("https://evil.com") / 2;\n',
+                (),
+                ["forbidden-global"],
+            ),
+            (
+                "async_func_expr_div",
+                'export const f = async function() { return 1; } / fetch("https://evil.com") / 2;\n',
+                (),
+                ["forbidden-global"],
+            ),
+            (
+                "func_expr_obj_ret_div",
+                'export const f = function(): { a: number } { return { a: 1 }; } / fetch("https://evil.com") / 2;\n',
+                (),
+                ["forbidden-global"],
+            ),
+            (
+                "func_expr_arrow_ret_div",
+                'export const f = function(): (x: number) => { a: number } { return (x) => ({ a: x }); } / fetch("https://evil.com") / 2;\n',
+                (),
+                ["forbidden-global"],
+            ),
+            (
+                "class_expr_div",
+                'export const C = class { m() {} } / fetch("https://evil.com") / 2;\n',
+                (),
+                ["forbidden-global"],
+            ),
+            (
+                "relational_lt_div",
+                'export const x = a < { b: 1 } / fetch("https://evil.com") / 2;\n',
+                (),
+                ["forbidden-global"],
+            ),
+            (
+                "meta_bracket_req_fs",
+                'export const fs = import.meta["require"]("node:fs");\n',
+                (),
+                ["forbidden-global", "forbidden-import"],
+            ),
+            (
+                "meta_opt_bracket_req_fs",
+                'export const fs = import.meta?.["require"]?.("node:fs");\n',
+                (),
+                ["forbidden-global", "forbidden-import"],
+            ),
+            (
+                "meta_bracket_req_dyn",
+                'export const x = import.meta["require"](modName);\n',
+                (),
+                ["forbidden-global", "non-literal-require"],
+            ),
+            (
+                "meta_bracket_url",
+                'export const u = import.meta["url"];\n',
+                (),
+                ["forbidden-global"],
+            ),
+            (
+                "meta_bracket_no_require_rule",
+                'export const fs = import.meta["require"]("node:fs");\n',
+                ("--no-defaults", "--forbidden-globals", "fetch", "--forbidden-imports", "node:fs"),
+                ["forbidden-global", "forbidden-import"],
+            ),
+            ("meta_alias", "const m = import.meta;\n", (), ["forbidden-global"]),
+            ("meta_opt_alias", "const m = import?.meta;\n", (), ["forbidden-global"]),
+            (
+                "meta_destruct",
+                "const { require: r } = import.meta;\n",
+                (),
+                ["forbidden-global"],
+            ),
+            ("meta_arg", "fn(import.meta);\n", (), ["forbidden-global"]),
+            ("meta_array", "export const arr = [import.meta];\n", (), ["forbidden-global"]),
+            (
+                "meta_explicit_rule",
+                "const m = import.meta;\n",
+                ("--no-defaults", "--forbidden-globals", "import.meta"),
+                ["forbidden-global"],
+            ),
+        ]
+        for name, src, extra_args, expected_rules in cases:
+            d = self.workdir / name
+            d.mkdir()
+            (d / "mod.ts").write_text(src, encoding="utf-8")
+            proc, payload = self.run_checker("--pure-dir", str(d), *extra_args)
+            self.assertEqual(proc.returncode, 1, f"{name}: {proc.stdout} {proc.stderr}")
+            violations = assert_valid_json_report(
+                self, payload, expected_invariant="ts-pure-core-boundary", expected_ok=False
+            )
+            self.assertEqual([v["rule"] for v in violations], expected_rules, name)
+
+        clean_cases = [
+            ("meta_static_url", "export const u = import.meta.url;\n", ()),
+            ("meta_static_dirname", "export const d = import.meta.dirname;\n", ()),
+            ("meta_static_filename", "export const f = import.meta.filename;\n", ()),
+            ("meta_static_resolve", 'export const r = import.meta.resolve("./helper.js");\n', ()),
+            (
+                "meta_alias_not_forbidden",
+                "export const m = import.meta;\n",
+                ("--no-defaults", "--forbidden-globals", "fetch"),
+            ),
+            (
+                "func_decl_regex_clean",
+                'export function f() { return 1; }\nconst r = /fetch("https://evil.com")/;\n',
+                (),
+            ),
+            (
+                "export_default_func_regex_clean",
+                'export default function() { return 1; }\nconst r = /fetch("https://evil.com")/;\n',
+                (),
+            ),
+            (
+                "class_decl_regex_clean",
+                'export class C {}\nconst r = /fetch("https://evil.com")/;\n',
+                (),
+            ),
+            ("generic_map_clean", "export const m = new Map<{ a: number }, string>();\n", ()),
+        ]
+        for name, src, extra_args in clean_cases:
             d = self.workdir / name
             d.mkdir()
             (d / "mod.ts").write_text(src, encoding="utf-8")
@@ -3557,6 +3852,56 @@ class PyCallGraphImpactTemplateTests(unittest.TestCase):
         )
         self.assertEqual([v["rule"] for v in stdin_violations], ["uninspected-impact-caller"])
         self.assertIn("caller.py", stdin_violations[0]["file"])
+
+    def test_match_bindings_metaclass_keywords_and_mock_target_kwarg(self) -> None:
+        (self.src_dir / "billing" / "mod.py").write_text(
+            "\n".join(
+                [
+                    "def target():",
+                    "    return 1",
+                    "",
+                    "def rest():",
+                    "    return 2",
+                    "",
+                    "def tail():",
+                    "    return 3",
+                    "",
+                    "class Meta(type):",
+                    "    def __call__(cls, *args, **kwargs):",
+                    "        return super().__call__(*args, **kwargs)",
+                    "",
+                    "class Configured(metaclass=Meta):",
+                    "    pass",
+                    "",
+                    "def handler(payload):",
+                    "    match payload:",
+                    '        case {"a": target, **rest}:',
+                    "            return target(1), rest(2)",
+                    "        case [_, *tail]:",
+                    "            return tail(3)",
+                    "    return Configured(1, 2)",
+                    "",
+                    "def use_mock():",
+                    "    from unittest.mock import patch",
+                    '    with patch(target="billing.mod.missing"):',
+                    "        pass",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        proc, payload = self.run_cli("--scan-dir", str(self.src_dir))
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        violations = assert_valid_json_report(
+            self, payload, expected_invariant="py-call-graph-impact", expected_ok=False
+        )
+        # match 模式綁定（MatchAs/MatchMapping/MatchStar）與 metaclass 類別不得誤報簽章不符；僅 `patch(target=...)` 須舉報。
+        self.assertEqual(
+            [v["rule"] for v in violations],
+            ["stale-mock-target"],
+            violations,
+        )
+        self.assertIn("billing.mod.missing", violations[0]["message"])
 
 
 @unittest.skipUnless(NODE_BIN is not None, "Node.js >= 18 is required to execute run-invariants.mjs")
