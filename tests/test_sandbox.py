@@ -2950,6 +2950,44 @@ class CrossVendorP1HardeningTests(unittest.TestCase):
                 res_benign = classify_command(benign_cmd)
                 self.assertTrue(res_benign.allowed, res_benign.to_dict())
 
+    def test_agy_review_round2_double_quoted_subst_fish_flags_and_heredoc_linear_time(self):
+        import time
+
+        # 1 & 2. 雙引號內 $(...) / `...` 引號作用域隔離、反引號內 `#` 不跨界吞併、以及 fish 長旗標與 -o/--debug-output。
+        must_block = [
+            ('echo "$(echo "\'")" ; rm -rf /', "SANDBOX-FS-RM-DESTRUCTIVE"),
+            ('echo "$(echo \'"\')" ; rm -rf /', "SANDBOX-FS-RM-DESTRUCTIVE"),
+            ('echo "`echo "\'"`" ; rm -rf /', "SANDBOX-FS-RM-DESTRUCTIVE"),
+            ("cat <(echo \"$(echo \"'\")\" ; rm -rf /)", "SANDBOX-FS-RM-DESTRUCTIVE"),
+            ("echo $(echo \"$(echo \"'\")\" ; rm -rf /)", "SANDBOX-FS-RM-DESTRUCTIVE"),
+            ("echo ` #` ; rm -rf /", "SANDBOX-FS-RM-DESTRUCTIVE"),
+            ("echo `echo a #` | bash", "SANDBOX-BYPASS-PIPE-TO-SHELL"),
+            ('fish --no-config -c "rm -rf /"', "SANDBOX-FS-RM-DESTRUCTIVE"),
+            ('fish --private -c "rm -rf /"', "SANDBOX-FS-RM-DESTRUCTIVE"),
+            ('fish --debug=all -c "rm -rf /"', "SANDBOX-FS-RM-DESTRUCTIVE"),
+            ('fish --features=all -c "rm -rf /"', "SANDBOX-FS-RM-DESTRUCTIVE"),
+            ('fish -o /tmp/log -c "rm -rf /"', "SANDBOX-FS-RM-DESTRUCTIVE"),
+            ('fish --debug-output /tmp/log -c "rm -rf /"', "SANDBOX-FS-RM-DESTRUCTIVE"),
+        ]
+        for cmd, expected_rule in must_block:
+            with self.subTest(cmd=cmd, expected_rule=expected_rule):
+                res = classify_command(cmd)
+                self.assertFalse(res.allowed, f"Expected block for {cmd!r}, got {res.to_dict()}")
+                self.assertIn(expected_rule, {f.rule_id for f in res.findings})
+
+        # 3. 多區段 << heredoc 線性時間快取防護（1800 個 python3 <<E 區段須維持毫秒級完成）。
+        t0 = time.perf_counter()
+        res_py_hd = classify_command("python3 <<E\n" * 1800)
+        dt_py_hd = time.perf_counter() - t0
+        self.assertTrue(res_py_hd.allowed)
+        self.assertLess(dt_py_hd, 0.5)
+
+        t1 = time.perf_counter()
+        res_sql_hd = classify_command("psql <<E\n" * 1800)
+        dt_sql_hd = time.perf_counter() - t1
+        self.assertTrue(res_sql_hd.allowed)
+        self.assertLess(dt_sql_hd, 0.5)
+
 
 if __name__ == "__main__":
     unittest.main()

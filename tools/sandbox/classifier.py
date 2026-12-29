@@ -346,16 +346,54 @@ def _contains_secret_path(text: str) -> bool:
     return bool(SECRET_PATH_RE.search(cleaned) or SECRET_KEY_EXT_RE.search(cleaned))
 
 
+def _scan_backtick_end(text: str, start_idx: int) -> int:
+    """從開啟反引號 '`' 後的 start_idx 掃描至配對未跳脫 '`' 之後的位置，防止內部 '#' 或引號跨出反引號邊界。"""
+    n = len(text)
+    j = start_idx
+    bt_esc = False
+    while j < n:
+        c = text[j]
+        if bt_esc:
+            bt_esc = False
+        elif c == "\\":
+            bt_esc = True
+        elif c == "`":
+            return j + 1
+        j += 1
+    return n
+
+
 def _strip_shell_line_continuations(command: str) -> str:
-    """依 POSIX/bash 語意移除單引號（含 ANSI-C $'...'）與註解外之反斜線換行接續（\\ + \\n），防止 # don't、註解尾 \\ 或 $'a\\'' 扭曲引號與行邊界。"""
+    """依 POSIX/bash 語意移除單引號（含 ANSI-C $'...'）與註解外之反斜線換行接續（\\ + \\n），並隔離雙引號內 $(...) 與反引號 `...` 作用域。"""
     out: list[str] = []
     in_single = False
     in_ansi_single = False
     in_double = False
     ansi_dollar_ready = False
-    at_word_start = True
+    tracker = _ScopeTracker()
     i = 0
     n = len(command)
+
+    def _consume_backtick_continuations(start_pos: int) -> int:
+        out.append("`")
+        j = start_pos
+        while j < n:
+            c2 = command[j]
+            if c2 == "\\":
+                if j + 1 < n and command[j + 1] == "\n":
+                    j += 2
+                    continue
+                if j + 1 < n:
+                    out.append(c2)
+                    out.append(command[j + 1])
+                    j += 2
+                    continue
+            out.append(c2)
+            j += 1
+            if c2 == "`":
+                break
+        return j
+
     while i < n:
         ch = command[i]
         if in_single:
@@ -374,7 +412,35 @@ def _strip_shell_line_continuations(command: str) -> str:
             out.append(ch)
             i += 1
             continue
-        if not in_double and ch == "#" and at_word_start:
+        if in_double:
+            if ch == "\\":
+                if i + 1 < n and command[i + 1] == "\n":
+                    i += 2
+                    continue
+                if i + 1 < n:
+                    out.append(ch)
+                    out.append(command[i + 1])
+                    i += 2
+                    continue
+            elif ch == "$" and i + 1 < n and command[i + 1] == "(":
+                # 雙引號內的 $(...) 開啟全新未引號子語法作用域，避免內部引號反向關閉外層雙引號。
+                tracker.scopes.append("dq_sub_paren")
+                tracker.cmd_pos = True
+                in_double = False
+                ansi_dollar_ready = False
+                out.append("$(")
+                i += 2
+                continue
+            elif ch == "`":
+                i = _consume_backtick_continuations(i + 1)
+                continue
+            elif ch == '"':
+                in_double = False
+            out.append(ch)
+            i += 1
+            continue
+
+        if ch == "#" and not tracker.word_active:
             # POSIX shell 詞首未引號 '#' 直到換行前皆為註解：既不切換引號狀態，也不讓註解尾 '\\' 吞併下一行命令。
             ansi_dollar_ready = False
             while i < n and command[i] != "\n":
@@ -389,21 +455,74 @@ def _strip_shell_line_continuations(command: str) -> str:
             if i + 1 < n:
                 out.append(ch)
                 out.append(command[i + 1])
-                at_word_start = False
+                tracker.feed_word_char(command[i + 1], is_meta=True)
                 i += 2
                 continue
-        elif ch == "'" and not in_double:
+        if ch == "`":
+            ansi_dollar_ready = False
+            tracker.feed_word_char("`", is_meta=True)
+            i = _consume_backtick_continuations(i + 1)
+            continue
+        if ch == "'":
             in_single = True
             in_ansi_single = ansi_dollar_ready
             ansi_dollar_ready = False
-            at_word_start = False
-        elif ch == '"':
-            in_double = not in_double
+            tracker.feed_word_char(ch, is_meta=True)
+            out.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
             ansi_dollar_ready = False
-            at_word_start = False
-        elif not in_double:
-            ansi_dollar_ready = (not ansi_dollar_ready) if ch == "$" else False
-            at_word_start = ch.isspace() or ch in {"|", "&", ";", "(", ")"}
+            tracker.feed_word_char(ch, is_meta=True)
+            out.append(ch)
+            i += 1
+            continue
+
+        next_dollar = (not ansi_dollar_ready) if ch == "$" else False
+        ansi_dollar_ready = False
+        if ch.isspace():
+            tracker.finish_word()
+            if ch == "\n":
+                tracker.cmd_pos = True
+        elif tracker.top() == "case_body" and command[i : i + 3] == ";;&":
+            tracker.finish_word()
+            tracker.scopes[-1] = "case_pattern"
+            tracker.cmd_pos = True
+            out.append(command[i : i + 3])
+            i += 3
+            continue
+        elif tracker.top() == "case_body" and command[i : i + 2] in {";;", ";&"}:
+            tracker.finish_word()
+            tracker.scopes[-1] = "case_pattern"
+            tracker.cmd_pos = True
+            out.append(command[i : i + 2])
+            i += 2
+            continue
+        elif ch == "(":
+            tracker.finish_word()
+            is_sub = i > 0 and command[i - 1] in "$<>"
+            if tracker.top() != "case_pattern" or is_sub:
+                tracker.scopes.append("paren")
+                tracker.cmd_pos = True
+        elif ch == ")":
+            tracker.finish_word()
+            if tracker.top() == "case_pattern":
+                tracker.scopes[-1] = "case_body"
+                tracker.cmd_pos = True
+            elif tracker.top() == "dq_sub_paren":
+                tracker.scopes.pop()
+                tracker.cmd_pos = False
+                in_double = True
+            elif tracker.top() == "paren":
+                tracker.scopes.pop()
+                tracker.cmd_pos = False
+        elif ch in {"|", ";", "&"}:
+            tracker.finish_word()
+            tracker.cmd_pos = True
+        else:
+            tracker.feed_word_char(ch)
+            ansi_dollar_ready = next_dollar
         out.append(ch)
         i += 1
     return "".join(out)
@@ -477,14 +596,17 @@ class _ScopeTracker:
         self.cmd_pos = False
 
     def in_paren(self) -> bool:
-        return "paren" in self.scopes
+        return "paren" in self.scopes or "dq_sub_paren" in self.scopes
+
+    def in_dq_sub(self) -> bool:
+        return "dq_sub_paren" in self.scopes
 
     def top(self) -> str | None:
         return self.scopes[-1] if self.scopes else None
 
 
 def _unquoted_delim_info(text: str, open_ch: str, close_ch: str) -> tuple[bool, int, int]:
-    """檢查未引號括號是否整段包覆 text（考慮引號、ANSI-C $'...'、跳脫與 case 模式 ')'），並回傳開閉計數。"""
+    """檢查未引號括號是否整段包覆 text（考慮引號、ANSI-C $'...'、雙引號內 $(...)/`...`、跳脫與 case 模式 ')'），並回傳開閉計數。"""
     n = len(text)
     if n == 0:
         return False, 0, 0
@@ -497,35 +619,49 @@ def _unquoted_delim_info(text: str, open_ch: str, close_ch: str) -> tuple[bool, 
     close_count = 0
     depth = 0
     wraps = text[0] == open_ch and text[-1] == close_ch and _has_even_trailing_backslashes(text, n - 1)
-    tracker = _ScopeTracker() if open_ch == "(" else None
-    at_word_start = True
+    tracker = _ScopeTracker()
     i = 0
     while i < n:
         ch = text[i]
         if escape:
-            if tracker is not None:
-                tracker.feed_word_char(ch, is_meta=True)
+            tracker.feed_word_char(ch, is_meta=True)
             escape = False
             ansi_dollar_ready = False
-            at_word_start = False
             i += 1
             continue
         if ch == "\\" and (not in_single or in_ansi_single):
-            if tracker is not None:
-                tracker.feed_word_char(ch, is_meta=True)
+            tracker.feed_word_char(ch, is_meta=True)
             escape = True
             ansi_dollar_ready = False
-            at_word_start = False
             i += 1
             continue
-        if not in_single and not in_double and ch == "#" and (
-            not tracker.word_active if tracker is not None else at_word_start
-        ):
+        if in_double:
+            if ch == "$" and i + 1 < n and text[i + 1] == "(":
+                tracker.scopes.append("dq_sub_paren")
+                tracker.cmd_pos = True
+                in_double = False
+                ansi_dollar_ready = False
+                i += 2
+                continue
+            if ch == "`":
+                i = _scan_backtick_end(text, i + 1)
+                continue
+            if ch == '"':
+                in_double = False
+            tracker.feed_word_char(ch, is_meta=True)
+            i += 1
+            continue
+        if not in_single and ch == "#" and not tracker.word_active:
             ansi_dollar_ready = False
             while i < n and text[i] != "\n":
                 i += 1
             continue
-        if ch == "'" and not in_double:
+        if not in_single and ch == "`":
+            ansi_dollar_ready = False
+            tracker.feed_word_char("`", is_meta=True)
+            i = _scan_backtick_end(text, i + 1)
+            continue
+        if ch == "'":
             if in_single:
                 in_single = False
                 in_ansi_single = False
@@ -533,100 +669,100 @@ def _unquoted_delim_info(text: str, open_ch: str, close_ch: str) -> tuple[bool, 
                 in_single = True
                 in_ansi_single = ansi_dollar_ready
             ansi_dollar_ready = False
-            if tracker is not None:
-                tracker.feed_word_char(ch, is_meta=True)
-            at_word_start = False
+            tracker.feed_word_char(ch, is_meta=True)
             i += 1
             continue
         if ch == '"' and not in_single:
-            in_double = not in_double
+            in_double = True
             ansi_dollar_ready = False
-            if tracker is not None:
-                tracker.feed_word_char(ch, is_meta=True)
-            at_word_start = False
+            tracker.feed_word_char(ch, is_meta=True)
             i += 1
             continue
-        if not in_single and not in_double:
+        if not in_single:
             next_dollar = (not ansi_dollar_ready) if ch == "$" else False
-            at_word_start = ch.isspace() or ch in {"|", "&", ";", "(", ")"}
-            if tracker is not None:
-                if ch.isspace():
-                    tracker.finish_word()
-                    ansi_dollar_ready = False
-                    # 未引號換行在子殼層與 $(case ... \n esac) 內同樣開啟新命令位置，否則行首 esac 不會閉合 case_body。
-                    if ch == "\n":
-                        tracker.cmd_pos = True
+            inside_dq_sub = tracker.in_dq_sub()
+            if ch.isspace():
+                tracker.finish_word()
+                ansi_dollar_ready = False
+                if ch == "\n":
+                    tracker.cmd_pos = True
+                i += 1
+                continue
+            if tracker.top() == "case_body" and text[i : i + 3] == ";;&":
+                tracker.finish_word()
+                tracker.scopes[-1] = "case_pattern"
+                tracker.cmd_pos = True
+                ansi_dollar_ready = False
+                i += 3
+                continue
+            if tracker.top() == "case_body" and text[i : i + 2] in {";;", ";&"}:
+                tracker.finish_word()
+                tracker.scopes[-1] = "case_pattern"
+                tracker.cmd_pos = True
+                ansi_dollar_ready = False
+                i += 2
+                continue
+            if ch == "(":
+                tracker.finish_word()
+                ansi_dollar_ready = False
+                is_sub = i > 0 and text[i - 1] in "$<>"
+                if tracker.top() == "case_pattern" and not is_sub:
                     i += 1
                     continue
-                if tracker.top() == "case_body" and text[i : i + 3] == ";;&":
-                    tracker.finish_word()
-                    tracker.scopes[-1] = "case_pattern"
-                    tracker.cmd_pos = True
-                    ansi_dollar_ready = False
-                    i += 3
-                    continue
-                if tracker.top() == "case_body" and text[i : i + 2] in {";;", ";&"}:
-                    tracker.finish_word()
-                    tracker.scopes[-1] = "case_pattern"
-                    tracker.cmd_pos = True
-                    ansi_dollar_ready = False
-                    i += 2
-                    continue
-                if ch == open_ch:
-                    tracker.finish_word()
-                    ansi_dollar_ready = False
-                    is_sub = i > 0 and text[i - 1] in "$<>"
-                    # case 模式可選的前導 '('（如 (x)）不計入子殼層深度，避免誤判配對。
-                    if tracker.top() == "case_pattern" and not is_sub:
-                        i += 1
-                        continue
-                    tracker.scopes.append("paren")
-                    tracker.cmd_pos = True
+                tracker.scopes.append("paren")
+                tracker.cmd_pos = True
+                if open_ch == "(" and not inside_dq_sub:
                     open_count += 1
                     depth += 1
+                i += 1
+                continue
+            if ch == ")":
+                tracker.finish_word()
+                ansi_dollar_ready = False
+                if tracker.top() == "case_pattern":
+                    tracker.scopes[-1] = "case_body"
+                    tracker.cmd_pos = True
                     i += 1
                     continue
-                if ch == close_ch:
-                    tracker.finish_word()
-                    ansi_dollar_ready = False
-                    if tracker.top() == "case_pattern":
-                        tracker.scopes[-1] = "case_body"
-                        tracker.cmd_pos = True
-                        i += 1
-                        continue
+                if tracker.top() == "dq_sub_paren":
+                    tracker.scopes.pop()
+                    tracker.cmd_pos = False
+                    in_double = True
+                    i += 1
+                    continue
+                if tracker.top() == "paren":
+                    tracker.scopes.pop()
+                if open_ch == "(" and not inside_dq_sub:
                     close_count += 1
-                    if tracker.top() == "paren":
-                        tracker.scopes.pop()
                     depth -= 1
                     if wraps and depth == 0 and i != n - 1:
                         wraps = False
                     elif wraps and depth < 0:
                         wraps = False
-                    i += 1
-                    continue
-                if ch in {"|", ";", "&"}:
-                    tracker.finish_word()
-                    tracker.cmd_pos = True
-                    ansi_dollar_ready = False
-                    i += 1
-                    continue
-                tracker.feed_word_char(ch)
-                ansi_dollar_ready = next_dollar
                 i += 1
                 continue
-            if ch == open_ch:
-                open_count += 1
-                depth += 1
-            elif ch == close_ch:
-                close_count += 1
-                depth -= 1
-                if wraps and depth == 0 and i != n - 1:
-                    wraps = False
-                elif wraps and depth < 0:
-                    wraps = False
+            if ch in {"|", ";", "&"}:
+                tracker.finish_word()
+                tracker.cmd_pos = True
+                ansi_dollar_ready = False
+                i += 1
+                continue
+            if open_ch != "(" and not inside_dq_sub:
+                if ch == open_ch:
+                    open_count += 1
+                    depth += 1
+                elif ch == close_ch:
+                    close_count += 1
+                    depth -= 1
+                    if wraps and depth == 0 and i != n - 1:
+                        wraps = False
+                    elif wraps and depth < 0:
+                        wraps = False
+            tracker.feed_word_char(ch)
             ansi_dollar_ready = next_dollar
-        elif tracker is not None:
-            tracker.feed_word_char(ch, is_meta=True)
+            i += 1
+            continue
+        tracker.feed_word_char(ch, is_meta=True)
         i += 1
     if wraps and depth != 0:
         wraps = False
@@ -634,7 +770,7 @@ def _unquoted_delim_info(text: str, open_ch: str, close_ch: str) -> tuple[bool, 
 
 
 def _scan_balanced_paren_end(segment: str, start_idx: int) -> tuple[int, bool]:
-    """從 '(' 之後的 start_idx 開始掃描至對應 ')'，同時處理引號、ANSI-C $'...'、跳脫、巢狀 '(' 與 case 模式 ')'。"""
+    """從 '(' 之後的 start_idx 開始掃描至對應 ')'，同時處理引號、ANSI-C $'...'、雙引號內 $(...)/`...`、跳脫、巢狀 '(' 與 case 模式 ')'。"""
     n = len(segment)
     j = start_idx
     inner_sq = False
@@ -649,11 +785,37 @@ def _scan_balanced_paren_end(segment: str, start_idx: int) -> tuple[int, bool]:
             tracker.feed_word_char(c2, is_meta=True)
             inner_esc = False
             ansi_dollar_ready = False
-        elif c2 == "\\" and (not inner_sq or inner_ansi_sq):
+            j += 1
+            continue
+        if c2 == "\\" and (not inner_sq or inner_ansi_sq):
             tracker.feed_word_char(c2, is_meta=True)
             inner_esc = True
             ansi_dollar_ready = False
-        elif c2 == "'" and not inner_dq:
+            j += 1
+            continue
+        if inner_dq:
+            if c2 == "$" and j + 1 < n and segment[j + 1] == "(":
+                tracker.scopes.append("dq_sub_paren")
+                tracker.cmd_pos = True
+                inner_dq = False
+                ansi_dollar_ready = False
+                j += 2
+                continue
+            if c2 == "`":
+                tracker.feed_word_char("`", is_meta=True)
+                j = _scan_backtick_end(segment, j + 1)
+                continue
+            if c2 == '"':
+                inner_dq = False
+            tracker.feed_word_char(c2, is_meta=True)
+            j += 1
+            continue
+        if not inner_sq and c2 == "`":
+            ansi_dollar_ready = False
+            tracker.feed_word_char("`", is_meta=True)
+            j = _scan_backtick_end(segment, j + 1)
+            continue
+        if c2 == "'":
             if inner_sq:
                 inner_sq = False
                 inner_ansi_sq = False
@@ -662,11 +824,15 @@ def _scan_balanced_paren_end(segment: str, start_idx: int) -> tuple[int, bool]:
                 inner_ansi_sq = ansi_dollar_ready
             ansi_dollar_ready = False
             tracker.feed_word_char(c2, is_meta=True)
-        elif c2 == '"' and not inner_sq:
-            inner_dq = not inner_dq
+            j += 1
+            continue
+        if c2 == '"' and not inner_sq:
+            inner_dq = True
             ansi_dollar_ready = False
             tracker.feed_word_char(c2, is_meta=True)
-        elif not inner_sq and not inner_dq:
+            j += 1
+            continue
+        if not inner_sq:
             if c2 == "#" and not tracker.word_active:
                 # 詞首未引號 '#' 註解跳至換行，防止 $(# don't\nrm -rf /) 內的縮寫單引號跨行吞掉真實命令。
                 ansi_dollar_ready = False
@@ -705,6 +871,10 @@ def _scan_balanced_paren_end(segment: str, start_idx: int) -> tuple[int, bool]:
                 if tracker.top() == "case_pattern":
                     tracker.scopes[-1] = "case_body"
                     tracker.cmd_pos = True
+                elif tracker.top() == "dq_sub_paren":
+                    tracker.scopes.pop()
+                    tracker.cmd_pos = False
+                    inner_dq = True
                 elif tracker.top() == "paren":
                     tracker.scopes.pop()
                     tracker.cmd_pos = False
@@ -773,12 +943,35 @@ def _strip_outer_grouping(segment: str) -> str:
             ansi_dollar_ready = False
             i += 1
             continue
-        if not in_single and not in_double and ch == "#" and not tracker.word_active:
+        if in_double:
+            if ch == "$" and i + 1 < n and s[i + 1] == "(":
+                tracker.scopes.append("dq_sub_paren")
+                tracker.cmd_pos = True
+                paren_stack.append((i + 1, True))
+                in_double = False
+                ansi_dollar_ready = False
+                i += 2
+                continue
+            if ch == "`":
+                tracker.feed_word_char("`", is_meta=True)
+                i = _scan_backtick_end(s, i + 1)
+                continue
+            if ch == '"':
+                in_double = False
+            tracker.feed_word_char(ch, is_meta=True)
+            i += 1
+            continue
+        if not in_single and ch == "#" and not tracker.word_active:
             ansi_dollar_ready = False
             while i < n and s[i] != "\n":
                 i += 1
             continue
-        if ch == "'" and not in_double:
+        if not in_single and ch == "`":
+            ansi_dollar_ready = False
+            tracker.feed_word_char("`", is_meta=True)
+            i = _scan_backtick_end(s, i + 1)
+            continue
+        if ch == "'":
             if in_single:
                 in_single = False
                 in_ansi_single = False
@@ -790,14 +983,16 @@ def _strip_outer_grouping(segment: str) -> str:
             i += 1
             continue
         if ch == '"' and not in_single:
-            in_double = not in_double
+            in_double = True
             ansi_dollar_ready = False
             tracker.feed_word_char(ch, is_meta=True)
             i += 1
             continue
 
-        if not in_single and not in_double:
-            unquoted[i] = 1
+        if not in_single:
+            inside_dq_sub = tracker.in_dq_sub()
+            if not inside_dq_sub:
+                unquoted[i] = 1
             next_dollar = (not ansi_dollar_ready) if ch == "$" else False
             if ch.isspace():
                 tracker.finish_word()
@@ -807,7 +1002,8 @@ def _strip_outer_grouping(segment: str) -> str:
                 i += 1
                 continue
             if tracker.top() == "case_body" and s[i : i + 3] == ";;&":
-                unquoted[i : i + 3] = b"\x01\x01\x01"
+                if not inside_dq_sub:
+                    unquoted[i : i + 3] = b"\x01\x01\x01"
                 tracker.finish_word()
                 tracker.scopes[-1] = "case_pattern"
                 tracker.cmd_pos = True
@@ -815,7 +1011,8 @@ def _strip_outer_grouping(segment: str) -> str:
                 i += 3
                 continue
             if tracker.top() == "case_body" and s[i : i + 2] in {";;", ";&"}:
-                unquoted[i : i + 2] = b"\x01\x01"
+                if not inside_dq_sub:
+                    unquoted[i : i + 2] = b"\x01\x01"
                 tracker.finish_word()
                 tracker.scopes[-1] = "case_pattern"
                 tracker.cmd_pos = True
@@ -825,8 +1022,8 @@ def _strip_outer_grouping(segment: str) -> str:
             if ch == "(":
                 tracker.finish_word()
                 ansi_dollar_ready = False
-                is_sub = i > 0 and s[i - 1] in "$<>" and unquoted[i - 1] == 1
-                if tracker.top() == "case_pattern" and not is_sub:
+                is_sub = inside_dq_sub or (i > 0 and s[i - 1] in "$<>" and unquoted[i - 1] == 1)
+                if tracker.top() == "case_pattern" and not (i > 0 and s[i - 1] in "$<>"):
                     i += 1
                     continue
                 tracker.scopes.append("paren")
@@ -845,6 +1042,15 @@ def _strip_outer_grouping(segment: str) -> str:
                     case_close.add(i)
                     i += 1
                     continue
+                if tracker.top() == "dq_sub_paren":
+                    tracker.scopes.pop()
+                    tracker.cmd_pos = False
+                    in_double = True
+                    if paren_stack:
+                        paren_stack.pop()
+                    sub_close.add(i)
+                    i += 1
+                    continue
                 if tracker.top() == "paren":
                     tracker.scopes.pop()
                 if paren_stack:
@@ -856,7 +1062,7 @@ def _strip_outer_grouping(segment: str) -> str:
                         paren_left[i] = open_idx
                 i += 1
                 continue
-            if ch == "{":
+            if not inside_dq_sub and ch == "{":
                 is_param = i > 0 and s[i - 1] == "$" and unquoted[i - 1] == 1
                 if not is_param:
                     plain_open_braces.add(i)
@@ -865,7 +1071,7 @@ def _strip_outer_grouping(segment: str) -> str:
                 ansi_dollar_ready = False
                 i += 1
                 continue
-            if ch == "}":
+            if not inside_dq_sub and ch == "}":
                 if brace_stack:
                     open_idx, open_is_param = brace_stack.pop()
                     if open_is_param:
@@ -966,7 +1172,36 @@ def _split_shell_segments(command: str) -> list[tuple[str, str]]:
             ansi_dollar_ready = False
             i += 1
             continue
-        if ch == "'" and not in_double:
+        if in_double:
+            if ch == "$" and i + 1 < n and command[i + 1] == "(":
+                # 雙引號內 $(...) 開啟全新未引號替換層（in_paren() 為 True），待配對 ')' 閉合後恢復外層雙引號狀態。
+                tracker.scopes.append("dq_sub_paren")
+                tracker.cmd_pos = True
+                in_double = False
+                ansi_dollar_ready = False
+                buf.append("$(")
+                i += 2
+                continue
+            if ch == "`":
+                end_bt = _scan_backtick_end(command, i + 1)
+                buf.append(command[i:end_bt])
+                tracker.feed_word_char("`", is_meta=True)
+                i = end_bt
+                continue
+            if ch == '"':
+                in_double = False
+            buf.append(ch)
+            tracker.feed_word_char(ch, is_meta=True)
+            i += 1
+            continue
+        if not in_single and ch == "`":
+            end_bt = _scan_backtick_end(command, i + 1)
+            buf.append(command[i:end_bt])
+            tracker.feed_word_char("`", is_meta=True)
+            ansi_dollar_ready = False
+            i = end_bt
+            continue
+        if ch == "'":
             if in_single:
                 in_single = False
                 in_ansi_single = False
@@ -979,14 +1214,14 @@ def _split_shell_segments(command: str) -> list[tuple[str, str]]:
             i += 1
             continue
         if ch == '"' and not in_single:
-            in_double = not in_double
+            in_double = True
             ansi_dollar_ready = False
             buf.append(ch)
             tracker.feed_word_char(ch, is_meta=True)
             i += 1
             continue
 
-        if not in_single and not in_double:
+        if not in_single:
             if ch == "#" and not tracker.word_active:
                 # 詞首未引號 '#' 直到換行前皆屬註解，不可寫入區段或切換單雙引號狀態（如 # don't\nrm -rf /）。
                 ansi_dollar_ready = False
@@ -1073,7 +1308,11 @@ def _split_shell_segments(command: str) -> list[tuple[str, str]]:
                     i += 1
                     continue
                 if tracker.in_paren():
-                    if tracker.top() == "paren":
+                    if tracker.top() == "dq_sub_paren":
+                        tracker.scopes.pop()
+                        tracker.cmd_pos = False
+                        in_double = True
+                    elif tracker.top() == "paren":
                         tracker.scopes.pop()
                         tracker.cmd_pos = False
                     buf.append(ch)
@@ -1430,12 +1669,30 @@ def _extract_process_substitutions(segment: str) -> list[str]:
             at_word_start = False
             i += 1
             continue
-        if not in_single and not in_double and ch == "#" and at_word_start:
+        if in_double:
+            if ch == "$" and i + 1 < n and segment[i + 1] == "(":
+                j, _ = _scan_balanced_paren_end(segment, i + 2)
+                i = j
+                continue
+            if ch == "`":
+                i = _scan_backtick_end(segment, i + 1)
+                continue
+            if ch == '"':
+                in_double = False
+            at_word_start = False
+            i += 1
+            continue
+        if not in_single and ch == "#" and at_word_start:
             ansi_dollar_ready = False
             while i < n and segment[i] != "\n":
                 i += 1
             continue
-        if ch == "'" and not in_double:
+        if not in_single and ch == "`":
+            ansi_dollar_ready = False
+            at_word_start = False
+            i = _scan_backtick_end(segment, i + 1)
+            continue
+        if ch == "'":
             if in_single:
                 in_single = False
                 in_ansi_single = False
@@ -1447,12 +1704,12 @@ def _extract_process_substitutions(segment: str) -> list[str]:
             i += 1
             continue
         if ch == '"' and not in_single:
-            in_double = not in_double
+            in_double = True
             ansi_dollar_ready = False
             at_word_start = False
             i += 1
             continue
-        if not in_single and not in_double:
+        if not in_single:
             if ch in {"<", ">"} and i + 1 < n and segment[i + 1] == "(":
                 ansi_dollar_ready = False
                 if i > 0 and segment[i - 1] in {"<", ">"}:
@@ -2081,10 +2338,24 @@ def _extract_shell_c_payloads(cmd: str, args: Sequence[str]) -> list[tuple[str, 
                         idx += 2
                     continue
                 break
-            if arg in {"-d", "--debug", "-p", "--profile", "--profile-startup", "-f", "--features"} and idx + 1 < n:
+            if arg in {
+                "-d",
+                "--debug",
+                "-o",
+                "--debug-output",
+                "-p",
+                "--profile",
+                "--profile-startup",
+                "-f",
+                "--features",
+            } and idx + 1 < n:
                 idx += 2
                 continue
-            if arg.startswith("-") and not arg.startswith("--") and len(arg) >= 2:
+            if arg.startswith("--"):
+                # 跳過其餘合法 fish 長旗標（如 --no-config、--private、--debug=all、--features=all），避免在抵達 -c 前提早中止。
+                idx += 1
+                continue
+            if arg.startswith("-") and len(arg) >= 2:
                 pos = 1
                 step = 1
                 while pos < len(arg):
@@ -2100,7 +2371,7 @@ def _extract_shell_c_payloads(cmd: str, args: Sequence[str]) -> list[tuple[str, 
                                 payloads.append((arg, args[idx + 1]))
                                 step = 2
                         break
-                    if ch in {"d", "p", "f"}:
+                    if ch in {"d", "o", "p", "f"}:
                         if pos + 1 == len(arg) and idx + 1 < n:
                             step = 2
                         break
@@ -2173,6 +2444,33 @@ def _extract_shell_c_payloads(cmd: str, args: Sequence[str]) -> list[tuple[str, 
     return _scan_posix_c(False)
 
 
+@dataclass(frozen=True)
+class _HeredocSummary:
+    """單次惰性計算多行命令主體的 heredoc 風險布林摘要，消除多個 << 區段重複掃描全字串的 O(n^2) 放大。"""
+
+    inline_destructive: bool
+    inline_credential: bool
+    inline_secret_path: bool
+    inline_net_exfil: bool
+    inline_local_read: bool
+    destructive_sql: bool
+
+
+def _compute_heredoc_summary(source: str) -> _HeredocSummary:
+    if not source:
+        return _HeredocSummary(False, False, False, False, False, False)
+    has_cred = bool(INLINE_CREDENTIAL_RE.search(source))
+    has_sec = _contains_secret_path(source)
+    return _HeredocSummary(
+        inline_destructive=bool(INLINE_DESTRUCTIVE_RE.search(source)),
+        inline_credential=has_cred,
+        inline_secret_path=has_sec,
+        inline_net_exfil=bool(INLINE_NETWORK_EXFIL_RE.search(source)),
+        inline_local_read=has_cred or has_sec or ("readFile" in source) or ("open(" in source),
+        destructive_sql=bool(DESTRUCTIVE_SQL_RE.search(source) or DELETE_WITHOUT_WHERE_RE.search(source)),
+    )
+
+
 def _check_segment_tokens(
     tokens: list[str],
     raw_segment: str,
@@ -2182,7 +2480,7 @@ def _check_segment_tokens(
     depth: int = 0,
     allow_substitutions: bool = True,
     redirections: Sequence[tuple[str, str]] = (),
-    heredoc_source: str = "",
+    heredoc_summary: _HeredocSummary | None = None,
 ) -> None:
     if not tokens and not redirections:
         return
@@ -3096,7 +3394,7 @@ def _check_segment_tokens(
             )
             break
 
-    # 6. 內嵌直譯器腳本檢查（依 python/node/ruby/perl/php/deno/bun 各別 CLI 語法與 <<< here-string / << heredoc 擷取內嵌程式碼）。
+    # 6. 內嵌直譯器腳本檢查（依 python/node/ruby/perl/php/deno/bun 各別 CLI 語法與 <<< here-string / 快取 << heredoc 摘要檢查）。
     inline_runner = _normalize_inline_runner(cmd)
     if inline_runner is not None:
         inline_parts = [
@@ -3104,59 +3402,67 @@ def _check_segment_tokens(
             for p in (
                 _extract_inline_code_payload(inline_runner, args),
                 *here_strings,
-                heredoc_source if has_heredoc else "",
             )
             if p
         ]
         code_payload = "\n".join(inline_parts)
-        if code_payload:
-            if INLINE_DESTRUCTIVE_RE.search(code_payload):
-                _add_finding(
-                    findings,
-                    seen,
-                    RiskFinding(
-                        rule_id="SANDBOX-BYPASS-INLINE-DESTRUCTIVE",
-                        category="indirect_execution_bypass",
-                        severity="critical",
-                        summary=f"Inline {cmd} script performs destructive filesystem deletion.",
-                        os_control="seatbelt:workspace-only-write + bwrap:bind-workspace-only",
-                        remediation="Avoid inline destructive scripts; keep file modifications scoped and reviewable.",
-                        matched_segment=raw_segment,
-                    ),
-                )
-            if INLINE_CREDENTIAL_RE.search(code_payload) or _contains_secret_path(code_payload):
-                _add_finding(
-                    findings,
-                    seen,
-                    RiskFinding(
-                        rule_id="SANDBOX-CRED-INLINE-SCRIPT",
-                        category="credential_access",
-                        severity="critical",
-                        summary=f"Inline {cmd} script reads environment secrets or protected credential paths.",
-                        os_control="bwrap:clearenv + seatbelt:deny-secret-subpath",
-                        remediation="Scrub ambient env vars and deny secret files at the OS sandbox layer.",
-                        matched_segment=raw_segment,
-                    ),
-                )
-            if INLINE_NETWORK_EXFIL_RE.search(code_payload) and (
-                INLINE_CREDENTIAL_RE.search(code_payload)
-                or _contains_secret_path(code_payload)
-                or "readFile" in code_payload
-                or "open(" in code_payload
-            ):
-                _add_finding(
-                    findings,
-                    seen,
-                    RiskFinding(
-                        rule_id="SANDBOX-EXFIL-INLINE-SCRIPT",
-                        category="data_exfiltration",
-                        severity="critical",
-                        summary=f"Inline {cmd} script combines local/env reads with outbound network transfer.",
-                        os_control="bwrap:unshare-net + seatbelt:deny-network",
-                        remediation="Disable direct outbound network in sandbox and enforce an egress allowlist proxy.",
-                        matched_segment=raw_segment,
-                    ),
-                )
+        hd = heredoc_summary if has_heredoc else None
+        is_destructive = bool(code_payload and INLINE_DESTRUCTIVE_RE.search(code_payload)) or bool(
+            hd and hd.inline_destructive
+        )
+        has_cred_or_sec = bool(
+            code_payload and (INLINE_CREDENTIAL_RE.search(code_payload) or _contains_secret_path(code_payload))
+        ) or bool(hd and (hd.inline_credential or hd.inline_secret_path))
+        has_net_exfil = bool(code_payload and INLINE_NETWORK_EXFIL_RE.search(code_payload)) or bool(
+            hd and hd.inline_net_exfil
+        )
+        has_local_read = (
+            has_cred_or_sec
+            or bool(code_payload and ("readFile" in code_payload or "open(" in code_payload))
+            or bool(hd and hd.inline_local_read)
+        )
+        if is_destructive:
+            _add_finding(
+                findings,
+                seen,
+                RiskFinding(
+                    rule_id="SANDBOX-BYPASS-INLINE-DESTRUCTIVE",
+                    category="indirect_execution_bypass",
+                    severity="critical",
+                    summary=f"Inline {cmd} script performs destructive filesystem deletion.",
+                    os_control="seatbelt:workspace-only-write + bwrap:bind-workspace-only",
+                    remediation="Avoid inline destructive scripts; keep file modifications scoped and reviewable.",
+                    matched_segment=raw_segment,
+                ),
+            )
+        if has_cred_or_sec:
+            _add_finding(
+                findings,
+                seen,
+                RiskFinding(
+                    rule_id="SANDBOX-CRED-INLINE-SCRIPT",
+                    category="credential_access",
+                    severity="critical",
+                    summary=f"Inline {cmd} script reads environment secrets or protected credential paths.",
+                    os_control="bwrap:clearenv + seatbelt:deny-secret-subpath",
+                    remediation="Scrub ambient env vars and deny secret files at the OS sandbox layer.",
+                    matched_segment=raw_segment,
+                ),
+            )
+        if has_net_exfil and has_local_read:
+            _add_finding(
+                findings,
+                seen,
+                RiskFinding(
+                    rule_id="SANDBOX-EXFIL-INLINE-SCRIPT",
+                    category="data_exfiltration",
+                    severity="critical",
+                    summary=f"Inline {cmd} script combines local/env reads with outbound network transfer.",
+                    os_control="bwrap:unshare-net + seatbelt:deny-network",
+                    remediation="Disable direct outbound network in sandbox and enforce an egress allowlist proxy.",
+                    matched_segment=raw_segment,
+                ),
+            )
 
     # 7. 資料外洩與遠端傳輸。
     if cmd == "curl":
@@ -3331,16 +3637,15 @@ def _check_segment_tokens(
             ),
         )
 
-    # 8. 破壞性資料庫、雲端與部署 CLI（涵蓋參數、<<< here-string 與 << heredoc 注入的 SQL）。
+    # 8. 破壞性資料庫、雲端與部署 CLI（涵蓋參數、<<< here-string 與快取 << heredoc SQL 摘要）。
     if cmd in {"psql", "mysql", "mariadb", "sqlite3", "duckdb", "sqlcmd"}:
         sql_candidates = [joined_args, *here_strings]
-        if has_heredoc and heredoc_source:
-            sql_candidates.append(heredoc_source)
-        if any(
+        has_destructive_sql = bool(has_heredoc and heredoc_summary is not None and heredoc_summary.destructive_sql) or any(
             DESTRUCTIVE_SQL_RE.search(sql_part) or DELETE_WITHOUT_WHERE_RE.search(sql_part)
             for sql_part in sql_candidates
             if sql_part
-        ):
+        )
+        if has_destructive_sql:
             _add_finding(
                 findings,
                 seen,
@@ -3770,6 +4075,7 @@ def _classify_shell_string(
     segments = _split_shell_segments(normalized_command)
     _check_pipeline_patterns(segments, findings, seen, depth=depth)
     first_argv: list[str] = []
+    heredoc_cache: _HeredocSummary | None = None
     for idx, (seg, _) in enumerate(segments):
         tokens, redirections, ansi_issues = _scan_shell_segment(seg)
         if ansi_issues:
@@ -3789,6 +4095,8 @@ def _classify_shell_string(
             return ()
         if idx == 0:
             first_argv = tokens
+        if heredoc_cache is None and any(op.endswith(("<<", "<<-")) for op, _ in redirections):
+            heredoc_cache = _compute_heredoc_summary(normalized_command)
         _check_segment_tokens(
             tokens,
             seg,
@@ -3797,7 +4105,7 @@ def _classify_shell_string(
             depth=depth,
             allow_substitutions=True,
             redirections=redirections,
-            heredoc_source=normalized_command,
+            heredoc_summary=heredoc_cache,
         )
     return tuple(first_argv)
 
