@@ -214,7 +214,7 @@ def build_landlock_plan(
     allow_no_net_enforcement: bool = False,
 ) -> LandlockPlan:
     """將驗證後的 SandboxPolicy 轉為 Landlock 白名單規則計畫（fail-closed 檢查網路與巢狀權限邊界）。"""
-    revalidate_policy(policy)
+    policy = revalidate_policy(policy)
     if not policy.allow_subprocess_exec:
         raise ValueError(
             "allow_subprocess_exec=False is only supported by macOS Seatbelt; "
@@ -357,6 +357,8 @@ def apply_landlock_rules(
         raise RuntimeError("Linux kernel Landlock LSM is unavailable or disabled")
 
     sys_create, sys_add_rule, sys_restrict = syscalls
+    # 先以正規化後的 SandboxPolicy 建立計畫與 user_policy_paths，避免尾斜線差異導致漏走 _open_policy_path_nofollow。
+    policy = revalidate_policy(policy)
     plan = build_landlock_plan(
         policy,
         abi_version=abi,
@@ -483,6 +485,7 @@ def run_under_landlock(
     abi = detect_landlock_abi()
     if abi is None:
         raise RuntimeError("Linux kernel Landlock LSM is unavailable or disabled")
+    policy = revalidate_policy(policy)
     build_landlock_plan(
         policy,
         abi_version=abi,

@@ -696,8 +696,14 @@ def validate_policy_dict(
             errors.append(f"read_only_paths[{idx}]: forbidden broad root or home_dir")
         elif _overlaps_sandbox_home(p):
             errors.append(f"read_only_paths[{idx}]: must not collide with or contain /tmp/sandbox-home")
+        elif _same_canonical_path(p, candidate.workspace):
+            # 禁止 read_only_paths 與可寫 workspace 指向同一正規化路徑，防止掛載或規則順序消解為可寫。
+            errors.append(f"read_only_paths[{idx}]: must not equal workspace")
         elif _same_canonical_path(p, candidate.temp_dir):
             errors.append(f"read_only_paths[{idx}]: must not equal temp_dir")
+        elif any(_same_canonical_path(p, w) for w in candidate.writable_paths):
+            # 同一路徑同時出現在 read_only_paths 與 writable_paths 時語意矛盾，必須 fail-closed 拒絕而非靜默降級為可寫。
+            errors.append(f"read_only_paths[{idx}]: must not equal writable_paths entry")
         elif _path_overlaps_secret(p, system_and_home_secrets, bidirectional=True) or _path_overlaps_secret(
             p, candidate.denied_secret_paths, bidirectional=False
         ):
@@ -751,8 +757,8 @@ def load_policy(data: Any, *, check_symlinks: bool = True) -> SandboxPolicy:
     return policy
 
 
-def revalidate_policy(policy: SandboxPolicy) -> None:
-    """對直接實例化的 SandboxPolicy 執行完整欄位型別與安全邊界再驗證，防止繞過 load_policy() 注入非法路徑或埠號。"""
+def revalidate_policy(policy: SandboxPolicy) -> SandboxPolicy:
+    """對直接實例化的 SandboxPolicy 執行完整欄位型別與安全邊界再驗證並回傳正規化實例，防止尾斜線或未正規化欄位繞過下游檢查。"""
     if not isinstance(policy, SandboxPolicy):
         raise TypeError("policy must be a validated SandboxPolicy")
     # 在呼叫 to_dict() 前先拒絕 str/bytes 等非 list/tuple 序列，避免 list("/etc") 被拆成單字元陣列或 list("") 被靜默清空。
@@ -772,3 +778,4 @@ def revalidate_policy(policy: SandboxPolicy) -> None:
     validated, errs = validate_policy_dict(policy.to_dict(), check_symlinks=False)
     if errs or validated is None:
         raise ValueError("; ".join(errs or ["policy: validation failed"]))
+    return validated
