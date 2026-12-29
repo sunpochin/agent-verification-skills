@@ -40,18 +40,21 @@ FORBIDDEN_WORKSPACE_ROOTS = frozenset(
     }
 )
 
-# read_only_paths 仍禁止直接掛載整顆根目錄、敏感系統設定或整層使用者家目錄，避免將憑證目錄間接暴露給沙盒。
+# read_only_paths 仍禁止直接掛載整顆根目錄、敏感系統設定、Darwin /private 與 /var 容器或整層使用者家目錄，避免將憑證與系統狀態間接暴露給沙盒。
 FORBIDDEN_READ_ONLY_ROOTS = frozenset(
     {
         "/",
         "/etc",
+        "/private",
         "/private/etc",
+        "/private/var",
+        "/private/var/run",
         "/home",
         "/Users",
         "/root",
         "/run",
+        "/var",
         "/var/run",
-        "/private/var/run",
     }
 )
 
@@ -341,14 +344,46 @@ def validate_posix_path(
     return normalized, []
 
 
-def _is_path_within_or_equal(path: str, parent: str) -> bool:
-    # Darwin APFS 預設不分大小寫，包含關係一律以 casefold 比對，防止 /PRIVATE/ETC 或大寫 $HOME 繞過。
+def _canonical_darwin_path_cf(path: str) -> str:
+    """將路徑轉為 casefold 並將 Darwin /private/{tmp,var,etc} 別名正規化為 /{tmp,var,etc}。"""
     p_cf = path.casefold()
-    par_cf = parent.casefold()
+    if p_cf != "/":
+        p_cf = p_cf.rstrip("/")
+    for short_root, priv_root in (("/tmp", "/private/tmp"), ("/var", "/private/var"), ("/etc", "/private/etc")):
+        if p_cf == priv_root:
+            return short_root
+        if p_cf.startswith(priv_root + "/"):
+            return short_root + p_cf[len(priv_root) :]
+    return p_cf
+
+
+def _raw_casefold_within_or_equal(p_cf: str, par_cf: str) -> bool:
     if p_cf == par_cf:
         return True
     prefix = "/" if par_cf == "/" else par_cf.rstrip("/") + "/"
     return p_cf.startswith(prefix)
+
+
+def _is_path_within_or_equal(path: str, parent: str) -> bool:
+    # 同時以原始 casefold 與 Darwin /private/{tmp,var,etc} 正規化後之 casefold 檢查包含關係：
+    # 既保留 /private 對 /private/var/... 的原始父子判定，也封堵 /private/etc/shadow、/private/var/run/containerd/... 與 /var/root <-> /private/var/root 別名盲區。
+    p_cf = path.casefold()
+    if p_cf != "/":
+        p_cf = p_cf.rstrip("/")
+    par_cf = parent.casefold()
+    if par_cf != "/":
+        par_cf = par_cf.rstrip("/")
+    if _raw_casefold_within_or_equal(p_cf, par_cf):
+        return True
+    p_canon = _canonical_darwin_path_cf(p_cf)
+    par_canon = _canonical_darwin_path_cf(par_cf)
+    if _raw_casefold_within_or_equal(p_canon, par_canon):
+        return True
+    if par_cf == "/private" and (
+        p_canon in {"/tmp", "/var", "/etc"} or p_canon.startswith(("/tmp/", "/var/", "/etc/"))
+    ):
+        return True
+    return False
 
 
 def _is_in_secret_directory(path: str) -> bool:
@@ -604,8 +639,14 @@ def validate_policy_dict(
 
     # 系統與家目錄預設敏感路徑採雙向檢查（不可位於其內，也不可包住它們）；
     # 使用者自訂 denied_secret_paths 允許落在 workspace 內部以便由 Seatbelt/bwrap 挖洞遮罩，因此僅做正向檢查。
-    home_targets: list[str] = list(_host_home_dirs())
-    if candidate.home_dir is not None and all(h.casefold() != candidate.home_dir.casefold() for h in home_targets):
+    # 以 Darwin 正規化後之 casefold 去重 home_targets，確保 /var/root 與 /private/var/root 被視為同一家目錄。
+    home_targets: list[str] = []
+    for host_h in _host_home_dirs():
+        if all(_canonical_darwin_path_cf(existing) != _canonical_darwin_path_cf(host_h) for existing in home_targets):
+            home_targets.append(host_h)
+    if candidate.home_dir is not None and all(
+        _canonical_darwin_path_cf(h) != _canonical_darwin_path_cf(candidate.home_dir) for h in home_targets
+    ):
         home_targets.append(candidate.home_dir)
 
     system_and_home_secrets: list[str] = list(DEFAULT_SYSTEM_SECRET_PATHS)
@@ -679,3 +720,26 @@ def load_policy(data: Any, *, check_symlinks: bool = True) -> SandboxPolicy:
     if errors or policy is None:
         raise PolicyValidationError(errors)
     return policy
+
+
+def revalidate_policy(policy: SandboxPolicy) -> None:
+    """對直接實例化的 SandboxPolicy 執行完整欄位型別與安全邊界再驗證，防止繞過 load_policy() 注入非法路徑或埠號。"""
+    if not isinstance(policy, SandboxPolicy):
+        raise TypeError("policy must be a validated SandboxPolicy")
+    # 在呼叫 to_dict() 前先拒絕 str/bytes 等非 list/tuple 序列，避免 list("/etc") 被拆成單字元陣列或 list("") 被靜默清空。
+    for seq_field in ("read_only_paths", "writable_paths", "denied_secret_paths", "allowed_domains"):
+        seq_val = getattr(policy, seq_field)
+        if not isinstance(seq_val, (list, tuple)):
+            raise ValueError(f"{seq_field}: must be a list or tuple")
+    # to_dict() 在設定 proxy_socket 且 proxy_port_explicit=False 時會省略 proxy_port，因此必須先直接驗證這兩個欄位。
+    if not isinstance(policy.proxy_port_explicit, bool):
+        raise ValueError("proxy_port_explicit: must be a boolean")
+    if (
+        isinstance(policy.proxy_port, bool)
+        or not isinstance(policy.proxy_port, int)
+        or not (1024 <= policy.proxy_port <= 65535)
+    ):
+        raise ValueError("proxy_port: must be an integer between 1024 and 65535")
+    validated, errs = validate_policy_dict(policy.to_dict(), check_symlinks=False)
+    if errs or validated is None:
+        raise ValueError("; ".join(errs or ["policy: validation failed"]))

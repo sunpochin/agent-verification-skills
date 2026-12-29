@@ -348,7 +348,9 @@ def _split_shell_segments(command: str) -> list[tuple[str, str]]:
             continue
 
         if not in_single and not in_double:
-            if ch == "(" and (i > 0 and command[i - 1] in "$<>"):
+            # 一旦進入 $(...) 或 <(...) / >(...) 替換層（paren_depth > 0），內部任何未引號子 shell '(' 都必須同步遞增深度，
+            # 防止內層 ')' 提前將 paren_depth 歸零而切碎外層危險管線（如 $( (curl ...) | bash )）。
+            if ch == "(" and (paren_depth > 0 or (i > 0 and command[i - 1] in "$<>")):
                 paren_depth += 1
                 buf.append(ch)
                 i += 1

@@ -15,43 +15,29 @@ try:
     from .classifier import classify_command
     from .landlock import build_landlock_plan, detect_landlock_abi
     from .policy import (
-        ALLOWED_NETWORK_MODES,
         DEFAULT_SECRET_DIRECTORY_PATTERNS,
         DEFAULT_SECRET_FILENAME_PATTERNS,
-        FORBIDDEN_READ_ONLY_ROOTS,
-        MAX_ALLOWED_DOMAINS,
-        MAX_PATH_LIST_ITEMS,
-        POLICY_SCHEMA_VERSION,
         PolicyValidationError,
         SandboxPolicy,
         _is_benign_dotenv_or_ca_path,
-        _is_privileged_socket_path,
         find_unsafe_text_issues,
         load_policy,
-        validate_domain,
+        revalidate_policy,
         validate_policy_dict,
-        validate_posix_path,
     )
 except ImportError:  # 支援直接執行 tools/sandbox/profile_generator.py。
     from classifier import classify_command
     from landlock import build_landlock_plan, detect_landlock_abi
     from policy import (
-        ALLOWED_NETWORK_MODES,
         DEFAULT_SECRET_DIRECTORY_PATTERNS,
         DEFAULT_SECRET_FILENAME_PATTERNS,
-        FORBIDDEN_READ_ONLY_ROOTS,
-        MAX_ALLOWED_DOMAINS,
-        MAX_PATH_LIST_ITEMS,
-        POLICY_SCHEMA_VERSION,
         PolicyValidationError,
         SandboxPolicy,
         _is_benign_dotenv_or_ca_path,
-        _is_privileged_socket_path,
         find_unsafe_text_issues,
         load_policy,
-        validate_domain,
+        revalidate_policy,
         validate_policy_dict,
-        validate_posix_path,
     )
 
 
@@ -264,83 +250,9 @@ def _posix_ere_case_insensitive(pattern: str) -> str:
     return "".join(out)
 
 
-def _revalidate_seatbelt_policy(policy: SandboxPolicy) -> None:
-    """即使呼叫者繞過 load_policy() 直接實例化 SandboxPolicy，仍強制重新驗證所有欄位以防 SBPL 註解或規則注入。"""
-    if not isinstance(policy.schema_version, str) or policy.schema_version != POLICY_SCHEMA_VERSION:
-        raise ValueError(f"schema_version must equal {POLICY_SCHEMA_VERSION!r}")
-    if not isinstance(policy.allow_subprocess_exec, bool):
-        raise ValueError("allow_subprocess_exec must be a boolean")
-    if not isinstance(policy.block_secret_env_vars, bool):
-        raise ValueError("block_secret_env_vars must be a boolean")
-    if not isinstance(policy.proxy_port_explicit, bool):
-        raise ValueError("proxy_port_explicit must be a boolean")
-
-    ws, ws_errs = validate_posix_path(policy.workspace, "workspace", forbid_system_roots=True, check_symlinks=False)
-    if ws_errs or ws is None or ws.casefold() in {"/tmp", "/private/tmp"}:
-        raise ValueError("; ".join(ws_errs or ["workspace: invalid path"]))
-
-    tmp, tmp_errs = validate_posix_path(policy.temp_dir, "temp_dir", forbid_system_roots=True, check_symlinks=False)
-    if tmp_errs or tmp is None:
-        raise ValueError("; ".join(tmp_errs or ["temp_dir: invalid path"]))
-
-    if policy.home_dir is not None:
-        _, home_errs = validate_posix_path(policy.home_dir, "home_dir", forbid_system_roots=True, check_symlinks=False)
-        if home_errs:
-            raise ValueError("; ".join(home_errs))
-
-    forbidden_ro_cf = {p.casefold() for p in FORBIDDEN_READ_ONLY_ROOTS}
-    for field_name, seq, forbid_roots in (
-        ("read_only_paths", policy.read_only_paths, False),
-        ("writable_paths", policy.writable_paths, True),
-        ("denied_secret_paths", policy.denied_secret_paths, False),
-    ):
-        if not isinstance(seq, (list, tuple)) or len(seq) > MAX_PATH_LIST_ITEMS:
-            raise ValueError(f"{field_name}: invalid path sequence")
-        for idx, item in enumerate(seq):
-            norm, item_errs = validate_posix_path(
-                item, f"{field_name}[{idx}]", forbid_system_roots=forbid_roots, check_symlinks=False
-            )
-            if item_errs or norm is None:
-                raise ValueError("; ".join(item_errs or [f"{field_name}[{idx}]: invalid path"]))
-            if field_name == "read_only_paths" and norm.casefold() in forbidden_ro_cf:
-                raise ValueError(f"read_only_paths[{idx}]: forbidden broad root")
-            if field_name == "writable_paths" and norm.casefold() in {"/tmp", "/private/tmp"}:
-                raise ValueError(f"writable_paths[{idx}]: shared /tmp is forbidden")
-
-    if not isinstance(policy.network_mode, str) or policy.network_mode not in ALLOWED_NETWORK_MODES:
-        raise ValueError(f"network_mode: must be one of {sorted(ALLOWED_NETWORK_MODES)}")
-
-    if not isinstance(policy.allowed_domains, (list, tuple)) or len(policy.allowed_domains) > MAX_ALLOWED_DOMAINS:
-        raise ValueError("allowed_domains: must be a bounded sequence of domain names")
-    for idx, dom in enumerate(policy.allowed_domains):
-        _, dom_errs = validate_domain(dom, f"allowed_domains[{idx}]")
-        if dom_errs:
-            raise ValueError("; ".join(dom_errs))
-    if policy.network_mode == "allowlist" and not policy.allowed_domains:
-        raise ValueError("allowed_domains: must be non-empty when network_mode is 'allowlist'")
-    if policy.network_mode == "deny" and policy.allowed_domains:
-        raise ValueError("allowed_domains: must be empty when network_mode is 'deny'")
-
-    if isinstance(policy.proxy_port, bool) or not isinstance(policy.proxy_port, int) or not (1024 <= policy.proxy_port <= 65535):
-        raise ValueError("proxy_port: must be an integer between 1024 and 65535")
-
-    if policy.proxy_socket is not None:
-        _, sock_errs = validate_posix_path(
-            policy.proxy_socket, "proxy_socket", forbid_system_roots=True, check_symlinks=False
-        )
-        if sock_errs:
-            raise ValueError("; ".join(sock_errs))
-        if policy.network_mode == "deny":
-            raise ValueError("proxy_socket: must not be set when network_mode is 'deny'")
-        if _is_privileged_socket_path(policy.proxy_socket):
-            raise ValueError("proxy_socket: privileged daemon socket is forbidden")
-
-
 def generate_seatbelt_profile(policy: SandboxPolicy) -> str:
     """產生純確定性、fail-closed 的 macOS Seatbelt (.sb) 設定檔文字。"""
-    if not isinstance(policy, SandboxPolicy):
-        raise TypeError("policy must be a validated SandboxPolicy")
-    _revalidate_seatbelt_policy(policy)
+    revalidate_policy(policy)
 
     lines: list[str] = [
         ";; Generated by tools/sandbox/profile_generator.py (schema " + policy.schema_version + ")",
@@ -641,8 +553,7 @@ def generate_bwrap_argv(
     discover_workspace_secrets: bool = False,
 ) -> list[str]:
     """產生 Linux bubblewrap (bwrap) 的純 argv 陣列（絕不組裝 shell 字串），預設採最大隔離。"""
-    if not isinstance(policy, SandboxPolicy):
-        raise TypeError("policy must be a validated SandboxPolicy")
+    revalidate_policy(policy)
     if not policy.allow_subprocess_exec:
         raise ValueError(
             "allow_subprocess_exec=False is only supported by macOS Seatbelt; "
@@ -795,6 +706,7 @@ def generate_bwrap_argv(
 
 def build_proxy_manifest(policy: SandboxPolicy) -> dict[str, Any]:
     """輸出提供給外連代理器的確定性設定摘要，說明允許網域與本機橋接端點。"""
+    revalidate_policy(policy)
     tcp_enabled = policy.network_mode != "deny" and (policy.proxy_socket is None or policy.proxy_port_explicit)
     return {
         "schema_version": policy.schema_version,

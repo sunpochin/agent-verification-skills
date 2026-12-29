@@ -17,9 +17,9 @@ import tempfile
 from typing import Any, Sequence
 
 try:
-    from .policy import SandboxPolicy, load_policy
+    from .policy import SandboxPolicy, load_policy, revalidate_policy
 except ImportError:  # 支援直接腳本載入與獨立子行程執行器。
-    from policy import SandboxPolicy, load_policy
+    from policy import SandboxPolicy, load_policy, revalidate_policy
 
 # Landlock 系統呼叫編號在現代 Linux 架構（x86_64 / aarch64 / riscv64）皆為 444~446；其餘未知架構採 fail-closed 拒絕。
 _SUPPORTED_ARCH_SYSCALLS: dict[str, tuple[int, int, int]] = {
@@ -194,10 +194,17 @@ def scoped_mask_for_abi(abi_version: int | None) -> int:
 
 
 def _is_within_or_equal(candidate: str, root: str) -> bool:
-    if candidate == root:
+    # 對齊策略層不分大小寫包含判定，防止大小寫差異繞過 Landlock 巢狀唯讀與敏感路徑重疊檢查。
+    cand_cf = candidate.casefold()
+    root_cf = root.casefold()
+    if cand_cf != "/":
+        cand_cf = cand_cf.rstrip("/")
+    if root_cf != "/":
+        root_cf = root_cf.rstrip("/")
+    if cand_cf == root_cf:
         return True
-    prefix = "/" if root == "/" else root.rstrip("/") + "/"
-    return candidate.startswith(prefix)
+    prefix = "/" if root_cf == "/" else root_cf + "/"
+    return cand_cf.startswith(prefix)
 
 
 def build_landlock_plan(
@@ -207,8 +214,7 @@ def build_landlock_plan(
     allow_no_net_enforcement: bool = False,
 ) -> LandlockPlan:
     """將驗證後的 SandboxPolicy 轉為 Landlock 白名單規則計畫（fail-closed 檢查網路與巢狀權限邊界）。"""
-    if not isinstance(policy, SandboxPolicy):
-        raise TypeError("policy must be a validated SandboxPolicy")
+    revalidate_policy(policy)
     if not policy.allow_subprocess_exec:
         raise ValueError(
             "allow_subprocess_exec=False is only supported by macOS Seatbelt; "
@@ -552,11 +558,13 @@ def _helper_exec_main(argv: Sequence[str] | None = None) -> int:
             popped_synthetic_home = True
         try:
             policy = load_policy(raw_policy, check_symlinks=False)
+            allow_no_net = bool(raw.get("allow_no_net_enforcement", False))
+            # apply_landlock_rules 內部會透過 build_landlock_plan -> revalidate_policy 再次檢查宿主真實家目錄，
+            # 必須留在還原人造 HOME=temp_dir 之前執行，避免把 temp_dir 誤判為真實 $HOME。
+            apply_landlock_rules(policy, allow_no_net_enforcement=allow_no_net)
         finally:
             if popped_synthetic_home and restore_home is not None:
                 os.environ["HOME"] = restore_home
-        allow_no_net = bool(raw.get("allow_no_net_enforcement", False))
-        apply_landlock_rules(policy, allow_no_net_enforcement=allow_no_net)
         child_env = _build_child_env(policy)
     except Exception as exc:
         # 目標行程 exec 前的 helper 初始化失敗（如 EPERM/EACCES）一律回傳 125，避免與沙盒內目標被拒混為一談
