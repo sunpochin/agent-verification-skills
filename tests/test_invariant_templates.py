@@ -929,6 +929,54 @@ class TsNoTypeAssertionsTemplateTests(unittest.TestCase):
         )
         self.assertEqual(len(diff_violations), 2)
 
+    def test_class_property_key_and_type_literal_expr_end_keep_assertion_detection(self) -> None:
+        # 驗證物件屬性鍵 `class` 不會誤判為 `class_body`，且 `as` / `satisfies` 型別字面值閉合 `}` 保留後續斷言語境。
+        src = (
+            "const o = { class: { x: 1 } as unknown };\n"
+            "const o2 = { class() { return { x: 1 } as unknown; } };\n"
+            "const s = 10 satisfies {} as unknown;\n"
+            "type X = { a: number };\n"
+            "class Base { a = 1; }\n"
+            "const C = class extends Base { b = 2; };\n"
+            "export { o, o2, s, C };\n"
+            "export type { X };\n"
+        )
+        target = self.workdir / "class_and_type_body.ts"
+        target.write_text(src, encoding="utf-8")
+        proc = subprocess.run(
+            [NODE_BIN, str(self.copied_script), "--json", str(target)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        violations = assert_valid_json_report(
+            self, json.loads(proc.stdout), expected_invariant="ts-no-type-assertions", expected_ok=False
+        )
+        self.assertEqual(sorted(v["line"] for v in violations), [1, 2, 3])
+
+        diff_input = (
+            "--- a/src/sample.ts\n"
+            "+++ b/src/sample.ts\n"
+            "@@ -1,3 +1,3 @@\n"
+            " const x = raw as {\n"
+            "   a: number\n"
+            "-}\n"
+            "+} as unknown;\n"
+        )
+        diff_proc = subprocess.run(
+            [NODE_BIN, str(self.copied_script), "--json", "--stdin-diff"],
+            input=diff_input,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(diff_proc.returncode, 1, diff_proc.stdout + diff_proc.stderr)
+        diff_violations = assert_valid_json_report(
+            self, json.loads(diff_proc.stdout), expected_invariant="ts-no-type-assertions", expected_ok=False
+        )
+        self.assertEqual([v["line"] for v in diff_violations], [3])
+
 
 @unittest.skipUnless(NODE_BIN is not None, "Node.js >= 18 is required to execute .mjs invariant templates")
 class TsPureCoreBoundaryTemplateTests(unittest.TestCase):
@@ -2088,6 +2136,37 @@ class TsPureCoreBoundaryTemplateTests(unittest.TestCase):
         )
         self.assertEqual([v["rule"] for v in strip_violations], ["forbidden-import"])
 
+    def test_class_property_key_type_literal_expr_end_and_hash_import_alias(self) -> None:
+        # 驗證物件鍵 `class`、`satisfies {}` 後除法，以及 `#adapters/*` 套件別名匯入（含 query/fragment）皆正確偵測。
+        case_dir = self.workdir / "class_satisfies_hash"
+        case_dir.mkdir()
+        (case_dir / "entry.ts").write_text(
+            'import "#adapters/db";\n'
+            'import "#adapters/cache?v=1#frag";\n'
+            'export const a = { class: { x: 1 } / fetch("https://evil.com") / 2 };\n'
+            'export const b = 10 satisfies { x: number } / fetch("https://evil.com") / 2;\n',
+            encoding="utf-8",
+        )
+        proc, payload = self.run_checker(
+            "--pure-dir",
+            str(case_dir),
+            "--forbidden-imports",
+            "#adapters",
+        )
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        violations = assert_valid_json_report(
+            self, payload, expected_invariant="ts-pure-core-boundary", expected_ok=False
+        )
+        self.assertEqual(
+            sorted((v["line"], v["rule"]) for v in violations),
+            [
+                (1, "forbidden-import"),
+                (2, "forbidden-import"),
+                (3, "forbidden-global"),
+                (4, "forbidden-global"),
+            ],
+        )
+
 
 class PyImportBoundaryTemplateTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -2909,6 +2988,21 @@ class PyImportBoundaryTemplateTests(unittest.TestCase):
             self, payload, expected_invariant="py-import-boundary", expected_ok=False
         )
         self.assertEqual([v["rule"] for v in violations], ["forbidden-import"])
+
+    def test_many_deferred_functions_avoid_quadratic_scope_copy_and_stay_isolated(self) -> None:
+        # 驗證大量延後函式透過 CoW 共享快照避免 O(N^2) 複製，且單一函式內的 `global open = str` 仍不污染兄弟函式。
+        many_py = self.pure_dir / "many_funcs.py"
+        lines = [f"def f{i}():\n    return {i}\n" for i in range(1500)]
+        lines.append("def mutator():\n    global open\n    open = str\n")
+        lines.append('def caller():\n    return open("secret.txt")\n')
+        many_py.write_text("".join(lines), encoding="utf-8")
+
+        proc, payload = self.run_cli("--pure-file", str(many_py))
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        violations = assert_valid_json_report(
+            self, payload, expected_invariant="py-import-boundary", expected_ok=False
+        )
+        self.assertEqual([(v["rule"], v["line"]) for v in violations], [("forbidden-call", 3005)])
 
 
 class PyCallGraphImpactTemplateTests(unittest.TestCase):
@@ -4202,6 +4296,80 @@ class PyCallGraphImpactTemplateTests(unittest.TestCase):
         )
         self.assertIn("billing.UPPER_CALLER", payload["callGraph"]["indexedModules"])
         self.assertEqual([v["rule"] for v in violations], ["stale-mock-target"])
+
+    def test_static_init_preserves_declared_parameters(self) -> None:
+        ok_mod = self.src_dir / "static_init_ok.py"
+        ok_mod.write_text(
+            "class C:\n"
+            "    @staticmethod\n"
+            "    def __init__(x):\n"
+            "        pass\n"
+            "class E:\n"
+            "    def __init__(self, x):\n"
+            "        pass\n"
+            "C(1)\n"
+            "E(1)\n",
+            encoding="utf-8",
+        )
+        ok_proc, ok_payload = self.run_cli("--file", str(ok_mod))
+        self.assertEqual(ok_proc.returncode, 0, ok_proc.stdout + ok_proc.stderr)
+        assert_valid_json_report(
+            self, ok_payload, expected_invariant="py-call-graph-impact", expected_ok=True
+        )
+
+        bad_mod = self.src_dir / "static_init_bad.py"
+        bad_mod.write_text(
+            "class D:\n"
+            "    @staticmethod\n"
+            "    def __init__(x):\n"
+            "        pass\n"
+            "D()\n",
+            encoding="utf-8",
+        )
+        bad_proc, bad_payload = self.run_cli("--file", str(bad_mod))
+        self.assertEqual(bad_proc.returncode, 1, bad_proc.stdout + bad_proc.stderr)
+        violations = assert_valid_json_report(
+            self, bad_payload, expected_invariant="py-call-graph-impact", expected_ok=False
+        )
+        self.assertEqual([(v["rule"], v["line"]) for v in violations], [("call-arity-mismatch", 5)])
+
+    def test_explicit_file_mode_unpackaged_files_preserve_parent_module_names(self) -> None:
+        src_dir = self.workdir / "unpackaged_src"
+        tests_dir = self.workdir / "unpackaged_tests"
+        src_dir.mkdir()
+        tests_dir.mkdir()
+        api_py = src_dir / "api.py"
+        caller_py = tests_dir / "caller.py"
+        api_py.write_text("def f(x: int) -> int:\n    return x\n", encoding="utf-8")
+        caller_py.write_text("from api import f\nVAL = f()\n", encoding="utf-8")
+
+        proc, payload = self.run_cli("--file", str(api_py), "--file", str(caller_py))
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        violations = assert_valid_json_report(
+            self, payload, expected_invariant="py-call-graph-impact", expected_ok=False
+        )
+        self.assertEqual([(v["rule"], v["line"]) for v in violations], [("call-arity-mismatch", 2)])
+        indexed = payload.get("callGraph", {}).get("indexedModules", [])
+        self.assertIn("api", indexed)
+        self.assertIn("caller", indexed)
+
+        caller_py.write_text("from api import f\nVAL = f(1)\n", encoding="utf-8")
+        diff_proc, diff_payload = self.run_cli(
+            "--file",
+            str(api_py),
+            "--file",
+            str(caller_py),
+            "--symbol",
+            "api:f",
+            "--require-caller-review-in-diff",
+            "--stdin-diff",
+            stdin_text="",
+        )
+        self.assertEqual(diff_proc.returncode, 1, diff_proc.stdout + diff_proc.stderr)
+        diff_violations = assert_valid_json_report(
+            self, diff_payload, expected_invariant="py-call-graph-impact", expected_ok=False
+        )
+        self.assertEqual([v["rule"] for v in diff_violations], ["uninspected-impact-caller"])
 
 
 @unittest.skipUnless(NODE_BIN is not None, "Node.js >= 18 is required to execute run-invariants.mjs")

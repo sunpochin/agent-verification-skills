@@ -146,7 +146,14 @@ _UNBOUND_BINDING: tuple[str, str | None, bool] = ("unbound", None, False)
 
 class _LexicalScope:
     # 使用原生 __slots__ 取代 @dataclass + PEP 563 字串型別註記，避免 Python 3.10–3.12 在 importlib 動態載入但未註冊 sys.modules 時存取 None.__dict__。
-    __slots__ = ("bindings", "globals_declared", "scope_kind", "canonical")
+    __slots__ = (
+        "bindings",
+        "globals_declared",
+        "scope_kind",
+        "canonical",
+        "_bindings_shared",
+        "_globals_shared",
+    )
 
     def __init__(
         self,
@@ -158,6 +165,9 @@ class _LexicalScope:
         self.globals_declared: set[str] = set()
         self.scope_kind = scope_kind
         self.canonical: _LexicalScope = self if canonical is None else canonical
+        # 採寫入時複製（CoW）共享不可變快照，避免大量延後函式與分支對整個模組符號表重複做 O(N) 複製。
+        self._bindings_shared = False
+        self._globals_shared = False
 
     @property
     def is_class_scope(self) -> bool:
@@ -168,9 +178,37 @@ class _LexicalScope:
             scope_kind=self.scope_kind,
             canonical=self.canonical if preserve_canonical else None,
         )
-        copied.bindings = {name: set(states) for name, states in self.bindings.items()}
-        copied.globals_declared = set(self.globals_declared)
+        self._bindings_shared = True
+        self._globals_shared = True
+        copied.bindings = self.bindings
+        copied.globals_declared = self.globals_declared
+        copied._bindings_shared = True
+        copied._globals_shared = True
         return copied
+
+    def set_binding(
+        self, name: str, states: set[tuple[str, str | None, bool]]
+    ) -> None:
+        if self._bindings_shared:
+            self.bindings = dict(self.bindings)
+            self._bindings_shared = False
+        self.bindings[name] = states
+
+    def pop_binding(self, name: str) -> None:
+        if name not in self.bindings:
+            return
+        if self._bindings_shared:
+            self.bindings = dict(self.bindings)
+            self._bindings_shared = False
+        self.bindings.pop(name, None)
+
+    def add_globals(self, names: list[str]) -> None:
+        if not names:
+            return
+        if self._globals_shared:
+            self.globals_declared = set(self.globals_declared)
+            self._globals_shared = False
+        self.globals_declared.update(names)
 
 
 def _split_csv_items(values: list[str]) -> list[str]:
@@ -348,8 +386,28 @@ def _merge_scope_chains(
     """合併多條控制流程分支的名稱綁定集合；任一路徑未綁定或指向危險別名皆會保留。"""
     for idx, dst in enumerate(target):
         branch_scopes = [branch[idx] for branch in branches]
-        for b in branch_scopes:
-            dst.globals_declared.update(b.globals_declared)
+        if not branch_scopes:
+            continue
+        first = branch_scopes[0]
+        if all(b.globals_declared is first.globals_declared for b in branch_scopes):
+            # 所有分支皆未改寫此層 globals_declared 時直接共享快照，避免無謂複製。
+            first._globals_shared = True
+            dst.globals_declared = first.globals_declared
+            dst._globals_shared = True
+        else:
+            merged_globals: set[str] = set(dst.globals_declared)
+            for b in branch_scopes:
+                merged_globals.update(b.globals_declared)
+            dst.globals_declared = merged_globals
+            dst._globals_shared = False
+
+        if all(b.bindings is first.bindings for b in branch_scopes):
+            # 所有分支皆未寫入此作用域（例如未含 global 的函式內條件分支）時維持 O(1) 快照共享。
+            first._bindings_shared = True
+            dst.bindings = first.bindings
+            dst._bindings_shared = True
+            continue
+
         all_names: set[str] = set()
         for b in branch_scopes:
             all_names.update(b.bindings.keys())
@@ -365,6 +423,7 @@ def _merge_scope_chains(
             if merged_states != {_UNBOUND_BINDING}:
                 merged_bindings[name] = merged_states
         dst.bindings = merged_bindings
+        dst._bindings_shared = False
 
 
 def _resolve_identifier_states(
@@ -417,7 +476,7 @@ def _bind_local(name: str, scope_chain: list[_LexicalScope]) -> None:
     target_scope = (
         scope_chain[0] if name in scope_chain[-1].globals_declared else scope_chain[-1]
     )
-    target_scope.bindings[name] = {_LOCAL_BINDING}
+    target_scope.set_binding(name, {_LOCAL_BINDING})
 
 
 def _bind_alias(
@@ -430,7 +489,7 @@ def _bind_alias(
     target_scope = (
         scope_chain[0] if name in scope_chain[-1].globals_declared else scope_chain[-1]
     )
-    target_scope.bindings[name] = {("alias", resolved, restricted)}
+    target_scope.set_binding(name, {("alias", resolved, restricted)})
 
 
 def _unbind_name(name: str, scope_chain: list[_LexicalScope]) -> None:
@@ -438,7 +497,7 @@ def _unbind_name(name: str, scope_chain: list[_LexicalScope]) -> None:
     target_scope = (
         scope_chain[0] if name in scope_chain[-1].globals_declared else scope_chain[-1]
     )
-    target_scope.bindings.pop(name, None)
+    target_scope.pop_binding(name)
 
 
 def scan_python_bytes(
@@ -826,7 +885,7 @@ def scan_python_bytes(
             assert isinstance(node, ast.AST)
 
             if isinstance(node, ast.Global):
-                scopes[-1].globals_declared.update(node.names)
+                scopes[-1].add_globals(node.names)
                 continue
 
             if isinstance(node, ast.Import):

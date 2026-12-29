@@ -481,7 +481,8 @@ def _index_module(mod_info: ModuleInfo, *, check_decorated: bool) -> None:
                             file_rel=mod_info.file_rel,
                             is_method=False,
                             check_decorated=check_decorated,
-                            strip_receiver=True,
+                            # @staticmethod __init__ 不會綁定接收者，必須保留所有宣告參數以正確檢查 C(...)。
+                            strip_receiver=not sig.is_staticmethod,
                         )
                         record_sig(
                             cls_name,
@@ -1305,7 +1306,7 @@ def _analyze_workspace(
                     seen_real_paths.add(resolved)
                     discovered.append((resolved, clean_sdir))
 
-    pending_explicit: list[tuple[Path, Path, Path]] = []
+    pending_explicit: list[tuple[Path, Path]] = []
     for fpath, had_rel_symlink, file_base in explicit_files:
         if had_rel_symlink or fpath.is_symlink():
             rel = _display_rel(fpath, display_base)
@@ -1329,18 +1330,18 @@ def _analyze_workspace(
             pkg_root = _find_package_root(resolved, stop_at=stop_at)
             if pkg_root != resolved.parent:
                 known_source_roots.append(pkg_root)
-            pending_explicit.append((resolved, resolved_fbase, pkg_root))
+            pending_explicit.append((resolved, pkg_root))
 
-    for resolved, resolved_fbase, pkg_root in pending_explicit:
+    for resolved, pkg_root in pending_explicit:
         if pkg_root != resolved.parent:
             sroot = pkg_root
         else:
             matching_roots = [r for r in known_source_roots if resolved.is_relative_to(r)]
             if matching_roots:
                 sroot = max(matching_roots, key=lambda r: len(r.parts))
-            elif resolved.is_relative_to(resolved_fbase):
-                sroot = resolved_fbase
             else:
+                # 未封裝於含 __init__.py 套件內且不在已知 source root 下的單獨 --file，維持以檔案父目錄為模組根，
+                # 避免 `--file src/api.py --file tests/caller.py` 被誤索引成 `src.api` / `tests.caller` 而失配 `from api import f`。
                 sroot = resolved.parent
         discovered.append((resolved, sroot))
 

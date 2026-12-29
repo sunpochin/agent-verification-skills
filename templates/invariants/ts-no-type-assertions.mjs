@@ -532,8 +532,14 @@ function findClassHeaderStart(tokens, prevIdx) {
         depthParen === 0 &&
         depthBracket === 0 &&
         depthAngle === 0 &&
-        (t.value === ";" || t.value === "{" || t.value === "}")
+        (t.value === ";" ||
+          t.value === "{" ||
+          t.value === "}" ||
+          t.value === ":" ||
+          t.value === "?" ||
+          t.value === "=>")
       ) {
+        // 物件屬性鍵（如 `{ class: { x: 1 } }`）或三元冒號不會出現在類別標頭頂層，遇見即終止避免誤判 `class_body`。
         return -1;
       }
       continue;
@@ -550,6 +556,14 @@ function findClassHeaderStart(tokens, prevIdx) {
         tokens[k - 1]?.value !== "." &&
         tokens[k - 1]?.value !== "?."
       ) {
+        const nextTok = tokens[k + 1];
+        // 合法類別標頭（`class {`、`class Foo ...`、`class extends ...`）後不會緊接 `(`、`<`、`:` 等物件方法或屬性語法。
+        if (
+          nextTok !== undefined &&
+          (nextTok.type !== "ident" || nextTok.escaped)
+        ) {
+          return -1;
+        }
         return k;
       }
       if (
@@ -916,10 +930,11 @@ function classifyOpenBrace(
     beforePrev?.value !== "." &&
     beforePrev?.value !== "?.";
 
-  if (
-    prevIsKeyword &&
-    (prev.value === "as" || prev.value === "satisfies" || prev.value === "extends")
-  ) {
+  if (prevIsKeyword && (prev.value === "as" || prev.value === "satisfies")) {
+    // 斷言或 satisfies 後的型別字面值仍位於運算式內，閉合 `}` 必須維持運算式語境以辨識後續 `as` 與 `/`。
+    return { kind: "type_body", isExprBody: true };
+  }
+  if (prevIsKeyword && prev.value === "extends") {
     return { kind: "type_body", isExprBody: false };
   }
 
