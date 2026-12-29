@@ -1277,6 +1277,61 @@ class LiveN20BundleAndRunnerTests(unittest.TestCase):
                 self.assertEqual(proc.returncode, 0, f"{ws_mode}: {proc.stderr}")
                 self.assertLess(elapsed, 3.0, f"{ws_mode} took too long: {elapsed}s")
 
+    def test_round2_index_dir_symlink_and_resume_task_kind_guards(self) -> None:
+        import functools
+        import http.server
+        import threading
+        import urllib.error
+        import urllib.request
+        import browser_observer  # noqa: E402
+        import live_runner  # noqa: E402
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            serve_dir = base / "serve"
+            outside_dir = base / "outside"
+            serve_dir.mkdir()
+            outside_dir.mkdir()
+            secret_file = outside_dir / "secret.txt"
+            secret_file.write_text("TOP_SECRET_LEAK", encoding="utf-8")
+            # 目錄型 index.html 搭配 symlink index.htm 不得繞過靜態伺服器封鎖
+            (serve_dir / "index.html").mkdir()
+            (serve_dir / "index.htm").symlink_to(secret_file)
+
+            handler = functools.partial(browser_observer._QuietStaticHandler, directory=str(serve_dir.resolve()))
+            httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+            port = int(httpd.server_address[1])
+            th = threading.Thread(target=httpd.serve_forever, daemon=True)
+            th.start()
+            try:
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=2)
+                try:
+                    self.assertEqual(ctx.exception.code, 403)
+                finally:
+                    ctx.exception.close()
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                th.join(timeout=3)
+
+            # --resume-file 將 UI-01 偽裝降級為 backend 或塞入未知 task_id 必須 fail-closed 拒絕
+            downgraded = _make_valid_record(task_id="UI-01", arm="bare", task_kind="backend")
+            downgraded["execution_origin"] = "live_llm_trial"
+            downgraded["model_id"] = "gemini-4-carbon-low"
+            resume_file = base / "downgraded.jsonl"
+            resume_file.write_text(json.dumps(downgraded) + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "resume_task_kind_mismatch"):
+                live_runner.load_resume_records(resume_file, "gemini-4-carbon-low")
+
+            unknown_rec = _make_valid_record(task_id="UI-999", arm="bare", task_kind="ui")
+            unknown_rec["execution_origin"] = "live_llm_trial"
+            unknown_rec["model_id"] = "gemini-4-carbon-low"
+            unknown_file = base / "unknown.jsonl"
+            unknown_file.write_text(json.dumps(unknown_rec) + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "resume_unknown_task_id"):
+                live_runner.load_resume_records(unknown_file, "gemini-4-carbon-low")
+
 
 if __name__ == "__main__":
     unittest.main()

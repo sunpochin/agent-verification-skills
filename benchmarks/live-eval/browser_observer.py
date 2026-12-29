@@ -178,18 +178,19 @@ class _QuietStaticHandler(http.server.SimpleHTTPRequestHandler):
             self.send_error(403, "Symlink or path escape forbidden")
             return None
 
-        # 若請求目錄，SimpleHTTPRequestHandler 預設會自動嘗試讀取 index.html / index.htm；必須一併檢查 symlink 與禁止無索引列表。
+        # 若請求目錄，SimpleHTTPRequestHandler 會依序在 index_pages 中尋找 isfile() 為真的索引檔；
+        # 必須逐一拒絕 symlink 與越界路徑，且僅在遇到真正的一般檔案（is_file）時才可停止檢查，防止目錄名 index.html 掩護 symlink index.htm。
         if translated.is_dir():
             found_index: Path | None = None
-            for index_name in ("index.html", "index.htm"):
+            for index_name in getattr(self, "index_pages", ("index.html", "index.htm")):
                 candidate_idx = translated / index_name
                 if candidate_idx.is_symlink():
                     self.send_error(403, "Symlink index forbidden")
                     return None
-                if candidate_idx.exists():
-                    if not _is_confined_without_symlinks(root_resolved, candidate_idx):
-                        self.send_error(403, "Index escape forbidden")
-                        return None
+                if not _is_confined_without_symlinks(root_resolved, candidate_idx):
+                    self.send_error(403, "Index escape forbidden")
+                    return None
+                if candidate_idx.is_file():
                     found_index = candidate_idx
                     break
             if found_index is None:

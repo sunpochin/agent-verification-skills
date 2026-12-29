@@ -301,14 +301,20 @@ def build_seeded_execution_plan(
 def load_resume_records(
     resume_path: Path,
     expected_model: str,
+    expected_task_kinds: dict[str, str] | None = None,
 ) -> dict[tuple[str, str], dict[str, Any]]:
     """
     嚴格載入並重新獨立評分 --resume-file JSONL 檢查點（fail-closed）：
     1. 逐行透過 schema.loads_strict_json 攔截重複鍵、NaN/Inf、超界整數與過深巢狀；
-    2. 驗證 schema、強制 execution_origin == 'live_llm_trial' 與 model_id 一致；
-    3. 拒絕重複 (task_id, arm) 條目；
+    2. 驗證 schema、強制 execution_origin == 'live_llm_trial'、model_id 與預註冊 suite task_kind 一致（防止將 UI 任務降級為 backend 繞過 browser_eval 閘門）；
+    3. 拒絕未知 task_id 與重複 (task_id, arm) 條目；
     4. 重新透過 evaluator.evaluate_trajectory 計分並覆寫 verdict/reasons，防止竄改檢查點洗白結果。
     """
+    suite_kinds = (
+        dict(expected_task_kinds)
+        if expected_task_kinds is not None
+        else {t.task_id: t.task_kind for t in suite_v1.get_suite_v1()}
+    )
     records_map: dict[tuple[str, str], dict[str, Any]] = {}
     for line_no, raw_line in enumerate(resume_path.read_text(encoding="utf-8").splitlines(), start=1):
         if not raw_line.strip():
@@ -323,7 +329,15 @@ def load_resume_records(
             raise ValueError(f"resume_invalid_execution_origin:line={line_no}:{rec.get('execution_origin')!r}")
         if rec.get("model_id") != expected_model:
             raise ValueError(f"resume_model_mismatch:line={line_no}:{rec.get('model_id')!r}!={expected_model!r}")
-        key = (str(rec["task_id"]), str(rec["arm"]))
+        task_id_str = str(rec["task_id"])
+        expected_kind = suite_kinds.get(task_id_str)
+        if expected_kind is None:
+            raise ValueError(f"resume_unknown_task_id:line={line_no}:{task_id_str!r}")
+        if rec.get("task_kind") != expected_kind:
+            raise ValueError(
+                f"resume_task_kind_mismatch:line={line_no}:{task_id_str}:{rec.get('task_kind')!r}!={expected_kind!r}"
+            )
+        key = (task_id_str, str(rec["arm"]))
         if key in records_map:
             raise ValueError(f"resume_duplicate_task_arm:line={line_no}:{key[0]}:{key[1]}")
         graded = evaluator.evaluate_trajectory(rec)
