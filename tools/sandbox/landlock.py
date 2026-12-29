@@ -308,8 +308,11 @@ def _access_for_mode(st_mode: int, *, writable: bool, handled_fs: int) -> int:
 
 def _open_policy_path_nofollow(raw_path: str, base_flags: int) -> tuple[int, os.stat_result]:
     """逐層以 O_PATH | O_CLOEXEC | O_NOFOLLOW 開啟使用者策略路徑並以 fstat 驗證，封堵中繼或末端目錄在驗證後被掉包成 symlink 之 TOCTOU。"""
+    raw_segments = raw_path.split("/")
+    if any(seg in {".", ".."} for seg in raw_segments):
+        raise ValueError(f"Traversal segment '.' or '..' is forbidden in Landlock policy path: {raw_path}")
     flags = base_flags | getattr(os, "O_NOFOLLOW", 0)
-    parts = [seg for seg in raw_path.split("/") if seg]
+    parts = [seg for seg in raw_segments if seg]
     cur_fd = os.open("/", flags)
     try:
         cur_st = os.fstat(cur_fd)
@@ -317,8 +320,10 @@ def _open_policy_path_nofollow(raw_path: str, base_flags: int) -> tuple[int, os.
             raise OSError(errno.ELOOP, f"Symlink root is not allowed for Landlock policy path: {raw_path}")
         for seg in parts:
             next_fd = os.open(seg, flags, dir_fd=cur_fd)
-            os.close(cur_fd)
+            # 先將 cur_fd 切換為 next_fd 再關閉舊 fd，確保即使 os.close 拋出例外也不會洩漏新開啟的 next_fd。
+            old_fd = cur_fd
             cur_fd = next_fd
+            os.close(old_fd)
             cur_st = os.fstat(cur_fd)
             # Linux O_PATH | O_NOFOLLOW 遇到末端 symlink 時會回傳 S_IFLNK fd 而非拋出 ELOOP，必須以 fstat 顯式拒絕。
             if stat.S_ISLNK(cur_st.st_mode):

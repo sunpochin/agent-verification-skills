@@ -55,6 +55,10 @@ FORBIDDEN_READ_ONLY_ROOTS = frozenset(
     }
 )
 
+_FORBIDDEN_WORKSPACE_ROOTS_CF = frozenset(p.casefold() for p in FORBIDDEN_WORKSPACE_ROOTS)
+_FORBIDDEN_READ_ONLY_ROOTS_CF = frozenset(p.casefold() for p in FORBIDDEN_READ_ONLY_ROOTS)
+_SHARED_TMP_ROOTS_CF = frozenset({"/tmp", "/private/tmp"})
+
 # 預設必須阻擋讀取與寫入的敏感目錄與檔案（相對於家目錄或工作區）。
 DEFAULT_HOME_SECRET_SUBPATHS: tuple[str, ...] = (
     ".ssh",
@@ -114,6 +118,7 @@ SYSTEM_CA_BUNDLE_EXACT_PATHS: frozenset[str] = frozenset(
         "/etc/pki/tls/certs/ca-bundle.crt",
     }
 )
+_SYSTEM_CA_BUNDLE_EXACT_PATHS_CF = frozenset(p.casefold() for p in SYSTEM_CA_BUNDLE_EXACT_PATHS)
 
 # 任何層級一旦落入這些敏感目錄（含 .env* 目錄），內部即使命名為 cacert.pem 或 .env.example 也必須拒絕，
 # 防止攻擊者將私鑰偽裝成公開範本檔繞過例外規則。必須維持純 POSIX ERE 語法以供 Seatbelt 共用。
@@ -244,7 +249,7 @@ class SandboxPolicy:
         return tuple(ordered)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "schema_version": self.schema_version,
             "workspace": self.workspace,
             "home_dir": self.home_dir,
@@ -254,11 +259,14 @@ class SandboxPolicy:
             "denied_secret_paths": list(self.denied_secret_paths),
             "network_mode": self.network_mode,
             "allowed_domains": list(self.allowed_domains),
-            "proxy_port": self.proxy_port,
             "proxy_socket": self.proxy_socket,
             "allow_subprocess_exec": self.allow_subprocess_exec,
             "block_secret_env_vars": self.block_secret_env_vars,
         }
+        # 僅在未設 proxy_socket 或呼叫者顯式指定 proxy_port 時輸出 proxy_port，確保 load_policy(p.to_dict()) 往返不會把純 Unix socket 模式誤開 localhost:3128。
+        if self.proxy_socket is None or self.proxy_port_explicit:
+            payload["proxy_port"] = self.proxy_port
+        return payload
 
 
 def find_unsafe_text_issues(value: str, *, allow_multiline_whitespace: bool = False) -> list[str]:
@@ -288,7 +296,7 @@ def _has_disallowed_symlink_component(normalized_path: str) -> bool:
             # 無法安全判斷時採取 fail-closed。
             return True
         if is_link:
-            if sys.platform == "darwin" and current.as_posix() in DARWIN_SYSTEM_COMPAT_SYMLINKS:
+            if sys.platform == "darwin" and current.as_posix().casefold() in {p.casefold() for p in DARWIN_SYSTEM_COMPAT_SYMLINKS}:
                 continue
             return True
     return False
@@ -324,7 +332,7 @@ def validate_posix_path(
         return None, errors
 
     normalized = "/" if raw_value == "/" else raw_value.rstrip("/")
-    if forbid_system_roots and normalized in FORBIDDEN_WORKSPACE_ROOTS:
+    if forbid_system_roots and normalized.casefold() in _FORBIDDEN_WORKSPACE_ROOTS_CF:
         return None, [f"{field_name}: forbidden-root-path"]
 
     if check_symlinks and _has_disallowed_symlink_component(normalized):
@@ -334,10 +342,13 @@ def validate_posix_path(
 
 
 def _is_path_within_or_equal(path: str, parent: str) -> bool:
-    if path == parent:
+    # Darwin APFS 預設不分大小寫，包含關係一律以 casefold 比對，防止 /PRIVATE/ETC 或大寫 $HOME 繞過。
+    p_cf = path.casefold()
+    par_cf = parent.casefold()
+    if p_cf == par_cf:
         return True
-    prefix = "/" if parent == "/" else parent.rstrip("/") + "/"
-    return path.startswith(prefix)
+    prefix = "/" if par_cf == "/" else par_cf.rstrip("/") + "/"
+    return p_cf.startswith(prefix)
 
 
 def _is_in_secret_directory(path: str) -> bool:
@@ -352,8 +363,8 @@ def _is_benign_dotenv_or_ca_path(path: str) -> bool:
     basename = path.rsplit("/", 1)[-1]
     if BENIGN_DOTENV_BASENAME_RE.fullmatch(basename):
         return True
-    lower = path.lower()
-    if path in SYSTEM_CA_BUNDLE_EXACT_PATHS or lower.endswith("/cacert.pem"):
+    p_cf = path.casefold()
+    if p_cf in _SYSTEM_CA_BUNDLE_EXACT_PATHS_CF or p_cf.endswith("/cacert.pem"):
         return True
     return False
 
@@ -587,14 +598,14 @@ def validate_policy_dict(
         proxy_port_explicit=proxy_port_explicit,
     )
 
-    # 拒絕將敏感憑證目錄、宿主機特權 socket 或整層 $HOME 掛載成工作區或附加掛載路徑。
-    if candidate.workspace in {"/tmp", "/private/tmp"}:
+    # 拒絕將敏感憑證目錄、宿主機特權 socket 或整層 $HOME 掛載成工作區或附加掛載路徑（不分大小寫）。
+    if candidate.workspace.casefold() in _SHARED_TMP_ROOTS_CF:
         errors.append("workspace: must be a dedicated subdirectory, not shared /tmp")
 
     # 系統與家目錄預設敏感路徑採雙向檢查（不可位於其內，也不可包住它們）；
     # 使用者自訂 denied_secret_paths 允許落在 workspace 內部以便由 Seatbelt/bwrap 挖洞遮罩，因此僅做正向檢查。
     home_targets: list[str] = list(_host_home_dirs())
-    if candidate.home_dir is not None and candidate.home_dir not in home_targets:
+    if candidate.home_dir is not None and all(h.casefold() != candidate.home_dir.casefold() for h in home_targets):
         home_targets.append(candidate.home_dir)
 
     system_and_home_secrets: list[str] = list(DEFAULT_SYSTEM_SECRET_PATHS)
@@ -623,7 +634,7 @@ def validate_policy_dict(
         errors.append("temp_dir: overlaps protected secret path")
 
     for idx, p in enumerate(candidate.read_only_paths):
-        if p in FORBIDDEN_READ_ONLY_ROOTS or _is_home_or_ancestor(p):
+        if p.casefold() in _FORBIDDEN_READ_ONLY_ROOTS_CF or _is_home_or_ancestor(p):
             errors.append(f"read_only_paths[{idx}]: forbidden broad root or home_dir")
         elif _path_overlaps_secret(p, system_and_home_secrets, bidirectional=True) or _path_overlaps_secret(
             p, candidate.denied_secret_paths, bidirectional=False
@@ -631,7 +642,7 @@ def validate_policy_dict(
             errors.append(f"read_only_paths[{idx}]: overlaps protected secret path")
 
     for idx, p in enumerate(candidate.writable_paths):
-        if p in {"/tmp", "/private/tmp"}:
+        if p.casefold() in _SHARED_TMP_ROOTS_CF:
             errors.append(f"writable_paths[{idx}]: must be a dedicated subdirectory, not shared /tmp")
         elif _is_home_or_ancestor(p):
             errors.append(f"writable_paths[{idx}]: must not equal or contain home_dir")

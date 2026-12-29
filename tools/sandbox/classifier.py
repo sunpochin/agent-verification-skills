@@ -394,14 +394,56 @@ def _split_shell_segments(command: str) -> list[tuple[str, str]]:
     return segments
 
 
+_SUDO_SHORT_VALUE_CHARS = frozenset({"u", "g", "h", "p", "r", "t", "U", "C", "D", "T"})
+_SUDO_LONG_VALUE_FLAGS = frozenset(
+    {
+        "--user",
+        "--group",
+        "--host",
+        "--other-user",
+        "--prompt",
+        "--role",
+        "--type",
+        "--chroot",
+        "--close-from",
+        "--chdir",
+        "--command-timeout",
+    }
+)
+_XARGS_SHORT_VALUE_CHARS = frozenset({"I", "n", "L", "P", "d", "s", "E", "a", "R", "S", "J"})
+_XARGS_LONG_VALUE_FLAGS = frozenset(
+    {
+        "--max-args",
+        "--max-procs",
+        "--max-chars",
+        "--max-lines",
+        "--delimiter",
+        "--arg-file",
+    }
+)
+
+
+def _short_cluster_consumes_next(tok: str, value_chars: frozenset[str]) -> bool:
+    """檢查短旗標叢集（如 sudo -nu root、xargs -0n 1）是否在末尾帶有需要吃掉下一個 token 的選項字元。"""
+    j = 1
+    while j < len(tok):
+        if tok[j] in value_chars:
+            return j + 1 == len(tok)
+        j += 1
+    return False
+
+
 def _extract_command_substitutions(segment: str) -> list[tuple[str, bool]]:
-    """單趟 O(n) 線性掃描擷取 $(...) 與 `...` 命令替換並增量追蹤是否處於執行檔位置（含雙引號包裹之 "$(echo rm)" 與 "`echo rm`"）。"""
+    """單趟 O(n) 線性掃描擷取 $(...) 與 `...` 命令替換並增量追蹤是否處於執行檔位置（穿透 sudo/env/nice/timeout 等包裝旗標與參數值）。"""
     results: list[tuple[str, bool]] = []
     in_single = False
     in_double = False
     escape = False
     # 增量追蹤目前是否仍處於執行檔位置（免除對每一個 $(...) 重複切割整段前綴的 O(n^2) 開銷）。
     cmd_pos = True
+    active_wrapper: str | None = None
+    expect_flag_value = False
+    timeout_needs_duration = False
     word_active = False
     word_has_quotes = False
     word_has_substitution = False
@@ -418,7 +460,8 @@ def _extract_command_substitutions(segment: str) -> list[tuple[str, bool]]:
         return bool(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", var_name))
 
     def _finish_word() -> None:
-        nonlocal cmd_pos, word_active, word_has_quotes, word_has_substitution
+        nonlocal cmd_pos, active_wrapper, expect_flag_value, timeout_needs_duration
+        nonlocal word_active, word_has_quotes, word_has_substitution
         if not word_active:
             word_has_quotes = False
             word_has_substitution = False
@@ -434,20 +477,76 @@ def _extract_command_substitutions(segment: str) -> list[tuple[str, bool]]:
         word_has_substitution = False
         if not cmd_pos:
             return
+        if expect_flag_value:
+            expect_flag_value = False
+            return
+
+        if active_wrapper is not None:
+            if not had_quotes and not had_sub and tok == "--":
+                if not (active_wrapper == "timeout" and timeout_needs_duration):
+                    active_wrapper = None
+                return
+            if active_wrapper == "env" and is_var_assign:
+                return
+            if not had_quotes and not had_sub and tok.startswith("-") and tok != "-":
+                is_short = not tok.startswith("--")
+                if active_wrapper == "sudo":
+                    if tok in _SUDO_LONG_VALUE_FLAGS or (is_short and _short_cluster_consumes_next(tok, _SUDO_SHORT_VALUE_CHARS)):
+                        expect_flag_value = True
+                elif active_wrapper == "env":
+                    if tok in {"-u", "--unset", "-C", "--chdir", "-S", "--split-string"} or (
+                        is_short and _short_cluster_consumes_next(tok, frozenset({"u", "C", "S"}))
+                    ):
+                        expect_flag_value = True
+                elif active_wrapper == "nice":
+                    if tok in {"-n", "--adjustment"} or (is_short and _short_cluster_consumes_next(tok, frozenset({"n"}))):
+                        expect_flag_value = True
+                elif active_wrapper == "timeout":
+                    if tok in {"-k", "-s", "--kill-after", "--signal"} or (
+                        is_short and _short_cluster_consumes_next(tok, frozenset({"k", "s"}))
+                    ):
+                        expect_flag_value = True
+                elif active_wrapper == "exec":
+                    if tok == "-a" or (is_short and _short_cluster_consumes_next(tok, frozenset({"a"}))):
+                        expect_flag_value = True
+                elif active_wrapper == "stdbuf":
+                    if tok in {"-i", "-o", "-e", "--input", "--output", "--error"} or (
+                        is_short and _short_cluster_consumes_next(tok, frozenset({"i", "o", "e"}))
+                    ):
+                        expect_flag_value = True
+                return
+            if (
+                active_wrapper == "timeout"
+                and timeout_needs_duration
+                and not had_quotes
+                and not had_sub
+                and re.fullmatch(r"\d+(?:\.\d+)?[smhd]?", tok)
+            ):
+                timeout_needs_duration = False
+                active_wrapper = None
+                return
+            active_wrapper = None
+            timeout_needs_duration = False
+
         if is_var_assign:
             # 形如 FOO=1 或 VERSION="$(cat pkg)" 的前導賦值完成後，後續詞元仍可能為執行檔位置。
             return
         if had_quotes or had_sub:
             cmd_pos = False
             return
-        low = tok.lower()
-        if low in SHELL_COMPOUND_PREFIXES or low in TRANSPARENT_WRAPPERS or low in {"env"}:
+        raw_low = tok.lower()
+        if raw_low in SHELL_COMPOUND_PREFIXES:
+            return
+        base_low = _basename(tok)
+        if base_low in TRANSPARENT_WRAPPERS or base_low in {"env", "timeout"}:
+            active_wrapper = base_low
+            timeout_needs_duration = base_low == "timeout"
             return
         cmd_pos = False
 
     def _current_sub_in_cmd_pos() -> bool:
-        # 即使位於雙引號內（如 "$(echo rm)" -rf / 或 "`echo rm`" -rf /），只要尚未離開命令詞元且非 VAR= 賦值，皆屬執行檔位置。
-        if not cmd_pos:
+        # 即使位於雙引號內或緊隨 sudo -u root / env -i 等包裝器後，只要處於實際命令詞元且非旗標引數／VAR= 賦值，皆屬執行檔位置。
+        if not cmd_pos or expect_flag_value:
             return False
         if _is_unquoted_var_assignment_prefix():
             return False
@@ -693,7 +792,14 @@ def _unwrap_prefixes(tokens: list[str]) -> list[str]:
         if cmd == "timeout":
             idx = 1
             while idx < len(cur) and cur[idx].startswith("-"):
-                if cur[idx] in {"-k", "-s", "--kill-after", "--signal"} and idx + 1 < len(cur):
+                tok = cur[idx]
+                if tok == "--":
+                    idx += 1
+                    break
+                if (
+                    tok in {"-k", "-s", "--kill-after", "--signal"}
+                    or (not tok.startswith("--") and _short_cluster_consumes_next(tok, frozenset({"k", "s"})))
+                ) and idx + 1 < len(cur):
                     idx += 2
                 else:
                     idx += 1
@@ -712,35 +818,33 @@ def _unwrap_prefixes(tokens: list[str]) -> list[str]:
                 if tok == "--":
                     idx += 1
                     break
-                # sudo -n (--non-interactive) 是布林旗標，不可像 nice -n 一樣吃掉後面的指令名稱；
-                # 須同時涵蓋 sudo 短旗標與 GNU 長旗標（--user / --group / --host 等，含 '=' 形式由 else 單詞跳過）。
-                if cmd == "sudo" and tok in {
-                    "-u",
-                    "-g",
-                    "-h",
-                    "-p",
-                    "-r",
-                    "-t",
-                    "-U",
-                    "-C",
-                    "-D",
-                    "-T",
-                    "--user",
-                    "--group",
-                    "--host",
-                    "--other-user",
-                    "--prompt",
-                    "--role",
-                    "--type",
-                    "--chroot",
-                    "--close-from",
-                    "--chdir",
-                    "--command-timeout",
-                } and idx + 1 < len(cur):
+                is_short = not tok.startswith("--") and len(tok) > 1
+                # 涵蓋 sudo 合併短旗標（如 -nu root、-Eu root）、短旗標與 GNU 長旗標。
+                if (
+                    cmd == "sudo"
+                    and (
+                        tok in _SUDO_LONG_VALUE_FLAGS
+                        or (is_short and _short_cluster_consumes_next(tok, _SUDO_SHORT_VALUE_CHARS))
+                    )
+                    and idx + 1 < len(cur)
+                ):
                     idx += 2
-                elif cmd == "nice" and tok == "-n" and idx + 1 < len(cur):
+                elif (
+                    cmd == "nice"
+                    and (tok in {"-n", "--adjustment"} or (is_short and _short_cluster_consumes_next(tok, frozenset({"n"}))))
+                    and idx + 1 < len(cur)
+                ):
                     idx += 2
-                elif cmd == "exec" and tok == "-a" and idx + 1 < len(cur):
+                elif cmd == "exec" and (tok == "-a" or (is_short and _short_cluster_consumes_next(tok, frozenset({"a"})))) and idx + 1 < len(cur):
+                    idx += 2
+                elif (
+                    cmd == "stdbuf"
+                    and (
+                        tok in {"-i", "-o", "-e", "--input", "--output", "--error"}
+                        or (is_short and _short_cluster_consumes_next(tok, frozenset({"i", "o", "e"})))
+                    )
+                    and idx + 1 < len(cur)
+                ):
                     idx += 2
                 else:
                     idx += 1
@@ -1311,24 +1415,8 @@ def _check_segment_tokens(
                 ),
             )
 
-    # 4. xargs 間接包裝檢查（涵蓋短旗標與 GNU 長旗標及 '=' 形式）。
+    # 4. xargs 間接包裝檢查（涵蓋合併短旗標如 -0n 1 / -0I {} / -rn1、GNU 長旗標及 '=' 形式）。
     if cmd == "xargs":
-        _XARGS_VALUE_FLAGS = {
-            "-I",
-            "-n",
-            "-L",
-            "-P",
-            "-d",
-            "-s",
-            "-E",
-            "-a",
-            "--max-args",
-            "--max-procs",
-            "--max-chars",
-            "--max-lines",
-            "--delimiter",
-            "--arg-file",
-        }
         idx = 0
         optional_value_branch: list[str] | None = None
         while idx < len(args):
@@ -1336,7 +1424,10 @@ def _check_segment_tokens(
             if a == "--":
                 idx += 1
                 break
-            if a in _XARGS_VALUE_FLAGS and idx + 1 < len(args):
+            if (
+                a in _XARGS_LONG_VALUE_FLAGS
+                or (a.startswith("-") and not a.startswith("--") and len(a) > 1 and _short_cluster_consumes_next(a, _XARGS_SHORT_VALUE_CHARS))
+            ) and idx + 1 < len(args):
                 idx += 2
                 continue
             if a in {"--replace", "--eof"}:

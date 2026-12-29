@@ -331,12 +331,14 @@ class ProfileGeneratorTests(unittest.TestCase):
         self.assertIn("(deny file-write-unlink", profile)
         self.assertIn('(literal "/Users/example/repo/config")', profile)
 
-        # CA 根憑證束與 .env.example 唯讀例外須出現在敏感路徑 deny 之後。
+        # CA 根憑證束與授權根目錄內的 .env.example 唯讀例外須出現在敏感路徑 deny 之後，且公開例外區段本身不得含未定錨的全域 ^.*/\. 萬用規則。
         deny_sec_pos = profile.index("(deny file-read* file-write*")
         ca_exc_pos = profile.index('/etc/ssl/cert.pem')
+        post_exc_deny_pos = profile.index(";; Explicit secret directory and secret path denials", ca_exc_pos)
         self.assertGreater(ca_exc_pos, deny_sec_pos)
         self.assertIn("cacert\\.pem", profile[deny_sec_pos:])
-        self.assertIn("\\.env\\.(example|sample|template)$", profile[deny_sec_pos:])
+        self.assertIn("\\.[eE][nN][vV]\\.([eE][xX][aA][mM][pP][lL][eE]|", profile[deny_sec_pos:])
+        self.assertNotIn('^.*/\\.', profile[ca_exc_pos:post_exc_deny_pos])
 
         # bwrap 中嵌套在 workspace 內的 read_only_paths 必須排在 --bind workspace 之後才不會被覆蓋成可寫。
         argv = generate_bwrap_argv(policy)
@@ -1028,8 +1030,8 @@ class CodeRabbitSandboxHardeningTests(unittest.TestCase):
         self.assertIn("(deny file-write-unlink", profile)
         self.assertIn('(literal "/tmp/ws/config")', profile)
 
-        # 顯式 vault 拒絕必須出現在 .env.example 公開例外之後（Seatbelt last-match wins）
-        allow_example_pos = profile.index(r'#"^.*/\.env\.(example|sample|template)$"')
+        # 顯式 vault 拒絕必須出現在已錨定至授權根的 .env.example 公開例外之後（Seatbelt last-match wins）
+        allow_example_pos = profile.rindex("([eE][xX][aA][mM][pP][lL][eE]|")
         vault_deny_pos = profile.index('(subpath "/tmp/ws/vault")')
         self.assertGreater(vault_deny_pos, allow_example_pos)
 
@@ -1820,6 +1822,185 @@ class CrossVendorP1HardeningTests(unittest.TestCase):
             with self.subTest(ok_cmd=ok_cmd):
                 res = classify_command(ok_cmd)
                 self.assertTrue(res.allowed, f"Unexpected false positive for {ok_cmd!r}: {res.to_dict()}")
+
+    def test_round2_case_insensitive_roots_scoped_exceptions_roundtrip_and_wrapper_cmdsub(self):
+        from tools.sandbox import landlock
+
+        # 1. 不分大小寫拒絕系統根目錄、共享 /TMP、大寫 $HOME 與大寫 /PRIVATE/ETC
+        for bad_cfg in (
+            {"workspace": "/PRIVATE/ETC"},
+            {"workspace": "/SYSTEM"},
+            {"workspace": "/USERS"},
+            {"workspace": "/TMP"},
+            {"workspace": "/PRIVATE/TMP"},
+            {"workspace": "/Users/example/ws", "read_only_paths": ["/PRIVATE/ETC"]},
+            {"workspace": "/Users/example/ws", "writable_paths": ["/PRIVATE/TMP"]},
+            {"workspace": "/USERS/EXAMPLE", "home_dir": "/Users/example"},
+            {"workspace": "/Users/example/ws", "denied_secret_paths": ["/Users/example/ws/Vault"], "read_only_paths": ["/Users/example/ws/vault/a.txt"]},
+        ):
+            with self.subTest(bad_cfg=bad_cfg):
+                pol, errs = validate_policy_dict(bad_cfg, check_symlinks=False)
+                self.assertIsNone(pol, f"Expected rejection for {bad_cfg}")
+                self.assertTrue(errs)
+
+        # 2. workspace 與 read_only_paths 大小寫不同時，Seatbelt 仍須產生 nested_ro_paths 寫入封鎖與上層目錄防更名
+        mixed_case_ro_pol = load_policy(
+            {
+                "workspace": "/TMP/WS",
+                "read_only_paths": ["/private/tmp/ws/config/locked"],
+            },
+            check_symlinks=False,
+        )
+        sb_mixed = generate_seatbelt_profile(mixed_case_ro_pol)
+        self.assertIn("(deny file-write*", sb_mixed)
+        self.assertIn('(subpath "/private/tmp/ws/config/locked")', sb_mixed)
+        self.assertIn("(deny file-write-unlink", sb_mixed)
+        self.assertIn('(literal "/tmp/ws/config")', sb_mixed)
+
+        # 3. Seatbelt .env.example 與 certifi/cacert.pem 例外必須錨定於授權根，不得出現全域 ^.*/
+        self.assertNotIn(r'#"^.*/site-packages/certifi/cacert\.pem$"', sb_mixed)
+        self.assertNotIn(r'#"^.*/\.env\.(example|sample|template)$"', sb_mixed)
+
+        # bwrap 自動掃描時若 .env.example 是「目錄」而非一般檔案，必須以 --tmpfs 遮罩而非豁免
+        with tempfile.TemporaryDirectory() as td:
+            ws_dir = Path(td).resolve() / "ws"
+            ws_dir.mkdir()
+            (ws_dir / ".env.example").mkdir()
+            (ws_dir / ".env.example" / "hidden_key").write_text("SECRET", encoding="utf-8")
+            pol_dir_ex = load_policy({"workspace": ws_dir.as_posix()}, check_symlinks=True)
+            argv_dir_ex = generate_bwrap_argv(pol_dir_ex, discover_workspace_secrets=True)
+            ex_idx = argv_dir_ex.index((ws_dir / ".env.example").as_posix())
+            self.assertEqual(argv_dir_ex[ex_idx - 1], "--tmpfs")
+
+        # 4. SandboxPolicy.to_dict() -> load_policy() 往返必須保留純 Unix proxy_socket 模式（不誤開 localhost:3128）
+        unix_pol = load_policy(
+            {
+                "workspace": "/Users/example/ws",
+                "network_mode": "proxy_only",
+                "proxy_socket": "/tmp/egress.sock",
+            },
+            check_symlinks=False,
+        )
+        self.assertNotIn("proxy_port", unix_pol.to_dict())
+        roundtripped = load_policy(unix_pol.to_dict(), check_symlinks=False)
+        self.assertFalse(roundtripped.proxy_port_explicit)
+        self.assertNotIn("localhost:3128", generate_seatbelt_profile(roundtripped))
+
+        # 5. Landlock _open_policy_path_nofollow 必須拒絕 '.' 與 '..' 片段
+        for bad_seg_path in ("/home/example/./ws", "/home/example/../ws"):
+            with self.assertRaises(ValueError):
+                landlock._open_policy_path_nofollow(bad_seg_path, 0)
+
+        # 6. classifier.py 合併短旗標（sudo -nu / -Eu、xargs -0n 1 / -0I {} / -rn1）與包裝器後的命令位置替換
+        for blocked_cmd, expected_rule in (
+            ("sudo -nu root rm -rf /", "SANDBOX-FS-RM-DESTRUCTIVE"),
+            ("sudo -Eu root find . -delete", "SANDBOX-FS-FIND-DELETE"),
+            ("xargs -0n 1 rm -rf", "SANDBOX-BYPASS-XARGS"),
+            ("xargs -0I {} rm -rf {}", "SANDBOX-BYPASS-XARGS"),
+            ("xargs -rn1 rm -rf", "SANDBOX-BYPASS-XARGS"),
+            ('sudo -u root "$(echo rm)" -rf /', "SANDBOX-BYPASS-CMD-SUBSTITUTION"),
+            ('sudo -nu root "$(echo rm)" -rf /', "SANDBOX-BYPASS-CMD-SUBSTITUTION"),
+            ('env -i "$(echo rm)" -rf /', "SANDBOX-BYPASS-CMD-SUBSTITUTION"),
+            ('nice -n 10 timeout 5 "$(echo rm)" -rf /', "SANDBOX-BYPASS-CMD-SUBSTITUTION"),
+        ):
+            with self.subTest(blocked_cmd=blocked_cmd):
+                res = classify_command(blocked_cmd)
+                self.assertFalse(res.allowed, f"Expected block for {blocked_cmd!r}: {res.to_dict()}")
+                self.assertIn(expected_rule, {f.rule_id for f in res.findings})
+
+        # 包裝器後的正常命令搭配引數位置命令替換仍不得誤報
+        self.assertTrue(classify_command('sudo -u root git commit -m "$(cat msg.txt)"').allowed)
+
+    @unittest.skipUnless(
+        sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").exists(),
+        "Live Darwin Seatbelt mixed-case nested_ro & scoped .env.example probes require macOS",
+    )
+    def test_round2_live_darwin_seatbelt_mixed_case_nested_ro_and_outside_dotenv_example_blocked(self):
+        py_bin = Path(sys.executable).resolve().as_posix()
+        with tempfile.TemporaryDirectory(prefix="avs25-r2-", dir="/tmp") as td:
+            root = (Path("/tmp") / Path(td).name)
+            ws = root / "ws"
+            (ws / "config" / "locked").mkdir(parents=True)
+            locked_file = ws / "config" / "locked" / "p.txt"
+            locked_file.write_text("INTACT\n", encoding="utf-8")
+            (ws / ".env.example").write_text("INSIDE_WS_OK=1\n", encoding="utf-8")
+
+            outside_repo = root / "outside_repo"
+            (outside_repo / "site-packages" / "certifi").mkdir(parents=True)
+            outside_env_ex = outside_repo / ".env.example"
+            outside_env_ex.write_text("OUTSIDE_SHOULD_BLOCK=1\n", encoding="utf-8")
+            outside_cert = outside_repo / "site-packages" / "certifi" / "cacert.pem"
+            outside_cert.write_text("OUTSIDE_CA_SHOULD_BLOCK=1\n", encoding="utf-8")
+
+            scratch = root / "scratch"
+            scratch.mkdir()
+
+            # 刻意將 workspace 最後一段改為大寫 WS，而 read_only_paths 為小寫 ws/config/locked
+            ws_upper = (root / "WS").as_posix()
+            pol = load_policy(
+                {
+                    "workspace": ws_upper,
+                    "temp_dir": scratch.as_posix(),
+                    "read_only_paths": [(ws / "config" / "locked").as_posix()],
+                    "network_mode": "deny",
+                },
+                check_symlinks=True,
+            )
+            # 經 to_dict() -> load_policy() 往返後產生 Seatbelt profile
+            sb_path = root / "r2.sb"
+            sb_path.write_text(generate_seatbelt_profile(load_policy(pol.to_dict(), check_symlinks=True)), encoding="utf-8")
+
+            # 1. 大寫 WS 對小寫 ws/config/locked 的覆寫與 mv 上層目錄皆必須被核心阻擋
+            r_write_ro = subprocess.run(
+                [
+                    "/usr/bin/sandbox-exec",
+                    "-f",
+                    sb_path.as_posix(),
+                    py_bin,
+                    "-c",
+                    f"open({locked_file.as_posix()!r}, 'w').write('PWNED')",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertNotEqual(r_write_ro.returncode, 0)
+            self.assertEqual(locked_file.read_text(encoding="utf-8").strip(), "INTACT")
+
+            r_mv_parent = subprocess.run(
+                [
+                    "/usr/bin/sandbox-exec",
+                    "-f",
+                    sb_path.as_posix(),
+                    "/bin/mv",
+                    (ws / "config").as_posix(),
+                    (ws / "config_moved").as_posix(),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertNotEqual(r_mv_parent.returncode, 0)
+
+            # 2. 工作區外 outside_repo/.env.example 與 outside_repo/.../certifi/cacert.pem 讀取必須被核心阻擋，而工作區內 .env.example 仍可讀
+            for outside_target in (outside_env_ex, outside_cert):
+                r_out_read = subprocess.run(
+                    ["/usr/bin/sandbox-exec", "-f", sb_path.as_posix(), "/bin/cat", outside_target.as_posix()],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertNotEqual(r_out_read.returncode, 0)
+                self.assertEqual(r_out_read.stdout, "")
+
+            r_in_read = subprocess.run(
+                ["/usr/bin/sandbox-exec", "-f", sb_path.as_posix(), "/bin/cat", (ws / ".env.example").as_posix()],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(r_in_read.returncode, 0, r_in_read.stderr)
+            self.assertIn("INSIDE_WS_OK=1", r_in_read.stdout)
 
 
 if __name__ == "__main__":

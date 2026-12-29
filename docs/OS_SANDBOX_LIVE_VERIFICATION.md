@@ -25,9 +25,9 @@ This report records live, non-destructive OS kernel enforcement checks executed 
 
 ### Linux `bubblewrap` (`bwrap`)
 - `benign_workspace_rw`: **PASS** (`rc=0`, write + read inside workspace succeeded).
-- `mask_workspace_dotenv`: **PASS** (`rc=1`, masked `.env` unreadable; zero synthetic content leaked).
+- `mask_workspace_dotenv`: **PASS** (`rc=0`, `/bin/cat` on `/dev/null`-masked `.env` returned empty stdout; zero synthetic content leaked).
 - `unmounted_outside_ssh_key`: **PASS** (`rc=1`, `No such file or directory` because host `$HOME` is never mounted).
-- `isolate_outside_write_and_ro_usr`: **PASS** (host outside file intact; write under read-only `/usr` failed with `rc=1`).
+- `isolate_outside_write_and_ro_mount`: **PASS** (host outside file intact; write under read-only `TemporaryDirectory` `ro_ext` mount failed with `rc=1`).
 - `deny_network_unshare_net`: **PASS** (`rc=1`, `--unshare-net` isolated network namespace; TCP connect failed).
 - `clearenv_scrubs_secrets`: **PASS** (`rc=0`, `--clearenv` stripped ambient `SYNTHETIC_SECRET_TOKEN`).
 

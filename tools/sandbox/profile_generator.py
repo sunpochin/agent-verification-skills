@@ -124,14 +124,15 @@ def escape_seatbelt_path_as_regex(path: str) -> str:
 
 
 def _darwin_path_aliases(path: str) -> tuple[str, ...]:
-    """回傳 macOS 系統根相容符號連結（/tmp、/var、/etc 與 /private/*）的雙向正規路徑，避免 Seatbelt 規則因核心解析 realpath 而漏配。"""
+    """回傳 macOS 系統根相容符號連結（/tmp、/var、/etc 與 /private/*，不分大小寫）的雙向正規路徑，避免 Seatbelt 規則因核心解析 realpath 而漏配。"""
     aliases: list[str] = [path]
+    p_cf = path.casefold()
     for short_root, priv_root in (("/tmp", "/private/tmp"), ("/var", "/private/var"), ("/etc", "/private/etc")):
-        if path == short_root or path.startswith(short_root + "/"):
+        if p_cf == short_root or p_cf.startswith(short_root + "/"):
             mapped = priv_root + path[len(short_root) :]
             if mapped not in aliases:
                 aliases.append(mapped)
-        elif path == priv_root or path.startswith(priv_root + "/"):
+        elif p_cf == priv_root or p_cf.startswith(priv_root + "/"):
             mapped = short_root + path[len(priv_root) :]
             if mapped not in aliases:
                 aliases.append(mapped)
@@ -139,11 +140,12 @@ def _darwin_path_aliases(path: str) -> tuple[str, ...]:
 
 
 def _canonical_darwin_path(path: str) -> str:
-    """正規化 Darwin /private/tmp、/private/var、/private/etc 別名，確保巢狀包含檢查不因別名拼法漏判。"""
+    """不分大小寫正規化 Darwin /private/tmp、/private/var、/private/etc 別名，確保巢狀包含檢查不因別名或大小寫拼法漏判。"""
+    p_cf = path.casefold()
     for short_root, priv_root in (("/tmp", "/private/tmp"), ("/var", "/private/var"), ("/etc", "/private/etc")):
-        if path == priv_root:
+        if p_cf == priv_root:
             return short_root
-        if path.startswith(priv_root + "/"):
+        if p_cf.startswith(priv_root + "/"):
             return short_root + path[len(priv_root) :]
     return path
 
@@ -154,19 +156,21 @@ def _protected_ancestors_within(
     *,
     canonicalize_darwin: bool = False,
 ) -> list[str]:
-    """回傳位於可寫根目錄與受保護子路徑之間的所有中繼祖先目錄，避免透過 mv 上層目錄繞過精確路徑拒絕規則。"""
+    """回傳位於可寫根目錄與受保護子路徑之間的所有中繼祖先目錄（同時覆蓋大小寫相異之根前綴），避免透過 mv 上層目錄繞過精確路徑拒絕規則。"""
     prot = _canonical_darwin_path(protected_path) if canonicalize_darwin else protected_path
     wroot = _canonical_darwin_path(writable_root) if canonicalize_darwin else writable_root
-    if prot == wroot or not _path_is_inside(prot, wroot):
+    if prot.casefold() == wroot.casefold() or not _path_is_inside(prot, wroot):
         return []
     root_norm = wroot.rstrip("/")
     rel = prot[len(root_norm) + 1 :]
     parts = [seg for seg in rel.split("/") if seg]
     ancestors: list[str] = []
-    current = root_norm
-    for seg in parts[:-1]:
-        current = f"{current}/{seg}"
-        ancestors.append(current)
+    for base_prefix in (root_norm, prot[: len(root_norm)]):
+        current = base_prefix
+        for seg in parts[:-1]:
+            current = f"{current}/{seg}"
+            if current not in ancestors:
+                ancestors.append(current)
     return ancestors
 
 
@@ -272,7 +276,7 @@ def _revalidate_seatbelt_policy(policy: SandboxPolicy) -> None:
         raise ValueError("proxy_port_explicit must be a boolean")
 
     ws, ws_errs = validate_posix_path(policy.workspace, "workspace", forbid_system_roots=True, check_symlinks=False)
-    if ws_errs or ws is None or ws in {"/tmp", "/private/tmp"}:
+    if ws_errs or ws is None or ws.casefold() in {"/tmp", "/private/tmp"}:
         raise ValueError("; ".join(ws_errs or ["workspace: invalid path"]))
 
     tmp, tmp_errs = validate_posix_path(policy.temp_dir, "temp_dir", forbid_system_roots=True, check_symlinks=False)
@@ -284,6 +288,7 @@ def _revalidate_seatbelt_policy(policy: SandboxPolicy) -> None:
         if home_errs:
             raise ValueError("; ".join(home_errs))
 
+    forbidden_ro_cf = {p.casefold() for p in FORBIDDEN_READ_ONLY_ROOTS}
     for field_name, seq, forbid_roots in (
         ("read_only_paths", policy.read_only_paths, False),
         ("writable_paths", policy.writable_paths, True),
@@ -297,9 +302,9 @@ def _revalidate_seatbelt_policy(policy: SandboxPolicy) -> None:
             )
             if item_errs or norm is None:
                 raise ValueError("; ".join(item_errs or [f"{field_name}[{idx}]: invalid path"]))
-            if field_name == "read_only_paths" and norm in FORBIDDEN_READ_ONLY_ROOTS:
+            if field_name == "read_only_paths" and norm.casefold() in forbidden_ro_cf:
                 raise ValueError(f"read_only_paths[{idx}]: forbidden broad root")
-            if field_name == "writable_paths" and norm in {"/tmp", "/private/tmp"}:
+            if field_name == "writable_paths" and norm.casefold() in {"/tmp", "/private/tmp"}:
                 raise ValueError(f"writable_paths[{idx}]: shared /tmp is forbidden")
 
     if not isinstance(policy.network_mode, str) or policy.network_mode not in ALLOWED_NETWORK_MODES:
@@ -449,11 +454,24 @@ def generate_seatbelt_profile(policy: SandboxPolicy) -> str:
         lines.append(f"    (regex {escape_seatbelt_regex_literal(ci_pattern)})")
     lines[-1] += ")"
 
-    # 唯讀放行系統／Python TLS 根憑證束與公開 .env.example/.sample/.template，避免 *.pem 與 .env.* 規則誤傷正常 HTTPS 與文件讀取。
+    # 唯讀放行系統／Python TLS 根憑證束與「已授權讀取根目錄內」的公開 .env.example/.sample/.template，
+    # 嚴格錨定至授權根目錄前綴（而非全域 ^.*/），避免開啟沙盒外任意資料夾的 .env.example 或 certifi/cacert.pem。
+    authorized_user_read_roots: list[str] = []
+    for rpath in (policy.workspace, policy.temp_dir, *policy.read_only_paths, *policy.writable_paths):
+        for alias in _darwin_path_aliases(rpath):
+            if not any(existing.casefold() == alias.casefold() for existing in authorized_user_read_roots):
+                authorized_user_read_roots.append(alias)
+
+    certifi_roots: list[str] = []
+    for rpath in (*SEATBELT_SYSTEM_READ_SUBPATHS, *authorized_user_read_roots):
+        for alias in _darwin_path_aliases(rpath):
+            if not any(existing.casefold() == alias.casefold() for existing in certifi_roots):
+                certifi_roots.append(alias)
+
     lines.extend(
         [
             "",
-            ";; Read-only exceptions for system/Python TLS root CA bundles and public dotenv template examples.",
+            ";; Read-only exceptions for system/Python TLS root CA bundles and scoped public dotenv template examples.",
             "(allow file-read*",
             '    (literal "/etc/ssl/cert.pem")',
             '    (literal "/private/etc/ssl/cert.pem")',
@@ -463,11 +481,17 @@ def generate_seatbelt_profile(policy: SandboxPolicy) -> str:
             r'    (regex #"^/opt/homebrew/.*cacert\.pem$")',
             r'    (regex #"^/Library/Frameworks/.*cacert\.pem$")',
             r'    (regex #"^/System/Library/.*\.pem$")',
-            r'    (regex #"^.*/site-packages/certifi/cacert\.pem$")',
-            r'    (regex #"^.*/\.env\.(example|sample|template)$")',
-            f'    (regex {escape_seatbelt_regex_literal(_posix_ere_case_insensitive(r"^.*/\.env\.(example|sample|template)$"))}))',
         ]
     )
+    certifi_tail = _posix_ere_case_insensitive(r"site-packages/certifi/cacert\.pem")
+    for croot in certifi_roots:
+        escaped_croot = _posix_ere_case_insensitive(re.escape(croot.rstrip("/")))
+        lines.append(f"    (regex {escape_seatbelt_regex_literal(f'^{escaped_croot}(/.*)?/{certifi_tail}$')})")
+    dotenv_tail = _posix_ere_case_insensitive(r"\.env\.(example|sample|template)")
+    for uroot in authorized_user_read_roots:
+        escaped_uroot = _posix_ere_case_insensitive(re.escape(uroot.rstrip("/")))
+        lines.append(f"    (regex {escape_seatbelt_regex_literal(f'^{escaped_uroot}(/.*)?/{dotenv_tail}$')})")
+    lines[-1] += ")"
 
     # 在公開例外之後重新封鎖所有敏感目錄模式（如 .ssh/.env.example、.aws/cacert.pem、.env.d/.env.example）與顯式敏感路徑，
     # 確保 Seatbelt last-match 優先序下任何落入敏感目錄的檔案絕不會被公開檔名重新打開。
@@ -537,10 +561,12 @@ def generate_seatbelt_profile(policy: SandboxPolicy) -> str:
 
 
 def _path_is_inside(candidate: str, root: str) -> bool:
-    if candidate == root:
+    cand_cf = candidate.casefold()
+    root_cf = root.casefold()
+    if cand_cf == root_cf:
         return True
-    prefix = "/" if root == "/" else root.rstrip("/") + "/"
-    return candidate.startswith(prefix)
+    prefix = "/" if root_cf == "/" else root_cf.rstrip("/") + "/"
+    return cand_cf.startswith(prefix)
 
 
 def _resolve_mounted_secret_target(candidate: Path, mounted_roots: Sequence[str]) -> tuple[str, bool]:
@@ -587,9 +613,10 @@ def _discover_workspace_secret_masks(
     secret_dirs: list[str] = []
 
     # 只檢查頂層位置，並與 policy.DEFAULT_SECRET_FILENAME_PATTERNS 維持完全一致的敏感檔名清單。
+    # 僅在確定不是目錄（含指向目錄之 symlink）時才豁免 .env.example 等公開範本檔，防止 .env.example/ 目錄偷藏憑證。
     for entry in sorted(ws_path.iterdir(), key=lambda p: p.name):
         entry_posix = entry.as_posix()
-        if _is_benign_dotenv_or_ca_path(entry_posix):
+        if not entry.is_dir() and _is_benign_dotenv_or_ca_path(entry_posix):
             continue
         if not any(re.match(pattern, entry_posix, re.IGNORECASE) for pattern in DEFAULT_SECRET_FILENAME_PATTERNS):
             continue
