@@ -12,8 +12,8 @@
     "iterations": 200,
     "passed_count": 8,
     "total_count": 8,
-    "total_median_ms": 0.4374,
-    "mean_per_check_ms": 0.0547,
+    "total_median_ms": 0.421,
+    "mean_per_check_ms": 0.0526,
     "checks": [
       {
         "id": "T0-01",
@@ -21,8 +21,8 @@
         "expected_defect": "Counts active/idle/archived accurately",
         "passed": true,
         "detail": "active=2, idle=1, archived=2",
-        "median_ms": 0.0219,
-        "p95_ms": 0.0242,
+        "median_ms": 0.0214,
+        "p95_ms": 0.0239,
         "llm_tokens": 0
       },
       {
@@ -31,8 +31,8 @@
         "expected_defect": "Flags missing cli.hint in ja",
         "passed": true,
         "detail": "flagged missing cli.hint in ja",
-        "median_ms": 0.1372,
-        "p95_ms": 0.1824,
+        "median_ms": 0.1272,
+        "p95_ms": 0.1594,
         "llm_tokens": 0
       },
       {
@@ -41,8 +41,8 @@
         "expected_defect": "Flags bare Python assert + non-const TS cast",
         "passed": true,
         "detail": "bare_assert=1, non_const_ts_cast=1",
-        "median_ms": 0.0546,
-        "p95_ms": 0.0648,
+        "median_ms": 0.0528,
+        "p95_ms": 0.054,
         "llm_tokens": 0
       },
       {
@@ -51,8 +51,8 @@
         "expected_defect": "Counts 2 files, +4 / -2 lines",
         "passed": true,
         "detail": "files=2, +4/-2",
-        "median_ms": 0.0196,
-        "p95_ms": 0.0243,
+        "median_ms": 0.0182,
+        "p95_ms": 0.0193,
         "llm_tokens": 0
       },
       {
@@ -61,8 +61,8 @@
         "expected_defect": "Flags 2.5% drift vs results.json",
         "passed": true,
         "detail": "drift=2.5%",
-        "median_ms": 0.0355,
-        "p95_ms": 0.0457,
+        "median_ms": 0.0344,
+        "p95_ms": 0.0374,
         "llm_tokens": 0
       },
       {
@@ -71,8 +71,8 @@
         "expected_defect": "Flags tier=3 and rejects bool as int",
         "passed": true,
         "detail": "rejected tier=3 and bool-as-int",
-        "median_ms": 0.0191,
-        "p95_ms": 0.02,
+        "median_ms": 0.0187,
+        "p95_ms": 0.0194,
         "llm_tokens": 0
       },
       {
@@ -81,8 +81,8 @@
         "expected_defect": "Flags digest mismatch on b.txt",
         "passed": true,
         "detail": "flagged digest mismatch on b.txt",
-        "median_ms": 0.0502,
-        "p95_ms": 0.0587,
+        "median_ms": 0.0491,
+        "p95_ms": 0.054,
         "llm_tokens": 0
       },
       {
@@ -91,8 +91,8 @@
         "expected_defect": "Flags missing and boundary-escaping links",
         "passed": true,
         "detail": "flagged missing.md and ../outside.md",
-        "median_ms": 0.0993,
-        "p95_ms": 0.11,
+        "median_ms": 0.0992,
+        "p95_ms": 0.1048,
         "llm_tokens": 0
       }
     ]
@@ -961,7 +961,7 @@
       "keyword_redline_reason": "tier1:no_keyword_redline",
       "evidence_inverted_tier": 1,
       "evidence_inverted_human_gate": false,
-      "evidence_inverted_reason": "positive:behavior_preserving_verifier(ast_and_test_runner)"
+      "evidence_inverted_reason": "positive:test_only_verifier(ast_and_test_runner)"
     },
     {
       "id": "T1-03",

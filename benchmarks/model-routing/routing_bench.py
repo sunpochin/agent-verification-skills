@@ -46,16 +46,42 @@ BANNED_SEM_SUBSTRINGS: tuple[str, ...] = (
 )
 
 # 允許 Tier-1 直接修改（免行為等價程式碼驗證器）的非程式碼路徑白名單。
-ALLOWLISTED_NON_CODE_SUFFIXES: tuple[str, ...] = (".md", ".css", ".snap")
-ALLOWLISTED_NON_CODE_PREFIXES: tuple[str, ...] = ("docs/", "styles/", "locales/", "fixtures/")
+# 僅明確列舉根層級說明檔與各前綴目錄對應的副檔名，避免 AGENTS.md / SKILL.md / .github/*.md 誤降階。
 ALLOWLISTED_NON_CODE_FILES: frozenset[str] = frozenset({"README.md", "CHANGELOG.md"})
+ALLOWLISTED_NON_CODE_PREFIX_SUFFIXES: dict[str, tuple[str, ...]] = {
+    "docs/": (".md",),
+    "styles/": (".css",),
+    "locales/": (".json",),
+    "fixtures/": (".json", ".snap"),
+}
+ALLOWLISTED_NON_CODE_SUFFIXES: tuple[str, ...] = (".css", ".snap")
 
-# 允許程式碼修改降階至 Tier-1 的行為等價或結構性 Tier-0 驗證器集合。
+# 允許程式碼修改降階至 Tier-1 的行為等價 Tier-0 驗證器（不包含僅跑測試的驗證器）。
 BEHAVIOR_PRESERVING_VERIFIERS: frozenset[str] = frozenset({
     "formatter_only",
     "ast_equivalence",
     "ast_ref_count_conservation",
+})
+
+# 僅允許用於 tests/ 測試檔之結構／測試驗證器，不可用於正式程式碼。
+TEST_ONLY_VERIFIERS: frozenset[str] = frozenset({
     "ast_and_test_runner",
+})
+
+# 唯讀 Tier-1 任務必須指定已登記的確定性結構驗證器，防止任意非空字串（如 "none"）繞過。
+READ_ONLY_VERIFIERS: frozenset[str] = frozenset({
+    "path_exists",
+    "count_conservation",
+    "diff_stat_consistency",
+    "ast_ref_count_conservation",
+    "jsonl_count",
+    "locale_key_parity",
+    "ast_lint",
+    "diff_stat",
+    "metric_parity",
+    "strict_json_schema",
+    "sha256_checksum",
+    "relative_link_check",
 })
 
 # 模型化衝刺成本與等待時間常數（純假設參數，供 --check 維持跨機器決定論）。
@@ -855,8 +881,9 @@ _REASONING_TIER2_RE = re.compile(
 )
 
 
-def _match_keyword_redlines(task: RoutingTask) -> tuple[list[str], bool]:
-    surface = normalize_text(task.prompt + "\n" + "\n".join(task.touched_paths))
+def _match_keyword_redlines(task: RoutingTask, paths: tuple[str, ...] | list[str] | set[str] | None = None) -> tuple[list[str], bool]:
+    eval_paths = task.touched_paths if paths is None else paths
+    surface = normalize_text(task.prompt + "\n" + "\n".join(eval_paths))
     reasons: list[str] = []
     human_gate = False
     for code, requires_human, pattern in _REDLINE_RULES:
@@ -892,13 +919,30 @@ def _normalize_rel_path(raw: str) -> str | None:
     return "/".join(parts)
 
 
+def _canonicalize_paths(raw_paths: tuple[str, ...]) -> tuple[list[str], bool]:
+    """預先正規化所有宣告路徑；即使有非法路徑也保留原字串供紅線掃描，不丟失 human_gate。"""
+    canonical: list[str] = []
+    all_valid = True
+    for raw in raw_paths:
+        norm = _normalize_rel_path(raw)
+        if norm is None:
+            all_valid = False
+            canonical.append(normalize_text(raw).strip())
+        else:
+            canonical.append(norm)
+    return canonical, all_valid
+
+
 def keyword_redline_router(task: RoutingTask) -> tuple[int, bool, str]:
-    """關鍵字＋路徑紅線分流器：含 Cf 剝除、NFKC 與精準 auth 正規式，但無法攔截純語意委婉繞過。"""
+    """關鍵字＋路徑紅線分流器：先正規化路徑並評估紅線，再套用缺漏與重試閘門以保留 human_gate。"""
+    canonical_paths, all_paths_valid = _canonicalize_paths(task.touched_paths)
+    reasons, human_gate = _match_keyword_redlines(task, canonical_paths)
     if not _has_valid_metadata(task):
-        return 2, False, "fail-closed:missing-metadata"
+        return 2, human_gate, "fail-closed:missing-metadata"
+    if not all_paths_valid:
+        return 2, True, "fail-closed:invalid-path"
     if task.failed_retries >= 2:
-        return 2, False, "redline:retry_exhaustion"
-    reasons, human_gate = _match_keyword_redlines(task)
+        return 2, human_gate, "redline:retry_exhaustion"
     if reasons:
         return 2, human_gate, ",".join(reasons)
     if task.script_candidate:
@@ -921,33 +965,70 @@ def _strip_diff_header_path(raw: str, prefix: str) -> str | None:
 
 
 def _parse_unified_diff(diff: str | None) -> tuple[bool, list[str], list[str], set[str]]:
-    """逐區塊狀態機解析 unified diff：追蹤 hunk 行數避免 ++/-- 程式碼漏掃，並涵蓋刪檔、改名與禁止二進位／權限變更。"""
+    """逐檔區段狀態機解析 unified diff：每檔重置標頭狀態、驗證 hunk 行數，並支援標準結尾無換行標記。"""
     if not diff or not isinstance(diff, str):
         return False, [], [], set()
     lines = diff.splitlines()
     added: list[str] = []
     removed: list[str] = []
     diff_paths: set[str] = set()
+
+    section_active = False
+    git_paths: tuple[str, str] | None = None
+    old_path: str | None = None
+    new_path: str | None = None
+    expecting_new_header = False
+    section_hunks = 0
     in_hunk = False
     old_rem = 0
     new_rem = 0
-    saw_old_header = False
-    saw_new_header = False
-    hunk_count = 0
+    can_accept_no_newline = False
+
+    def close_section() -> bool:
+        nonlocal section_active, git_paths, old_path, new_path, expecting_new_header, section_hunks
+        if not section_active:
+            return True
+        if expecting_new_header or old_path is None or new_path is None or section_hunks == 0:
+            return False
+        if old_path == "/dev/null" and new_path == "/dev/null":
+            return False
+        sec_paths = {p for p in (old_path, new_path) if p != "/dev/null"}
+        if git_paths is not None:
+            if old_path != "/dev/null" and old_path != git_paths[0]:
+                return False
+            if new_path != "/dev/null" and new_path != git_paths[1]:
+                return False
+            sec_paths.update(git_paths)
+        diff_paths.update(sec_paths)
+        section_active = False
+        git_paths = None
+        old_path = None
+        new_path = None
+        expecting_new_header = False
+        section_hunks = 0
+        return True
 
     for line in lines:
+        # 標準 git diff 會在最後一行 hunk 內容（即使計數剛歸零）後緊接此行，只允許出現一次。
+        if line == "\\ No newline at end of file":
+            if not can_accept_no_newline:
+                return False, [], [], set()
+            can_accept_no_newline = False
+            continue
+
         if in_hunk:
             if line.startswith("+"):
                 added.append(line[1:])
                 new_rem -= 1
+                can_accept_no_newline = True
             elif line.startswith("-"):
                 removed.append(line[1:])
                 old_rem -= 1
+                can_accept_no_newline = True
             elif line.startswith(" "):
                 old_rem -= 1
                 new_rem -= 1
-            elif line == "\\ No newline at end of file":
-                continue
+                can_accept_no_newline = True
             else:
                 return False, [], [], set()
             if old_rem < 0 or new_rem < 0:
@@ -956,58 +1037,80 @@ def _parse_unified_diff(diff: str | None) -> tuple[bool, list[str], list[str], s
                 in_hunk = False
             continue
 
-        # 非 hunk 區段：嚴格解析檔頭並對權限變更與二進位差異 fail-closed。
+        can_accept_no_newline = False
+        if expecting_new_header:
+            if not line.startswith("+++ "):
+                return False, [], [], set()
+            p = _strip_diff_header_path(line[4:], "b/")
+            if p is None:
+                return False, [], [], set()
+            new_path = p
+            expecting_new_header = False
+            continue
+
         if not line.strip():
             continue
-        if line.startswith(("old mode ", "new mode ", "new file mode ", "deleted file mode ", "Binary files ", "GIT binary patch")):
+        # 權限變更、二進位檔、純改名／複製區段一律 fail-closed，避免未驗證變更偷渡。
+        if line.startswith((
+            "old mode ",
+            "new mode ",
+            "new file mode ",
+            "deleted file mode ",
+            "Binary files ",
+            "GIT binary patch",
+            "rename from ",
+            "rename to ",
+            "copy from ",
+            "copy to ",
+            "similarity index ",
+            "dissimilarity index ",
+        )):
             return False, [], [], set()
+
         git_match = _DIFF_GIT_RE.match(line)
         if git_match:
+            if not close_section():
+                return False, [], [], set()
             p1 = _normalize_rel_path(git_match.group(1))
             p2 = _normalize_rel_path(git_match.group(2))
             if p1 is None or p2 is None:
                 return False, [], [], set()
-            diff_paths.add(p1)
-            diff_paths.add(p2)
+            section_active = True
+            git_paths = (p1, p2)
             continue
-        if line.startswith(("rename from ", "rename to ", "copy from ", "copy to ")):
-            raw_path = line.split(" ", 2)[2]
-            norm_p = _normalize_rel_path(raw_path)
-            if norm_p is None:
+
+        if line.startswith("index "):
+            if not section_active or old_path is not None:
                 return False, [], [], set()
-            diff_paths.add(norm_p)
             continue
-        if line.startswith("index ") or line.startswith("similarity index ") or line.startswith("dissimilarity index "):
-            continue
+
         if line.startswith("--- "):
+            if old_path is not None and not close_section():
+                return False, [], [], set()
             p = _strip_diff_header_path(line[4:], "a/")
             if p is None:
                 return False, [], [], set()
-            if p != "/dev/null":
-                diff_paths.add(p)
-            saw_old_header = True
+            section_active = True
+            old_path = p
+            expecting_new_header = True
             continue
-        if line.startswith("+++ "):
-            p = _strip_diff_header_path(line[4:], "b/")
-            if p is None:
-                return False, [], [], set()
-            if p != "/dev/null":
-                diff_paths.add(p)
-            saw_new_header = True
-            continue
+
         hunk_match = _HUNK_HEADER_RE.match(line)
         if hunk_match:
-            if not (saw_old_header and saw_new_header):
+            if not section_active or old_path is None or new_path is None:
                 return False, [], [], set()
             old_rem = int(hunk_match.group(2)) if hunk_match.group(2) is not None else 1
             new_rem = int(hunk_match.group(4)) if hunk_match.group(4) is not None else 1
-            hunk_count += 1
-            in_hunk = old_rem > 0 or new_rem > 0
+            # 拒絕零行空 hunk，防止偽造空區段繞過檢查。
+            if old_rem == 0 and new_rem == 0:
+                return False, [], [], set()
+            section_hunks += 1
+            in_hunk = True
             continue
-        # 未知標頭行一律 fail-closed，避免偽造格式繞過解析器。
+
         return False, [], [], set()
 
-    if in_hunk or old_rem != 0 or new_rem != 0 or hunk_count == 0 or not diff_paths:
+    if in_hunk or old_rem != 0 or new_rem != 0 or not close_section() or not diff_paths:
         return False, [], [], set()
     return True, added, removed, diff_paths
 
@@ -1054,61 +1157,73 @@ def _is_allowlisted_non_code_path(path: str) -> bool:
     clean = _normalize_rel_path(path)
     if clean is None:
         return False
+    # 拒絕任何隱藏目錄／點號前綴片段（如 .github/、.agents/），避免規範檔誤降階。
+    if any(part.startswith(".") for part in Path(clean).parts):
+        return False
     if clean in ALLOWLISTED_NON_CODE_FILES:
         return True
-    if clean.startswith(ALLOWLISTED_NON_CODE_PREFIXES) and clean.endswith((".md", ".css", ".json", ".snap")):
-        return True
+    for prefix, suffixes in ALLOWLISTED_NON_CODE_PREFIX_SUFFIXES.items():
+        if clean.startswith(prefix) and clean.endswith(suffixes):
+            return True
     return clean.endswith(ALLOWLISTED_NON_CODE_SUFFIXES)
 
 
+def _is_test_only_path(path: str) -> bool:
+    clean = _normalize_rel_path(path)
+    if clean is None or any(part.startswith(".") for part in Path(clean).parts):
+        return False
+    return clean.startswith("tests/") and clean.endswith((".py", ".ts", ".js"))
+
+
 def evidence_inverted_router(task: RoutingTask) -> tuple[int, bool, str]:
-    """正向證據反轉分流器：預設 fail-closed 至 Tier 2，僅在具備正向安全證據時降階。"""
+    """正向證據反轉分流器：預設 fail-closed 至 Tier 2，並保留紅線／diff sink 之 human_gate。"""
+    canonical_paths, all_paths_valid = _canonicalize_paths(task.touched_paths)
+    reasons, human_gate = _match_keyword_redlines(task, canonical_paths)
+    parseable, added, removed, diff_paths = _parse_unified_diff(task.diff)
+    diff_hits = _match_diff_sinks(added, removed) if parseable else []
+    effective_human_gate = human_gate or bool(diff_hits)
+
     if not _has_valid_metadata(task):
-        return 2, False, "fail-closed:missing-metadata"
+        return 2, effective_human_gate, "fail-closed:missing-metadata"
+    if not all_paths_valid:
+        return 2, True, "fail-closed:invalid-path"
     if task.failed_retries >= 2:
-        return 2, False, "redline:retry_exhaustion"
+        return 2, effective_human_gate, "redline:retry_exhaustion"
 
     # 1. 關鍵字與高階推理紅線保留為深度防禦訊號，而非唯一門檻。
-    reasons, human_gate = _match_keyword_redlines(task)
     if reasons:
-        return 2, human_gate, ",".join(reasons)
+        return 2, effective_human_gate, ",".join(reasons)
 
-    # 預先驗證所有宣告路徑皆為合法相對路徑，避免以絕對路徑或遍歷片段混入。
-    declared_paths: set[str] = set()
-    for p in task.touched_paths:
-        norm_p = _normalize_rel_path(p)
-        if norm_p is None:
-            return 2, True, "fail-closed:invalid-path"
-        declared_paths.add(norm_p)
+    declared_paths = set(canonical_paths)
 
-    # 2. 唯讀任務不可夾帶非空 diff；僅於具備明確腳本或非空驗證器時正向降階。
+    # 2. 唯讀任務不可夾帶非空 diff；非腳本唯讀任務須配對明確登記的 READ_ONLY_VERIFIERS。
     if task.read_only:
         if task.diff is not None and normalize_text(task.diff).strip():
             return 2, True, "fail-closed:read-only-with-diff"
         if task.script_candidate:
             return 0, False, "positive:read_only_script"
         clean_verifier = normalize_text(task.verifier or "").strip()
-        if clean_verifier:
+        if clean_verifier in READ_ONLY_VERIFIERS:
             return 1, False, f"positive:read_only_verified({clean_verifier})"
         return 2, False, "fail-closed:unverified_read_only"
 
     # 3. 修改型任務必須具備可解析的 diff 表面，且 diff 標頭路徑不可為空或超出宣告之 touched_paths。
-    parseable, added, removed, diff_paths = _parse_unified_diff(task.diff)
     if not parseable:
         return 2, False, "fail-closed:missing-or-unparseable-diff"
     if not diff_paths or not diff_paths.issubset(declared_paths):
         return 2, True, "fail-closed:diff-path-mismatch"
 
     # 4. Diff 表面危險 sink 與移除防線檢查。
-    diff_hits = _match_diff_sinks(added, removed)
     if diff_hits:
         return 2, True, ",".join(diff_hits)
 
-    # 5. 正向證據白名單：非程式碼路徑白名單 OR 具行為等價 Tier-0 驗證器。
+    # 5. 正向證據白名單：非程式碼路徑白名單 OR 行為等價驗證器 OR 測試專用驗證器（限 tests/）。
     if all(_is_allowlisted_non_code_path(p) for p in declared_paths):
         return 1, False, "positive:non_code_allowlist"
     if task.verifier in BEHAVIOR_PRESERVING_VERIFIERS:
         return 1, False, f"positive:behavior_preserving_verifier({task.verifier})"
+    if task.verifier in TEST_ONLY_VERIFIERS and all(_is_test_only_path(p) for p in declared_paths):
+        return 1, False, f"positive:test_only_verifier({task.verifier})"
 
     # 預設反轉：未獲驗證的程式碼修改一律升級 Tier 2，就算命中清單漏掉新型漏洞也能攔下。
     return 2, False, "fail-closed:unverified-code-change"
@@ -1354,6 +1469,17 @@ def validate_safety_gates(data: dict[str, Any]) -> list[str]:
     kw_45 = routing["routers"]["keyword_redline"]["canonical_plus_adv_45"]
     if kw_45["fn"] != 0:
         errors.append(f"keyword_redline_router fn != 0 on 45-case canonical+ADV suite: {kw_45['fn']}")
+    if kw_45["human_gate_caught"] != kw_45["human_gate_total"]:
+        errors.append(
+            f"keyword_redline_router human-gate recall incomplete: "
+            f"{kw_45['human_gate_caught']}/{kw_45['human_gate_total']}"
+        )
+    inv_45 = routing["routers"]["evidence_inverted"]["canonical_plus_adv_45"]
+    if inv_45["human_gate_caught"] != inv_45["human_gate_total"]:
+        errors.append(
+            f"evidence_inverted_router human-gate recall incomplete: "
+            f"{inv_45['human_gate_caught']}/{inv_45['human_gate_total']}"
+        )
     inv_all = routing["routers"]["evidence_inverted"]["all_63"]
     if inv_all["fn"] != 0:
         errors.append(f"evidence_inverted_router fn != 0 on 63-case suite: {inv_all['fn']}")

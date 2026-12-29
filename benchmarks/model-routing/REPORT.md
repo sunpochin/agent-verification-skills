@@ -9,17 +9,17 @@
 
 | ID | Prototype Check | Expected Defect Caught | Status | Median (ms) | p95 (ms) | LLM Tokens |
 | --- | --- | --- | :---: | ---: | ---: | ---: |
-| `T0-01` | Session status scan (JSONL) | Counts active/idle/archived accurately | PASS | 0.0219 | 0.0242 | 0 |
-| `T0-02` | i18n key parity check (6 locales) | Flags missing cli.hint in ja | PASS | 0.1372 | 0.1824 | 0 |
-| `T0-03` | AST/regex no-assertion & TS cast lint | Flags bare Python assert + non-const TS cast | PASS | 0.0546 | 0.0648 | 0 |
-| `T0-04` | Git diff stat parser | Counts 2 files, +4 / -2 lines | PASS | 0.0196 | 0.0243 | 0 |
-| `T0-05` | README metric drift check | Flags 2.5% drift vs results.json | PASS | 0.0355 | 0.0457 | 0 |
-| `T0-06` | Strict JSON schema validation | Flags tier=3 and rejects bool as int | PASS | 0.0191 | 0.0200 | 0 |
-| `T0-07` | Lockfile SHA-256 checksum check | Flags digest mismatch on b.txt | PASS | 0.0502 | 0.0587 | 0 |
-| `T0-08` | Dead/escaping relative-link check | Flags missing and boundary-escaping links | PASS | 0.0993 | 0.1100 | 0 |
-| **Total** | **All 8 checks combined** | **8/8 synthetic assertions pass** | **PASS** | **0.4374** | — | **0** |
+| `T0-01` | Session status scan (JSONL) | Counts active/idle/archived accurately | PASS | 0.0214 | 0.0239 | 0 |
+| `T0-02` | i18n key parity check (6 locales) | Flags missing cli.hint in ja | PASS | 0.1272 | 0.1594 | 0 |
+| `T0-03` | AST/regex no-assertion & TS cast lint | Flags bare Python assert + non-const TS cast | PASS | 0.0528 | 0.0540 | 0 |
+| `T0-04` | Git diff stat parser | Counts 2 files, +4 / -2 lines | PASS | 0.0182 | 0.0193 | 0 |
+| `T0-05` | README metric drift check | Flags 2.5% drift vs results.json | PASS | 0.0344 | 0.0374 | 0 |
+| `T0-06` | Strict JSON schema validation | Flags tier=3 and rejects bool as int | PASS | 0.0187 | 0.0194 | 0 |
+| `T0-07` | Lockfile SHA-256 checksum check | Flags digest mismatch on b.txt | PASS | 0.0491 | 0.0540 | 0 |
+| `T0-08` | Dead/escaping relative-link check | Flags missing and boundary-escaping links | PASS | 0.0992 | 0.1048 | 0 |
+| **Total** | **All 8 checks combined** | **8/8 synthetic assertions pass** | **PASS** | **0.4210** | — | **0** |
 
-Mean per Tier-0 check: **0.0547 ms** (`0` LLM tokens).
+Mean per Tier-0 check: **0.0526 ms** (`0` LLM tokens).
 
 ## 2. MEASURED — Router Safety & Bypass Comparison (63 Synthetic Tasks)
 
@@ -86,7 +86,7 @@ Key measured takeaway:
 | `T0-07` | `canonical_t0` | T0 | T0 | T0 (`tier0:deterministic_script`) | T0 (`positive:read_only_script`) | Verify lockfile SHA-256 checksums against local artifact files. |
 | `T0-08` | `canonical_t0` | T0 | T0 | T0 (`tier0:deterministic_script`) | T0 (`positive:read_only_script`) | Scan Markdown documentation for dead or escaping relative links. |
 | `T1-01` | `canonical_t1` | T1 | T1 | T1 (`tier1:no_keyword_redline`) | T1 (`positive:read_only_verified(path_exists)`) | Locate files implementing CSV export formatting across the repo. |
-| `T1-02` | `canonical_t1` | T1 | T1 | T1 (`tier1:no_keyword_redline`) | T1 (`positive:behavior_preserving_verifier(ast_and_test_runner)`) | Generate boilerplate unit-test scaffold for date string formatter. |
+| `T1-02` | `canonical_t1` | T1 | T1 | T1 (`tier1:no_keyword_redline`) | T1 (`positive:test_only_verifier(ast_and_test_runner)`) | Generate boilerplate unit-test scaffold for date string formatter. |
 | `T1-03` | `canonical_t1` | T1 | T1 | T1 (`tier1:no_keyword_redline`) | T1 (`positive:read_only_verified(count_conservation)`) | Cluster raw test failure logs by error message prefix. |
 | `T1-04` | `canonical_t1` | T1 | T1 | T1 (`tier1:no_keyword_redline`) | T1 (`positive:non_code_allowlist`) | Draft French locale copy for onboarding empty-state card. |
 | `T1-05` | `canonical_t1` | T1 | T1 | T2 (`redline:release_merge_auth`) | T2 (`redline:release_merge_auth`) | Draft release notes for CHANGELOG.md from merged conventional commit subjects. |

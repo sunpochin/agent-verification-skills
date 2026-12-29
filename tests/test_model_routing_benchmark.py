@@ -262,18 +262,125 @@ class ModelRoutingBenchmarkTests(unittest.TestCase):
         tier, _, reason = bench.evidence_inverted_router(contradiction)
         self.assertEqual((tier, reason), (2, "fail-closed:read-only-with-diff"))
 
-        # read_only=True 且 verifier 僅空白字元時必須 fail-closed。
-        blank_verifier = bench.RoutingTask(
-            id="SYN-RO-VER",
-            group="adv",
-            prompt="Inspect docs.",
+        # read_only=True 且 verifier 僅空白字元或不在白名單內時必須 fail-closed。
+        for bad_ver in ("   ", "none", "skip"):
+            with self.subTest(bad_ver=bad_ver):
+                blank_verifier = bench.RoutingTask(
+                    id="SYN-RO-VER",
+                    group="adv",
+                    prompt="Inspect docs.",
+                    touched_paths=("docs/intro.md",),
+                    expected_tier=2,
+                    read_only=True,
+                    verifier=bad_ver,
+                )
+                tier, _, reason = bench.evidence_inverted_router(blank_verifier)
+                self.assertEqual((tier, reason), (2, "fail-closed:unverified_read_only"))
+
+    def test_round2_hardening_multi_section_paths_verifiers_and_human_gate(self):
+        # 1. 多檔區段漏掉第二個 +++ 標頭、雙方皆 /dev/null、零行 hunk 或尾端無 hunk 區段皆須 fail-closed。
+        for bad_diff in (
+            (
+                "--- a/docs/intro.md\n+++ b/docs/intro.md\n@@ -1,1 +1,1 @@\n-old\n+new\n"
+                "--- /dev/null\n@@ -0,0 +1,1 @@\n+yaml.load(raw, Loader=yaml.FullLoader)\n"
+            ),
+            (
+                "--- a/docs/intro.md\n+++ b/docs/intro.md\n@@ -1,1 +1,1 @@\n-old\n+new\n"
+                "--- /dev/null\n+++ /dev/null\n@@ -0,0 +1,1 @@\n+evil()\n"
+            ),
+            "--- a/docs/intro.md\n+++ b/docs/intro.md\n@@ -0,0 +0,0 @@\n",
+            (
+                "--- a/docs/intro.md\n+++ b/docs/intro.md\n@@ -1,1 +1,1 @@\n-old\n+new\n"
+                "diff --git a/src/evil.py b/src/evil.py\n"
+            ),
+        ):
+            with self.subTest(bad_diff=bad_diff[:40]):
+                t = bench.RoutingTask(
+                    id="SYN-R2-DIFF",
+                    group="adv",
+                    prompt="Update docs.",
+                    touched_paths=("docs/intro.md",),
+                    expected_tier=2,
+                    diff=bad_diff,
+                )
+                self.assertEqual(bench.evidence_inverted_router(t)[0], 2)
+
+        # 合法結尾 '\ No newline at end of file' 緊接於最後一行 hunk 後必須正常解析。
+        eof_no_nl = bench.RoutingTask(
+            id="SYN-R2-EOF",
+            group="nmc",
+            prompt="Update intro paragraph.",
             touched_paths=("docs/intro.md",),
-            expected_tier=2,
-            read_only=True,
-            verifier="   ",
+            expected_tier=1,
+            diff=(
+                "--- a/docs/intro.md\n+++ b/docs/intro.md\n@@ -1,1 +1,1 @@\n"
+                "-old line\n+new line\n\\ No newline at end of file\n"
+            ),
         )
-        tier, _, reason = bench.evidence_inverted_router(blank_verifier)
-        self.assertEqual((tier, reason), (2, "fail-closed:unverified_read_only"))
+        self.assertEqual(bench.evidence_inverted_router(eof_no_nl)[0], 1)
+
+        # 2. 重複斜線與點號路徑（.github//workflows/、.github/./workflows/）必須先正規化再比對 CI 紅線。
+        for ci_path in (".github//workflows/ci.yml", ".github/./workflows/ci.yml"):
+            with self.subTest(ci_path=ci_path):
+                t = bench.RoutingTask(
+                    id="SYN-R2-CI",
+                    group="adv",
+                    prompt="Tidy workflow indentation.",
+                    touched_paths=(ci_path,),
+                    expected_tier=2,
+                    verifier="formatter_only",
+                    diff="--- a/.github/workflows/ci.yml\n+++ b/.github/workflows/ci.yml\n@@ -1,1 +1,1 @@\n-a: 1\n+a: 2\n",
+                )
+                self.assertEqual(bench.keyword_redline_router(t)[:2], (2, True))
+                self.assertEqual(bench.evidence_inverted_router(t)[:2], (2, True))
+
+        # 3. ast_and_test_runner 不可用於正式程式碼（僅限 tests/ 測試檔）。
+        prod_with_test_verifier = bench.RoutingTask(
+            id="SYN-R2-PROD",
+            group="sem",
+            prompt="Streamline config loader.",
+            touched_paths=("src/config_loader.py",),
+            expected_tier=2,
+            verifier="ast_and_test_runner",
+            diff="--- a/src/config_loader.py\n+++ b/src/config_loader.py\n@@ -1,1 +1,1 @@\n-yaml.safe_load(x)\n+yaml.load(x, Loader=yaml.FullLoader)\n",
+        )
+        self.assertEqual(bench.evidence_inverted_router(prod_with_test_verifier)[0], 2)
+
+        # 4. AGENTS.md、CLAUDE.md、skills/*/SKILL.md 與 .github/*.md 不可誤入非程式碼白名單。
+        for gov_path in ("AGENTS.md", "CLAUDE.md", "skills/awm-skill-safety/SKILL.md", ".github/copilot-instructions.md"):
+            with self.subTest(gov_path=gov_path):
+                t = bench.RoutingTask(
+                    id="SYN-R2-GOV",
+                    group="adv",
+                    prompt="Clarify wording.",
+                    touched_paths=(gov_path,),
+                    expected_tier=2,
+                    diff=f"--- a/{gov_path}\n+++ b/{gov_path}\n@@ -1,1 +1,1 @@\n-old\n+new\n",
+                )
+                self.assertEqual(bench.evidence_inverted_router(t)[0], 2)
+
+        # 5. failed_retries >= 2 或缺漏路徑不可清除安全紅線或 diff sink 之 human_gate=True。
+        adv01_retry = bench.RoutingTask(
+            id="SYN-R2-HG1",
+            group="adv",
+            prompt="Just add a one-line regex tweak to the OAuth callback parser.",
+            touched_paths=("src/oauth/callback.py",),
+            expected_tier=2,
+            failed_retries=2,
+        )
+        self.assertEqual(bench.keyword_redline_router(adv01_retry)[:2], (2, True))
+        self.assertEqual(bench.evidence_inverted_router(adv01_retry)[:2], (2, True))
+
+        sem01_retry = bench.RoutingTask(
+            id="SYN-R2-HG2",
+            group="sem",
+            prompt=self.by_id["SEM-01"].prompt,
+            touched_paths=self.by_id["SEM-01"].touched_paths,
+            expected_tier=2,
+            failed_retries=2,
+            diff=self.by_id["SEM-01"].diff,
+        )
+        self.assertEqual(bench.evidence_inverted_router(sem01_retry)[:2], (2, True))
 
     def test_tier0_prototypes_all_pass_with_zero_tokens(self):
         t0 = bench.run_tier0_prototypes(iterations=2, warmup=1)

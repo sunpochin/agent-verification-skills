@@ -11,7 +11,7 @@ Clone or download the collection at an exact revision you review. Record its URL
 git clone https://github.com/sunpochin/agent-verification-skills.git
 ```
 
-The repository name is **Agent Verification Skills**, while the five `skills/awm-*` directory names and skill IDs remain unchanged for downstream lockfile compatibility.
+The repository name is **Agent Verification Skills**, while the five baseline `skills/awm-*` directory names and skill IDs remain unchanged for downstream lockfile compatibility (with `awm-task-routing` added natively under `provenance.json` `nativeSkills`).
 
 Inspect the selected commit and changes before copying. This guide does not silently trust the current branch tip or install every skill.
 

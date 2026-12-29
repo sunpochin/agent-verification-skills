@@ -19,7 +19,7 @@
 
 | 類別 / 框架 | 來源與代表 | 核心機制與特點 | 採用狀態 | 適用場景與限制 |
 |---|---|---|---|---|
-| **自研通用技能庫 (AWM)** | `skills/awm-*` (5 Skills) | 遵循 Agent Skills Specification；純文字 Markdown、自足無外部執行期依賴 | **核心發布 (v0.1.0)** | 接手專案、問題重現、客觀審查、介面驗收與安全性檢查 |
+| **自研通用技能庫 (AWM)** | `skills/awm-*` (6 Skills：5 基線 + 原生 `awm-task-routing`) | 遵循 Agent Skills Specification；純文字 Markdown、自足無外部執行期依賴 | **核心發布 (v0.1.0 + 原生擴充)** | 接手專案、問題重現、客觀審查、介面驗收、安全性檢查與模型分流 |
 | **規格驅動開發 (Spec-Driven)** | **GitHub Spec Kit** (`spec-kit`) | 依序產出 `spec.md` → `plan.md` → `tasks.md`；官方 Lean preset | **已完成小任務試用 (Dance Stamp #249)** | 小型任務額外文件開銷過大，建議維持原生流程；大型跨團隊任務尚屬未實測候選，須另行授權評估 |
 | **工程 Playbook 與反 Slop** | **pstack** (Lauren Tan / poteto) | `/poteto-mode` 路由、20+ Playbooks、24 項工程原則、真實環境驗證 | **概念參考（無外部相依）** | 借鑑其 "Go Deep First, Then Fast"、最小修改範圍與真實驗證精神 |
 | **虛擬團隊流程體系** | **gstack** (Garry Tan / YC) | 7 大工程生命週期（Think→Plan→Build→Review→Test→Ship→Reflect）、20+ 角色指令 | **概念參考（無外部相依）** | 參考創辦人、主管、資安長等多視角審查概念；重型指令集不納入核心技能 |
