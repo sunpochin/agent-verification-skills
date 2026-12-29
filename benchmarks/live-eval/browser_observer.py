@@ -579,14 +579,21 @@ def observe_ui_journey(
                 "--disable-sync",
                 "--password-store=basic",
                 "--use-mock-keychain",
+                "--no-proxy-server",
                 "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
                 "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
                 "--remote-debugging-port=0",
                 f"--user-data-dir={profile_dir}",
                 "about:blank",
             ]
+            chrome_env = {
+                k: v
+                for k, v in os.environ.items()
+                if k.upper() not in {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"}
+            }
             chrome_proc = subprocess.Popen(
                 chrome_cmd,
+                env=chrome_env,
                 stdout=subprocess.DEVNULL,
                 stderr=chrome_err_file,
                 start_new_session=True,
