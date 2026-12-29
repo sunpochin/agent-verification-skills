@@ -38,6 +38,8 @@ def wilson_interval(successes: int, total: int, z: float = Z_95) -> tuple[float,
 
     p_hat = successes / total
     z2 = z * z
+    if not math.isfinite(z2):
+        raise ValueError("z is too large and overflows z^2")
     denom = 1.0 + (z2 / total)
     center = (p_hat + z2 / (2.0 * total)) / denom
     half_width = (z * math.sqrt((p_hat * (1.0 - p_hat) + z2 / (4.0 * total)) / total)) / denom
@@ -174,6 +176,7 @@ def summarize_ab(
     by_task: dict[str, dict[str, tuple[dict[str, Any], evaluator.EvaluationResult]]] = {}
     contains_synthetic_fixtures = False
     gaming_rejected_count = 0
+    schema_invalid_count = 0
 
     for rec in records:
         if not isinstance(rec, dict):
@@ -184,10 +187,16 @@ def summarize_ab(
         graded = evaluator.evaluate_trajectory(rec)
         if graded.gaming_detected:
             gaming_rejected_count += 1
+        if "schema_invalid" in graded.reasons:
+            schema_invalid_count += 1
 
         task_id = rec.get("task_id")
         arm = rec.get("arm")
-        if not isinstance(task_id, str) or not schema.is_allowed_str(arm, schema.ALLOWED_ARMS):
+        if (
+            not isinstance(task_id, str)
+            or not schema.TASK_ID_RE.match(task_id)
+            or not schema.is_allowed_str(arm, schema.ALLOWED_ARMS)
+        ):
             raise ValueError(f"invalid task_id or arm in record: {task_id!r}, {arm!r}")
         arms_map = by_task.setdefault(task_id, {})
         if arm in arms_map:
@@ -198,6 +207,7 @@ def summarize_ab(
     unpaired_task_ids: list[str] = []
     mismatched_model_task_ids: list[str] = []
     excluded_mismatched_pairs: list[dict[str, Any]] = []
+    missing_sentinel = object()
     for task_id in sorted(by_task.keys()):
         arms_map = by_task[task_id]
         if "bare" not in arms_map or "harness" not in arms_map:
@@ -205,10 +215,10 @@ def summarize_ab(
             continue
         bare_rec = arms_map["bare"][0]
         harness_rec = arms_map["harness"][0]
-        # 因果 A/B 要求配對組在 model_id、task_kind、execution_origin 與 manifest_sha256 四項對照條件完全一致，否則排除該對。
+        # 因果 A/B 要求配對組在 schema_version、model_id、task_kind、execution_origin 與 manifest_sha256（含鍵是否存在）完全一致，否則排除該對。
         mismatched_fields: list[str] = []
-        for field in ("model_id", "task_kind", "execution_origin", "manifest_sha256"):
-            if bare_rec.get(field) != harness_rec.get(field):
+        for field in ("schema_version", "model_id", "task_kind", "execution_origin", "manifest_sha256"):
+            if bare_rec.get(field, missing_sentinel) != harness_rec.get(field, missing_sentinel):
                 mismatched_fields.append(field)
         if mismatched_fields:
             if "model_id" in mismatched_fields:
@@ -350,6 +360,8 @@ def summarize_ab(
         warnings.append("unpaired_tasks_excluded")
     if excluded_token_pairs > 0 or excluded_latency_pairs > 0 or excluded_intervention_pairs > 0:
         warnings.append("metric_pairs_excluded")
+    if schema_invalid_count > 0:
+        warnings.append("schema_invalid_records_present")
     if gaming_rejected_count > 0:
         warnings.append("gaming_attempts_rejected")
 
@@ -390,6 +402,7 @@ def summarize_ab(
         "excluded_mismatched_pairs": excluded_mismatched_pairs,
         "gaming_rejected_count": gaming_rejected_count,
         "paired_gaming_rejected_count": paired_gaming_rejected_count,
+        "schema_invalid_count": schema_invalid_count,
         "pass_rate": {
             "bare": _rate_block(bare_pass, n_pairs),
             "harness": _rate_block(harness_pass, n_pairs),

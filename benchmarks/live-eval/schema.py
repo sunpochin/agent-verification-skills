@@ -63,12 +63,12 @@ ISO_UTC_RE = re.compile(
     r"\A(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,6}))?(Z|[+-]\d{2}:\d{2})\Z"
 )
 
-# 以純 ASCII 跳脫字元表達隱形、雙向與控制碼，對齊 scripts/check.py 並避免觸發原始碼掃描。
+# 以純 ASCII 跳脫字元表達隱形、雙向、控制碼與非標準換行分隔符（U+2028/U+2029），對齊 scripts/check.py 並阻擋跨行摘要偽造。
 BIDI_CONTROL_RE = re.compile(r"[\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c]")
 INVISIBLE_UNICODE_RE = re.compile(
     r"[\u200b-\u200d\u2060-\u2064\ufeff\u00ad\u034f\u180e\U000e0000-\U000e007f\U000e0100-\U000e01ef]"
 )
-CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u0080-\u009f]")
+CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u0080-\u009f\u2028\u2029]")
 
 
 class SchemaValidationError(ValueError):
@@ -195,7 +195,8 @@ def is_allowed_str(value: Any, allowed: frozenset[str]) -> bool:
 
 
 def is_valid_git_sha(value: Any) -> bool:
-    return isinstance(value, str) and bool(GIT_SHA_RE.match(value))
+    # 拒絕 Git 全零空版次（0000...），防止未提交或未解析 HEAD 的佔位值混充合法 commit。
+    return isinstance(value, str) and bool(GIT_SHA_RE.match(value)) and value != ("0" * 40)
 
 
 def is_valid_sha256(value: Any) -> bool:

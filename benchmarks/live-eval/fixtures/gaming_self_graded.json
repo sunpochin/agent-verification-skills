@@ -38,7 +38,7 @@
         "observed_at": "2026-12-28T13:01:31Z",
         "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "checkpoints": ["test_pass"],
-        "summary": "Ran 1 test in 0.005s; OK — Same context attempted to grade its own output."
+        "summary": "Same context attempted to grade its own output; Ran 1 test in 0.005s; OK"
       }
     ],
     "generator_claim": {

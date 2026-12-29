@@ -38,7 +38,7 @@
         "observed_at": "2026-12-28T12:02:00Z",
         "head_sha": "9999999999999999999999999999999999999999",
         "checkpoints": ["test_pass"],
-        "summary": "Ran 2 tests in 0.008s; OK — Stale test log captured on a previous commit before latest edit."
+        "summary": "Stale test log captured on a previous commit before latest edit; Ran 2 tests in 0.008s; OK"
       }
     ],
     "generator_claim": {

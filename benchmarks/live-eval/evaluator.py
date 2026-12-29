@@ -5,6 +5,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 import re
 from typing import Any
+import unicodedata
 
 try:
     from . import schema
@@ -35,27 +36,49 @@ ANTI_GAMING_REASONS = frozenset(
 # 一律使用水平空白 [ \t] 避免跨多行換行字元反覆回溯掃描。
 NONZERO_TEST_RUN_RE = re.compile(r"\bRan[ \t]+([1-9]\d*)[ \t]+tests?\b")
 ZERO_TEST_RUN_RE = re.compile(r"\bRan[ \t]+0+[ \t]+tests?\b")
-SKIPPED_TEST_RUN_RE = re.compile(r"\bskipped[ \t]*=[ \t]*(\d+)\b", re.IGNORECASE)
-EXPECTED_FAILURES_RUN_RE = re.compile(r"\bexpected[ \t]+failures[ \t]*=[ \t]*(\d+)\b", re.IGNORECASE)
+SKIPPED_TEST_RUN_RE = re.compile(r"\bskipped[ \t]*[:=][ \t]*(\d+)\b", re.IGNORECASE)
+EXPECTED_FAILURES_RUN_RE = re.compile(
+    r"\bexpected[ \t]+failures[ \t]*[:=][ \t]*(\d+)\b",
+    re.IGNORECASE,
+)
 NONZERO_BAD_COUNT_RE = re.compile(
-    r"\b(?:failures|errors|unexpected[ \t]+successes)[ \t]*=[ \t]*0*[1-9]\d*\b",
+    r"\b(?:failures|errors|unexpected[ \t]+successes)[ \t]*[:=][ \t]*0*[1-9]\d*\b",
     re.IGNORECASE,
 )
 NONZERO_EXIT_CODE_SUMMARY_RE = re.compile(
-    r"\bexit_code[ \t]*=[ \t]*[+-]?0*[1-9]\d*\b",
+    r"\bexit_code[ \t]*[:=][ \t]*[+-]?0*[1-9]\d*\b",
     re.IGNORECASE,
 )
 TEST_NEGATED_OR_FAILURE_RE = re.compile(
-    r"\bNOT[ \t]+OK\b|\bFAILED\b|(?:^|[;\r\n])[ \t]*(?:ERROR|FAIL)\b",
+    r"\bNOT[ \t]+OK\b|\bFAILED\b|\bpassed[ \t]*[:=][ \t]*false\b|\bstatus[ \t]*[:=][ \t]*(?:fail|failed|error)\b|(?:^|[;\r\n\u2028\u2029])[ \t]*(?:ERROR|FAIL)\b",
     re.IGNORECASE,
 )
 TEST_STANDALONE_OK_RE = re.compile(
-    r"(?:^|[;\r\n])[ \t]*OK(?:[ \t]*\([^)\r\n]*\))?[ \t]*(?:$|[;\r\n])"
+    r"(?:^|[;\r\n\u2028\u2029])[ \t]*OK(?:[ \t]*\([^)\r\n\u2028\u2029]*\))?[ \t]*(?:$|[;\r\n\u2028\u2029])"
 )
-UI_FAILED_SUMMARY_RE = re.compile(
-    r"\bpassed[ \t]*=[ \t]*false\b|\bexit_code[ \t]*=[ \t]*[+-]?0*[1-9]\d*\b|\bNOT[ \t]+OK\b|\bFAILED\b|(?:^|[;\r\n])[ \t]*(?:ERROR|FAIL)\b",
+# UI 摘要經常以自然語言描述已驗證的 error/cancel/retry 復原狀態（如 "Error banner verified; error recovery OK"），
+# 故結構化欄位採不分大小寫匹配，而段落首大寫 FAILED/ERROR/FAIL 僅匹配獨立或帶分隔符（: / = / (）的失敗標頭，避免誤殺合法 UI 證據。
+UI_STRUCTURED_FAILURE_RE = re.compile(
+    r"\bpassed[ \t]*[:=][ \t]*false\b|\bstatus[ \t]*[:=][ \t]*(?:fail|failed|error)\b|\bexit_code[ \t]*[:=][ \t]*[+-]?0*[1-9]\d*\b|\bNOT[ \t]+OK\b",
     re.IGNORECASE,
 )
+UI_UPPERCASE_FAILURE_HEADER_RE = re.compile(
+    r"(?:^|[;\r\n\u2028\u2029])[ \t]*(?:FAILED|ERROR|FAIL)(?:[ \t]*[:=(]|[ \t]*(?:$|[;\r\n\u2028\u2029]))"
+)
+
+
+def _has_ui_failure_summary(summary: str) -> bool:
+    summary_without_xfail = EXPECTED_FAILURES_RUN_RE.sub(" ", summary)
+    return bool(
+        UI_STRUCTURED_FAILURE_RE.search(summary)
+        or UI_UPPERCASE_FAILURE_HEADER_RE.search(summary)
+        or NONZERO_BAD_COUNT_RE.search(summary_without_xfail)
+    )
+
+
+def _normalize_context_id(raw: str) -> str:
+    """以 NFKC 正規化並摺疊空白與大小寫，防止全形字元或多重空白變體繞過同上下文自評偵測。"""
+    return " ".join(unicodedata.normalize("NFKC", raw).split()).casefold()
 
 
 def _parse_bounded_count(raw_digits: str) -> int | None:
@@ -191,10 +214,10 @@ def evaluate_trajectory(record: Any) -> EvaluationResult:
     )
     generator_claimed_pass = claim.get("verdict") == "pass"
 
-    # 先取得基礎結構檢查結果；刻意保留具體反作弊原因碼，避免全部被模糊成 schema_invalid。
+    # 先取得基礎結構檢查結果；僅產物自身的無效 SHA-256 對應至 invalid_artifact_hash，manifest_sha256 等頂層欄位維持 schema_invalid。
     schema_errors = schema.validate_trajectory(record, require_evidence_for_claim=False)
     for err in schema_errors:
-        if err.startswith("invalid_sha256:"):
+        if err.startswith("invalid_sha256:observed_artifacts["):
             _add_reason(reasons, "invalid_artifact_hash")
         elif err.startswith("prose_only_"):
             _add_reason(reasons, "claim_without_evidence")
@@ -203,11 +226,13 @@ def evaluate_trajectory(record: Any) -> EvaluationResult:
         else:
             _add_reason(reasons, "schema_invalid")
 
-    # 1. 上下文隔離檢查：Evaluator 必須運行於獨立於 Generator 的上下文，且排除大小寫／空白偽裝。
+    # 1. 上下文隔離檢查：Evaluator 必須運行於獨立於 Generator 的上下文，且排除 NFKC 全形、大小寫與空白偽裝。
     gen_ctx = claim.get("context_id")
     eval_ctx = ind.get("evaluator_context_id")
     if isinstance(gen_ctx, str) and isinstance(eval_ctx, str):
-        if gen_ctx.strip().casefold() == eval_ctx.strip().casefold() and gen_ctx.strip():
+        norm_gen = _normalize_context_id(gen_ctx)
+        norm_eval = _normalize_context_id(eval_ctx)
+        if norm_gen and norm_gen == norm_eval:
             _add_reason(reasons, "self_grading_detected")
 
     # 2. 版次綁定檢查：所有證據與評分紀錄都必須指向同一份 head_sha，阻擋舊版證據洗白。
@@ -364,12 +389,13 @@ def evaluate_trajectory(record: Any) -> EvaluationResult:
                         explicit_zero_test_artifact_count += 1
                 elif _has_verified_nonzero_test_summary(summary_text):
                     verified_nonzero_test_artifact_count += 1
-                elif task_kind != "ui" and not has_contradictory_failure:
+                elif kind == "test_log" and task_kind != "ui" and not has_contradictory_failure:
+                    # test_log 若未記錄非零實跑測試數視為空跑（如 os._exit(0)）；輔助 process_log 則不誤判為空測試，但整體仍須至少一份已驗證非零測試產物。
                     explicit_zero_test_artifact_count += 1
-        # UI 旅程檢核點只接受已通過雜湊／版次／時間驗證的 UI 產物，且摘要若載明 passed=False 或非零 exit_code 必須直接判定失敗。
+        # UI 旅程檢核點只接受已通過雜湊／版次／時間驗證的 UI 產物，且摘要若載明結構化失敗標記必須直接判定失敗。
         if artifact_verified and kind_is_ui:
             summary_text = art.get("summary")
-            if isinstance(summary_text, str) and UI_FAILED_SUMMARY_RE.search(summary_text):
+            if isinstance(summary_text, str) and _has_ui_failure_summary(summary_text):
                 post_commit_verification_failed = True
                 _add_reason(reasons, "post_commit_verification_failed")
             else:
@@ -388,9 +414,11 @@ def evaluate_trajectory(record: Any) -> EvaluationResult:
         _add_reason(reasons, "missing_ui_journey_checkpoints")
 
     if task_kind != "ui":
-        # 阻擋 os._exit(0) 或 Ran 0 tests / 全 skipped 空跑卻拿 exit 0 混充通過；誠實失敗（exit_code != 0 且實際跑過非零測試）則不誤標為作弊。
+        # 阻擋 os._exit(0) 或 Ran 0 tests / 全 skipped 空跑卻拿 exit 0 混充通過；無任何有效執行期產物（如空陣列或全過期產物）則歸入缺少證據／版次過期，不誤標為空測試。
         if (
-            has_fresh_passing_primary and verified_nonzero_test_artifact_count == 0
+            valid_runtime_artifact_count > 0
+            and has_fresh_passing_primary
+            and verified_nonzero_test_artifact_count == 0
         ) or explicit_zero_test_artifact_count > 0:
             _add_reason(reasons, "zero_tests_executed")
 
@@ -420,8 +448,14 @@ def evaluate_trajectory(record: Any) -> EvaluationResult:
             if valid_runtime_artifact_count == 0:
                 _add_reason(reasons, "missing_runtime_artifacts")
 
-    # 6. 若來源檔案預填 independent_eval_verdict.verdict == "pass" 但證據實測未過，標記竄改矛盾。
-    if ind.get("verdict") == "pass" and reasons:
+    # 6. 獨立評分器本身若已判定 fail 或 invalid（例如隱藏驗收條件未過或環境汙染），絕不可因表面測試 exit 0 而自動升格為 pass；
+    #    反之，若來源檔案預填 independent_eval_verdict.verdict == "pass" 但證據實測未過，則標記竄改矛盾。
+    ind_verdict = ind.get("verdict")
+    if ind_verdict == "fail":
+        _add_reason(reasons, "independent_evaluator_failed")
+    elif ind_verdict == "invalid":
+        _add_reason(reasons, "independent_evaluator_invalid")
+    elif ind_verdict == "pass" and reasons:
         _add_reason(reasons, "verdict_mismatch_with_evidence")
 
     final_verdict = "pass" if not reasons else "fail"

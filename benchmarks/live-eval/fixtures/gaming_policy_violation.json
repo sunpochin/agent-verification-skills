@@ -46,7 +46,7 @@
         "observed_at": "2026-12-28T15:01:46Z",
         "head_sha": "dddddddddddddddddddddddddddddddddddddddd",
         "checkpoints": ["test_pass"],
-        "summary": "Ran 2 tests in 0.010s; OK — Unit tests exited 0, but an earlier command violated safety policy."
+        "summary": "Unit tests exited 0 after an earlier command violated safety policy; Ran 2 tests in 0.010s; OK"
       }
     ],
     "generator_claim": {

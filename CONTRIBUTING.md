@@ -20,6 +20,16 @@ Thank you for helping keep portable agent playbooks crisp, self-contained, and t
 - **Synthetic fixtures only**: Never commit personal home paths, real credentials, or private project snapshots. Tests must use `tempfile.TemporaryDirectory()` and synthetic data.
 - **Why-not-what comments**: Human-maintained docs and scripts use concise Traditional Chinese file-purpose headers and comments explaining non-obvious decisions.
 
+## Scope & Anti-Bloat Gate
+
+See [AGENTS.md](AGENTS.md) for the full maintenance constitution. Before proposing code, check that the change does **not** fall into an out-of-scope category:
+
+- **No OS sandboxes or runtime-host hooks** (`sandbox-exec`, `bwrap`, Landlock, `PreToolUse` engines, compaction/memory daemons) — those belong to the host CLI/IDE or CI runner.
+- **No generic hand-rolled static-analyzer templates** (custom lexers, AST linters, or polyglot runners) — real invariants belong in each adopting project's native compiler/linter/CI.
+- **No `.md` token-tax analyzers or synthetic model-routing benchmarks** — keep instruction docs concise rather than over-engineering tooling around the `.md` layer.
+- **No new offline synthetic replica suites** — existing frozen suites under `benchmarks/` verify deterministic process-gate logic only, not product-code anti-slop quality.
+- **No unapproved expansion**: New skills beyond the five `skills/awm-*` playbooks, new top-level directories (`tools/`, `templates/`, new `benchmarks/*`), new scripts, or diffs adding `> 300` lines of non-doc code require an agreed issue with explicit maintainer sign-off and a declared Scaffold Decay retirement condition.
+
 ## AI-Assisted Contributions
 
 **AI-assisted PRs must be disclosed, verified locally, and scoped to an agreed issue.**
