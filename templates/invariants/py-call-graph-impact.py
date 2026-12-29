@@ -1411,6 +1411,8 @@ def _analyze_workspace(
                     )
                 )
 
+        checked_from_imports: set[tuple[str, str, int, int]] = set(info.from_imports.values())
+
         def visit_ast_container(
             node: ast.AST,
             shadowed: set[str],
@@ -1496,6 +1498,38 @@ def _analyze_workspace(
                     for kw in stmt.keywords:
                         visit_expr(kw.value, shadowed, enclosing_class, scoped_import_modules, scoped_from_imports)
                     visit_block(stmt.body, shadowed, stmt.name, scoped_import_modules, scoped_from_imports)
+                elif isinstance(stmt, ast.ImportFrom):
+                    # 一併稽核函式與巢狀區塊內的區域 `from pkg.mod import sym`，避免已刪除符號藏身區域匯入而漏報。
+                    if stmt.module != "__future__":
+                        resolved_mod = _resolve_relative_module(
+                            mod_name,
+                            info.is_package_init,
+                            stmt.level,
+                            stmt.module,
+                        )
+                        if resolved_mod is not None and resolved_mod in modules:
+                            imp_line = getattr(stmt, "lineno", 1)
+                            imp_col = getattr(stmt, "col_offset", 0) + 1
+                            for alias in stmt.names:
+                                if alias.name == "*":
+                                    continue
+                                key = (resolved_mod, alias.name, imp_line, imp_col)
+                                if key in checked_from_imports:
+                                    continue
+                                checked_from_imports.add(key)
+                                resolved_sym = _resolve_exported_symbol(modules, resolved_mod, alias.name)
+                                if resolved_sym is None:
+                                    violations.append(
+                                        ViolationRecord(
+                                            rule="unresolved-explicit-import",
+                                            file=info.file_rel,
+                                            line=imp_line,
+                                            column=imp_col,
+                                            snippet=_snippet_at(info.source_lines, imp_line),
+                                            message=f"Explicit import `{alias.name}` from `{resolved_mod}` does not match any symbol or re-export in `{modules[resolved_mod].file_rel}`.",
+                                            remediation=REMEDIATION_UNRESOLVED_IMPORT,
+                                        )
+                                    )
                 else:
                     visit_ast_container(stmt, shadowed, enclosing_class, scoped_import_modules, scoped_from_imports)
 
@@ -1933,7 +1967,7 @@ def main(argv: list[str] | None = None) -> int:
         cfg_path = Path(args.config)
         if not cfg_path.is_absolute():
             cfg_path = cwd / cfg_path
-        if cfg_path.is_symlink():
+        if _has_symlink_component_under_base(args.config, cwd) or cfg_path.is_symlink():
             rel_cfg = _display_rel(cfg_path, cwd)
             _emit_report(
                 as_json=as_json,
@@ -2091,7 +2125,7 @@ def main(argv: list[str] | None = None) -> int:
             dpath = Path(raw_diff_path)
             if not dpath.is_absolute():
                 dpath = diff_base / dpath
-            if dpath.is_symlink():
+            if _has_symlink_component_under_base(raw_diff_path, diff_base) or dpath.is_symlink():
                 rel_d = _display_rel(dpath, cwd)
                 _emit_report(
                     as_json=as_json,

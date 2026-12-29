@@ -559,6 +559,70 @@ class TsNoTypeAssertionsTemplateTests(unittest.TestCase):
         )
         self.assertEqual([v["line"] for v in violations], [3, 5, 6, 8])
 
+    def test_ecmascript_line_terminators_in_comments_strings_and_crlf_lines(self) -> None:
+        # 驗證單行註解在 CR、U+2028、U+2029 處結束，未跳脫 CR 可中斷字串，且合法 ES2019 字串內 U+2028/U+2029 不誤拆。
+        bad = self.workdir / "terminators.ts"
+        bad.write_bytes(
+            (
+                "// cmt\rconst a = x as User;\r\n"
+                "// ls\u2028const b = y as Admin;\n"
+                "// ps\u2029const c = z as Owner;\n"
+                'const s1 = "unterminated\rconst d = w as Guest;\n'
+                "const s2 = 'unterminated\rconst e = q as Role;\n"
+            ).encode("utf-8")
+        )
+        proc, payload = self.run_checker(str(bad))
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        violations = assert_valid_json_report(
+            self, payload, expected_invariant="ts-no-type-assertions", expected_ok=False
+        )
+        self.assertEqual([v["line"] for v in violations], [2, 4, 6, 8, 10])
+
+        clean = self.workdir / "clean_es2019.ts"
+        clean.write_bytes(
+            (
+                'export const ok1 = "a\u2028raw as Fake";\r\n'
+                "export const ok2 = 'b\u2029raw as Fake';\r\n"
+                "export const ok3 = ok1 as const;\r\n"
+            ).encode("utf-8")
+        )
+        ok_proc, ok_payload = self.run_checker(str(clean))
+        self.assertEqual(ok_proc.returncode, 0, ok_proc.stdout + ok_proc.stderr)
+        assert_valid_json_report(
+            self, ok_payload, expected_invariant="ts-no-type-assertions", expected_ok=True
+        )
+
+    def test_rejects_symlinked_diff_file_and_symlink_ancestors(self) -> None:
+        outside_dir = self.workdir / "outside"
+        outside_dir.mkdir()
+        diff_real = outside_dir / "change.diff"
+        diff_real.write_text(
+            "--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1,0 +1,1 @@\n+const x = y as User;\n",
+            encoding="utf-8",
+        )
+        (outside_dir / "target.ts").write_text("export const a = 1;\n", encoding="utf-8")
+        real_sibling = self.workdir / "real_sibling.ts"
+        real_sibling.write_text("export const b = 2;\n", encoding="utf-8")
+
+        link_dir = self.workdir / "link_dir"
+        link_dir.symlink_to(outside_dir)
+        link_diff = self.workdir / "linked.diff"
+        link_diff.symlink_to(diff_real)
+
+        for args in (
+            ("--diff", str(link_diff)),
+            ("--diff", str(link_dir / "change.diff")),
+            (str(link_dir / "target.ts"),),
+            (str(link_dir / ".." / "real_sibling.ts"),),
+        ):
+            proc, payload = self.run_checker(*args)
+            self.assertEqual(proc.returncode, 1, f"Expected symlink rejection for {args}: {proc.stdout}")
+            violations = assert_valid_json_report(
+                self, payload, expected_invariant="ts-no-type-assertions", expected_ok=False
+            )
+            self.assertEqual(violations[0]["rule"], "symlink-rejected")
+            self.assertTrue(payload["skippedSymlinks"])
+
 
 @unittest.skipUnless(NODE_BIN is not None, "Node.js >= 18 is required to execute .mjs invariant templates")
 class TsPureCoreBoundaryTemplateTests(unittest.TestCase):
@@ -1051,6 +1115,205 @@ class TsPureCoreBoundaryTemplateTests(unittest.TestCase):
         self.assertEqual(len(violations), 1)
         self.assertEqual(violations[0]["rule"], "non-literal-dynamic-import")
         self.assertEqual(violations[0]["line"], 3)
+
+    def test_ecmascript_line_terminators_in_pure_core_lexer(self) -> None:
+        bad = self.pure_dir / "terminators.ts"
+        bad.write_bytes(
+            (
+                '// cmt\rimport "node:fs";\r\n'
+                '// ls\u2028import "node:http";\n'
+                '// ps\u2029import "node:net";\n'
+                'const s1 = "unterminated\rconst a = fetch;\n'
+                "const s2 = 'unterminated\rconst b = process;\n"
+                "export { s1, s2, a, b };\n"
+            ).encode("utf-8")
+        )
+        proc, payload = self.run_checker("--pure-dir", str(self.pure_dir))
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        violations = assert_valid_json_report(
+            self, payload, expected_invariant="ts-pure-core-boundary", expected_ok=False
+        )
+        self.assertEqual([v["line"] for v in violations], [2, 4, 6, 8, 10])
+        self.assertEqual(
+            [v["rule"] for v in violations],
+            [
+                "forbidden-import",
+                "forbidden-import",
+                "forbidden-import",
+                "forbidden-global",
+                "forbidden-global",
+            ],
+        )
+
+        # ES2019 字串字面值內合法原始 U+2028/U+2029 不應被誤當成註解結尾而露出假匯入。
+        clean_dir = self.workdir / "clean_pure"
+        clean_dir.mkdir()
+        (clean_dir / "ok.ts").write_bytes(
+            (
+                'export const msg1 = "line\u2028import \'node:fs\'";\r\n'
+                "export const msg2 = 'line\u2029fetch(url)';\r\n"
+            ).encode("utf-8")
+        )
+        ok_proc, ok_payload = self.run_checker("--pure-dir", str(clean_dir))
+        self.assertEqual(ok_proc.returncode, 0, ok_proc.stdout + ok_proc.stderr)
+        assert_valid_json_report(
+            self, ok_payload, expected_invariant="ts-pure-core-boundary", expected_ok=True
+        )
+
+    def test_blocks_percent_encoded_query_hash_and_unnormalized_allowed_imports(self) -> None:
+        (self.pure_dir / "esm_bypass.ts").write_text(
+            "\n".join(
+                [
+                    'import a from "./%2e%2e/adapters/db.js";',
+                    'import b from "%2e%2e/adapters/db.js";',
+                    'import c from "./foo%2f..%2f..%2fadapters/db.js";',
+                    'import d from "./foo%5c..%5cadapters/db.js";',
+                    'import e from "./safe.js%00.ts";',
+                    'import f from "./broken%ZZ.js";',
+                    'import g from "node:%66s";',
+                    'import h from "node:fs%2fpromises";',
+                    'import i from "node:fs?cachebust=1";',
+                    'import j from "node:http#section";',
+                    'import k from "../adapters/db.js?v=1#top";',
+                    'import l from "./pure/../../adapters/db.js?v=1";',
+                    'import m from "./pure/../adapters/db.js";',
+                    'import n from "file:///pure/%2e%2e/secret.js";',
+                    'import ok from "./pure/sub/../ok.js";',
+                    "export { a, b, c, d, e, f, g, h, i, j, k, l, m, n, ok };",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        proc, payload = self.run_checker(
+            "--pure-dir",
+            str(self.pure_dir),
+            "--allowed-imports",
+            "./pure,file:///pure",
+            "--forbidden-imports",
+            "../adapters,./adapters",
+        )
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        violations = assert_valid_json_report(
+            self, payload, expected_invariant="ts-pure-core-boundary", expected_ok=False
+        )
+        # 1..14 全部必須攔截，僅第 15 行合法正規化後的 `./pure/ok.js` 放行。
+        self.assertEqual([v["line"] for v in violations], list(range(1, 15)))
+        self.assertTrue(all(v["rule"] == "forbidden-import" for v in violations))
+
+        # 搭配 --disallow-parent-escape（不依賴 --forbidden-imports）仍須阻擋編碼與未正規化逃逸。
+        esc_dir = self.workdir / "esc_pure"
+        esc_dir.mkdir()
+        (esc_dir / "esc.ts").write_text(
+            "\n".join(
+                [
+                    'import x from "./%2e%2e/adapters/db.js";',
+                    'import y from "./pure/../../adapters/db.js?v=1";',
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        esc_proc, esc_payload = self.run_checker(
+            "--pure-dir",
+            str(esc_dir),
+            "--allowed-imports",
+            "./pure",
+            "--disallow-parent-escape",
+        )
+        self.assertEqual(esc_proc.returncode, 1, esc_proc.stdout + esc_proc.stderr)
+        esc_violations = assert_valid_json_report(
+            self, esc_payload, expected_invariant="ts-pure-core-boundary", expected_ok=False
+        )
+        self.assertEqual([v["rule"] for v in esc_violations], ["relative-import-escape", "relative-import-escape"])
+
+    def test_enforces_forbidden_global_require_on_local_and_receiver_calls(self) -> None:
+        (self.pure_dir / "req.ts").write_text(
+            "\n".join(
+                [
+                    "export function loadAll() {",
+                    '  const a = require("./a.js");',
+                    '  const b = \\u0072equire("./a.js");',
+                    '  const c = globalThis.require("./a.js");',
+                    '  const d = window.require("./a.js");',
+                    '  const e = self.require("./a.js");',
+                    '  const f = global.require("./a.js");',
+                    '  const g = globalThis?.require?.("./a.js");',
+                    "  return { a, b, c, d, e, f, g };",
+                    "}",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        proc, payload = self.run_checker("--pure-dir", str(self.pure_dir))
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        violations = assert_valid_json_report(
+            self, payload, expected_invariant="ts-pure-core-boundary", expected_ok=False
+        )
+        self.assertEqual([v["line"] for v in violations], [2, 3, 4, 5, 6, 7, 8])
+        self.assertTrue(all(v["rule"] == "forbidden-global" for v in violations))
+
+        # 顯式 --no-defaults（清空 forbiddenGlobals）時，允許純 require("./a.js") 僅受 specifier 邊界約束。
+        no_def_dir = self.workdir / "no_def"
+        no_def_dir.mkdir()
+        (no_def_dir / "local_req.ts").write_text('const a = require("./a.js");\nexport { a };\n', encoding="utf-8")
+        ok_proc, ok_payload = self.run_checker("--pure-dir", str(no_def_dir), "--no-defaults")
+        self.assertEqual(ok_proc.returncode, 0, ok_proc.stdout + ok_proc.stderr)
+        assert_valid_json_report(
+            self, ok_payload, expected_invariant="ts-pure-core-boundary", expected_ok=True
+        )
+
+        # 若 --no-defaults 但顯式禁用 globalThis，仍不可透過 globalThis.require("./a.js") 繞過。
+        carrier_dir = self.workdir / "carrier_req"
+        carrier_dir.mkdir()
+        (carrier_dir / "carrier.ts").write_text(
+            'const a = globalThis.require("./a.js");\nexport { a };\n', encoding="utf-8"
+        )
+        car_proc, car_payload = self.run_checker(
+            "--pure-dir", str(carrier_dir), "--no-defaults", "--forbidden-globals", "globalThis"
+        )
+        self.assertEqual(car_proc.returncode, 1, car_proc.stdout + car_proc.stderr)
+        car_violations = assert_valid_json_report(
+            self, car_payload, expected_invariant="ts-pure-core-boundary", expected_ok=False
+        )
+        self.assertEqual(car_violations[0]["rule"], "forbidden-global")
+
+    def test_rejects_symlinked_config_and_ancestor_dirs(self) -> None:
+        outside = self.workdir / "outside_cfg"
+        outside.mkdir()
+        real_cfg = outside / "cfg.json"
+        real_cfg.write_text(json.dumps({"pureDirs": [str(self.pure_dir)]}), encoding="utf-8")
+        (outside / "mod.ts").write_text("export const x = 1;\n", encoding="utf-8")
+        real_file = self.pure_dir / "real.ts"
+        real_file.write_text("export const y = 2;\n", encoding="utf-8")
+
+        link_dir = self.workdir / "link_dir"
+        link_dir.symlink_to(outside)
+        link_cfg = self.workdir / "linked_cfg.json"
+        link_cfg.symlink_to(real_cfg)
+
+        dotdot_cfg = self.workdir / "dotdot_cfg.json"
+        dotdot_cfg.write_text(
+            json.dumps({"pureFiles": [str(link_dir / ".." / "src" / "core" / "real.ts")]}),
+            encoding="utf-8",
+        )
+
+        for args in (
+            ("--config", str(link_cfg)),
+            ("--config", str(link_dir / "cfg.json")),
+            ("--pure-dir", str(link_dir)),
+            ("--pure-files", str(link_dir / "mod.ts")),
+            ("--pure-files", str(link_dir / ".." / "src" / "core" / "real.ts")),
+            ("--config", str(dotdot_cfg)),
+        ):
+            proc, payload = self.run_checker(*args)
+            self.assertEqual(proc.returncode, 1, f"Expected symlink rejection for {args}: {proc.stdout}")
+            violations = assert_valid_json_report(
+                self, payload, expected_invariant="ts-pure-core-boundary", expected_ok=False
+            )
+            self.assertEqual(violations[0]["rule"], "symlink-rejected")
+            self.assertTrue(payload["skippedSymlinks"])
 
 
 class PyImportBoundaryTemplateTests(unittest.TestCase):
@@ -1828,6 +2091,41 @@ class PyImportBoundaryTemplateTests(unittest.TestCase):
         cfg_violations = cfg_payload["violations"]
         assert isinstance(cfg_violations, list)
         self.assertEqual(cfg_violations[0]["rule"], "symlink-rejected")
+
+    def test_rejects_symlinked_config_and_ancestor_dotdot_paths(self) -> None:
+        outside_dir = self.workdir / "outside_cfg"
+        outside_dir.mkdir()
+        (outside_dir / "mod.py").write_text("VALUE = 1\n", encoding="utf-8")
+        real_cfg = outside_dir / "cfg.json"
+        real_cfg.write_text(json.dumps({"pureDirs": [str(self.pure_dir)]}), encoding="utf-8")
+        real_py = self.pure_dir / "ok.py"
+        real_py.write_text("VALUE = 2\n", encoding="utf-8")
+
+        link_dir = self.workdir / "link_cfg_dir"
+        link_dir.symlink_to(outside_dir)
+        link_cfg = self.workdir / "linked_cfg.json"
+        link_cfg.symlink_to(real_cfg)
+
+        for args in (
+            ("--config", str(link_cfg)),
+            ("--config", str(link_dir / "cfg.json")),
+            ("--pure-file", str(link_dir / ".." / "src" / "core" / "ok.py")),
+            ("--pure-dir", str(link_dir / ".." / "src" / "core")),
+        ):
+            proc, payload = self.run_cli(*args)
+            self.assertEqual(proc.returncode, 1, f"Expected symlink rejection for {args}: {proc.stdout}")
+            violations = assert_valid_json_report(
+                self, payload, expected_invariant="py-import-boundary", expected_ok=False
+            )
+            self.assertEqual(violations[0]["rule"], "symlink-rejected")
+            self.assertTrue(payload["skippedSymlinks"])
+
+        # 合法非符號連結目標（含 macOS /var -> /private/var）維持放行。
+        ok_proc, ok_payload = self.run_cli("--pure-file", str(real_py))
+        self.assertEqual(ok_proc.returncode, 0, ok_proc.stdout + ok_proc.stderr)
+        assert_valid_json_report(
+            self, ok_payload, expected_invariant="py-import-boundary", expected_ok=True
+        )
 
 
 class PyCallGraphImpactTemplateTests(unittest.TestCase):
@@ -2937,6 +3235,51 @@ class PyCallGraphImpactTemplateTests(unittest.TestCase):
         self.assertIs(payload.get("ok"), False)
         self.assertTrue(str(payload.get("error", "")).strip())
 
+    def test_rejects_symlink_ancestors_for_config_and_diff_and_checks_local_from_imports(self) -> None:
+        (self.src_dir / "billing" / "__init__.py").write_text("", encoding="utf-8")
+        (self.src_dir / "billing" / "calc.py").write_text("def alive():\n    return 1\n", encoding="utf-8")
+        (self.src_dir / "billing" / "caller.py").write_text(
+            "def run():\n    from billing.calc import deleted_sym\n    return deleted_sym()\n",
+            encoding="utf-8",
+        )
+
+        # P2: 函式內區域 `from billing.calc import deleted_sym` 亦須觸發 unresolved-explicit-import。
+        local_proc, local_payload = self.run_cli("--scan-dir", str(self.src_dir))
+        self.assertEqual(local_proc.returncode, 1, local_proc.stdout + local_proc.stderr)
+        local_violations = assert_valid_json_report(
+            self, local_payload, expected_invariant="py-call-graph-impact", expected_ok=False
+        )
+        self.assertEqual([v["rule"] for v in local_violations], ["unresolved-explicit-import"])
+        self.assertEqual(local_violations[0]["line"], 2)
+
+        outside_dir = self.workdir / "outside_meta"
+        outside_dir.mkdir()
+        real_cfg = outside_dir / "cfg.json"
+        real_cfg.write_text(json.dumps({"scanDirs": [str(self.src_dir)]}), encoding="utf-8")
+        real_diff = outside_dir / "p.diff"
+        real_diff.write_text("", encoding="utf-8")
+        link_dir = self.workdir / "link_meta"
+        link_dir.symlink_to(outside_dir)
+
+        cfg_with_linked_diff = self.workdir / "cfg_diff_sym.json"
+        cfg_with_linked_diff.write_text(
+            json.dumps({"scanDirs": [str(self.src_dir)], "diffFile": "link_meta/p.diff"}),
+            encoding="utf-8",
+        )
+
+        for args in (
+            ("--config", str(link_dir / "cfg.json")),
+            ("--scan-dir", str(self.src_dir), "--diff", str(link_dir / "p.diff")),
+            ("--config", str(cfg_with_linked_diff)),
+        ):
+            proc, payload = self.run_cli(*args)
+            self.assertEqual(proc.returncode, 1, f"Expected symlink rejection for {args}: {proc.stdout}")
+            violations = assert_valid_json_report(
+                self, payload, expected_invariant="py-call-graph-impact", expected_ok=False
+            )
+            self.assertEqual(violations[0]["rule"], "symlink-rejected")
+            self.assertTrue(payload["skippedSymlinks"])
+
 
 @unittest.skipUnless(NODE_BIN is not None, "Node.js >= 18 is required to execute run-invariants.mjs")
 class RunInvariantsRunnerTemplateTests(unittest.TestCase):
@@ -3456,6 +3799,44 @@ class RunInvariantsRunnerTemplateTests(unittest.TestCase):
             expected_ok=False,
         )
         self.assertEqual(mal_violations[0]["rule"], "malformed-step:step-failed")
+
+        # 4) 驗證 resolved --base-dir 搭配未展開系統前綴之 --config（如 macOS /var vs /private/var）可正常判定為工作區內，
+        # 且工作區內符號連結設定檔父目錄仍會被 symlink-rejected 攔截。
+        ok_child = self.inv_dir / "ok_child.mjs"
+        ok_child.write_text(
+            "console.log(JSON.stringify({ ok: true, checkedFiles: 1, violations: [] }));\n",
+            encoding="utf-8",
+        )
+        prefix_cfg = self.repo_dir / "prefix_ok.json"
+        prefix_cfg.write_text(
+            json.dumps(
+                {
+                    "steps": [
+                        {
+                            "id": "ok-step",
+                            "runtime": "node",
+                            "script": "scripts/invariants/ok_child.mjs",
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        prefix_ok_proc, prefix_ok_payload = self.run_runner(
+            "--config", str(prefix_cfg), "--base-dir", str(self.repo_dir.resolve())
+        )
+        self.assertEqual(prefix_ok_proc.returncode, 0, prefix_ok_proc.stderr + prefix_ok_proc.stdout)
+        assert_valid_json_report(
+            self, prefix_ok_payload, expected_invariant="run-invariants", expected_ok=True
+        )
+        prefix_sym_proc, prefix_sym_payload = self.run_runner(
+            "--config", str(linked_cfg_dir / "invariants.json"), "--base-dir", str(self.repo_dir.resolve())
+        )
+        self.assertEqual(prefix_sym_proc.returncode, 1, prefix_sym_proc.stderr + prefix_sym_proc.stdout)
+        prefix_sym_violations = assert_valid_json_report(
+            self, prefix_sym_payload, expected_invariant="run-invariants", expected_ok=False
+        )
+        self.assertEqual(prefix_sym_violations[0]["rule"], "symlink-rejected")
 
 
 if __name__ == "__main__":

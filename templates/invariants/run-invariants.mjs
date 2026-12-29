@@ -47,6 +47,25 @@ function isPathOutsideBase(relPath) {
   );
 }
 
+// macOS 將 /var、/tmp、/etc 設為指向 private/* 的系統符號連結；僅正規化系統前綴，不展開使用者目錄下的任何符號連結。
+function stripMacPlatformPrefix(absPath) {
+  if (process.platform !== 'darwin') return absPath;
+  for (const prefix of ['/var', '/tmp', '/etc']) {
+    if (absPath === prefix || absPath.startsWith(`${prefix}/`)) {
+      try {
+        const target = fs.readlinkSync(prefix);
+        const name = prefix.slice(1);
+        if (target === `private/${name}` || target === `/private/${name}`) {
+          return `/private${absPath}`;
+        }
+      } catch {
+        return absPath;
+      }
+    }
+  }
+  return absPath;
+}
+
 // 逐層以 lstatSync 檢查自 baseDir 至 targetPath 的每一段是否包含符號連結，且確認不逃逸 baseDir 邊界（同時放行如 `..data` 等合法前綴名稱）。
 function inspectBoundaryPath(targetPath, baseDir) {
   const resolvedBase = fs.realpathSync(baseDir);
@@ -297,11 +316,14 @@ export function main(argv = process.argv.slice(2)) {
   const realBaseDir = fs.realpathSync(resolvedBaseDir);
   const relConfigFromAbs = path.relative(path.resolve(resolvedBaseDir), absConfig);
   const relConfigFromReal = path.relative(realBaseDir, absConfig);
+  const relConfigFromPrefix = path.relative(realBaseDir, stripMacPlatformPrefix(absConfig));
   const configRelForBoundary = !isPathOutsideBase(relConfigFromAbs)
     ? relConfigFromAbs
     : !isPathOutsideBase(relConfigFromReal)
       ? relConfigFromReal
-      : null;
+      : !isPathOutsideBase(relConfigFromPrefix)
+        ? relConfigFromPrefix
+        : null;
 
   const configCheck =
     configRelForBoundary === null

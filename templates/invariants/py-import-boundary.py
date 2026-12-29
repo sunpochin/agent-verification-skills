@@ -9,7 +9,6 @@ import io
 import json
 import os
 import sys
-import tempfile
 import tokenize
 from pathlib import Path
 
@@ -1291,6 +1290,59 @@ def scan_python_source(
     )
 
 
+class SymlinkRejectedError(Exception):
+    """在讀取設定檔前攔截符號連結或符號連結祖先目錄，以便統一回傳 exit 1 與 symlink-rejected。"""
+
+    def __init__(self, path: Path) -> None:
+        super().__init__(f"Symlinked config file or ancestor directory is rejected: {path}")
+        self.path = path
+
+
+def _is_platform_symlink_prefix(path: Path) -> bool:
+    # macOS 系統將 /var、/tmp、/etc 設為指向 private/* 的符號連結；僅在非最終元件且目標符合系統約定時放行。
+    if sys.platform != "darwin":
+        return False
+    if path not in (Path("/var"), Path("/tmp"), Path("/etc")):
+        return False
+    try:
+        target = os.readlink(path)
+    except OSError:
+        return False
+    return target in (f"private/{path.name}", f"/private/{path.name}")
+
+
+def _find_symlink_component(raw_or_path: Path, base_dir: Path | None = None) -> Path | None:
+    # 不先 resolve，逐層檢查使用者供應的每一段路徑元件，避免工作區外或中間符號連結祖先目錄繞過拒讀。
+    if not raw_or_path.is_absolute():
+        cursor = base_dir if base_dir is not None else Path(".")
+        for part in raw_or_path.parts:
+            if part in ("", "."):
+                continue
+            cursor = cursor / part
+            if part == "..":
+                continue
+            if cursor.is_symlink():
+                return cursor
+        return None
+
+    parts = raw_or_path.parts
+    if not parts:
+        return None
+    cursor = Path(parts[0])
+    for idx, part in enumerate(parts[1:], start=1):
+        if part in ("", "."):
+            continue
+        cursor = cursor / part
+        if part == "..":
+            continue
+        is_final = idx == len(parts) - 1
+        if cursor.is_symlink():
+            if not is_final and _is_platform_symlink_prefix(cursor):
+                continue
+            return cursor
+    return None
+
+
 def collect_python_targets(
     pure_dirs: list[Path],
     pure_files: list[Path],
@@ -1318,44 +1370,14 @@ def collect_python_targets(
         )
 
     def find_symlink_boundary(target: Path, *, is_dir_target: bool) -> Path | None:
-        # 先檢查目標本身與明確檔案的邊界目錄（target.parent），再依相對或受信任基準檢查前置路徑元件，避免在 macOS 誤觸 `/var -> /private/var`。
+        # 不論目標是否在 cwd/tempdir/config_base 之下，一律逐層檢查路徑元件（保留 macOS 系統根前綴例外）。
+        _ = config_base
+        _ = is_dir_target
+        hit = _find_symlink_component(target)
+        if hit is not None:
+            return hit
         if not is_dir_target and target.parent.is_symlink():
             return target.parent
-        if not target.is_absolute():
-            cursor = Path(".")
-            parts = target.parts if is_dir_target else target.parts[:-1]
-            for part in parts:
-                if part in ("", "."):
-                    continue
-                cursor = cursor / part
-                if cursor.is_symlink():
-                    return cursor
-            return target if target.is_symlink() else None
-
-        trusted_bases: list[Path] = []
-        if config_base is not None:
-            trusted_bases.append(config_base)
-        for candidate_base in (Path.cwd(), Path(tempfile.gettempdir())):
-            trusted_bases.append(candidate_base)
-            try:
-                resolved_base = candidate_base.resolve()
-            except OSError:
-                resolved_base = candidate_base
-            if resolved_base not in trusted_bases:
-                trusted_bases.append(resolved_base)
-
-        for base in trusted_bases:
-            if target.is_relative_to(base):
-                rel_parts = target.relative_to(base).parts
-                parts = rel_parts if is_dir_target else rel_parts[:-1]
-                cursor = base
-                for part in parts:
-                    if part in ("", "."):
-                        continue
-                    cursor = cursor / part
-                    if cursor.is_symlink():
-                        return cursor
-                break
         return target if target.is_symlink() else None
 
     for pure_dir in pure_dirs:
@@ -1499,6 +1521,11 @@ def resolve_configuration(args: argparse.Namespace) -> dict[str, object]:
 
     if args.config:
         cfg_path = Path(args.config)
+        symlink_hit = _find_symlink_component(cfg_path)
+        if symlink_hit is not None:
+            raise SymlinkRejectedError(symlink_hit)
+        if cfg_path.is_symlink():
+            raise SymlinkRejectedError(cfg_path)
         raw = json.loads(cfg_path.read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
             raise ValueError("Configuration JSON root must be an object.")
@@ -1594,6 +1621,37 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         cfg = resolve_configuration(args)
+    except SymlinkRejectedError as exc:
+        link_str = str(exc.path)
+        violation = {
+            "rule": "symlink-rejected",
+            "file": link_str,
+            "line": 1,
+            "column": 1,
+            "snippet": "",
+            "message": f"Refusing to load symlinked config file or ancestor `{link_str}`.",
+            "remediation": REMEDIATION_SYMLINK,
+        }
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "invariant": "py-import-boundary",
+                        "checkedFiles": 0,
+                        "skippedSymlinks": [link_str],
+                        "violations": [violation],
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            print(
+                f"{violation['file']}:1:1 [{violation['rule']}] {violation['message']}",
+                file=sys.stderr,
+            )
+            print(f"  Remediation: {violation['remediation']}", file=sys.stderr)
+        return 1
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         return _emit_error(args.json, str(exc))
 

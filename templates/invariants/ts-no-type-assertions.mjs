@@ -209,6 +209,60 @@ function readIdentCharWidth(source, idx, isStart) {
  * 讀取一般識別字字元或 ECMAScript `\uXXXX` / `\u{...}` 識別字跳脫；
  * 非法跳脫回傳 `{ ok: false, width }` 以強制 fail-closed，防止 `x \u0061s Foo` 繞過檢查。
  */
+// ECMAScript 行終止符號：除 LF/CR 外，U+2028 與 U+2029 在單行註解、正規表示式與識別字跳脫中也一律視為換行。
+function isLineTerminator(ch) {
+  return ch === "\n" || ch === "\r" || ch === "\u2028" || ch === "\u2029";
+}
+
+function isPlatformSymlinkPrefix(candidatePath) {
+  // macOS 將 /var、/tmp、/etc 設為指向 private/* 的系統符號連結；僅在非最終元件且目標符合系統約定時放行。
+  if (process.platform !== "darwin") return false;
+  if (
+    candidatePath !== "/var" &&
+    candidatePath !== "/tmp" &&
+    candidatePath !== "/etc"
+  ) {
+    return false;
+  }
+  try {
+    const target = fs.readlinkSync(candidatePath);
+    const name = path.posix.basename(candidatePath);
+    return target === `private/${name}` || target === `/private/${name}`;
+  } catch {
+    return false;
+  }
+}
+
+function findSymlinkComponent(rawPath, baseDir = process.cwd()) {
+  // 不先 realpath，逐層檢查使用者供應的每一段路徑元件，防止符號連結祖先目錄（含 `link/../real`）繞過拒讀。
+  const isAbs = path.isAbsolute(rawPath);
+  const parsed = path.parse(rawPath);
+  const rest = isAbs ? rawPath.slice(parsed.root.length) : rawPath;
+  const parts = rest.split(/[\\/]+/).filter(Boolean);
+  let cursor = isAbs ? parsed.root : baseDir;
+
+  for (let idx = 0; idx < parts.length; idx += 1) {
+    const part = parts[idx];
+    if (part === ".") continue;
+    cursor = path.join(cursor, part);
+    if (part === "..") continue;
+    const isFinal = idx === parts.length - 1;
+    let st;
+    try {
+      st = fs.lstatSync(cursor);
+    } catch {
+      return null;
+    }
+    if (st.isSymbolicLink()) {
+      if (!isFinal && isPlatformSymlinkPrefix(cursor)) {
+        continue;
+      }
+      return isAbs ? cursor : path.relative(baseDir, cursor) || part;
+    }
+  }
+  return null;
+}
+
 function readIdentUnit(source, idx, isStart) {
   if (source[idx] !== "\\") {
     const cp = source.codePointAt(idx);
@@ -221,13 +275,13 @@ function readIdentUnit(source, idx, isStart) {
 
   const n = source.length;
   if (source[idx + 1] !== "u") {
-    const step = idx + 1 < n && source[idx + 1] !== "\n" && source[idx + 1] !== "\r" ? 2 : 1;
+    const step = idx + 1 < n && !isLineTerminator(source[idx + 1]) ? 2 : 1;
     return { ok: false, width: step };
   }
 
   if (source[idx + 2] === "{") {
     let k = idx + 3;
-    while (k < n && source[k] !== "}" && source[k] !== "\n" && source[k] !== "\r") {
+    while (k < n && source[k] !== "}" && !isLineTerminator(source[k])) {
       k += 1;
     }
     if (k >= n || source[k] !== "}") {
@@ -249,7 +303,7 @@ function readIdentUnit(source, idx, isStart) {
   }
 
   let end = idx + 2;
-  while (end < Math.min(n, idx + 6) && source[end] !== "\n" && source[end] !== "\r") {
+  while (end < Math.min(n, idx + 6) && !isLineTerminator(source[end])) {
     end += 1;
   }
   const hex = source.slice(idx + 2, end);
@@ -345,11 +399,11 @@ function canStartType(tok) {
 function scanRegexEnd(source, slashIdx) {
   const n = source.length;
   let i = slashIdx + 1;
-  if (i >= n || source[i] === "\n" || source[i] === "\r") return -1;
+  if (i >= n || isLineTerminator(source[i])) return -1;
   let inClass = false;
   while (i < n) {
     const ch = source[i];
-    if (ch === "\n" || ch === "\r") return -1;
+    if (isLineTerminator(ch)) return -1;
     if (ch === "\\") {
       i += 2;
       continue;
@@ -688,7 +742,13 @@ export function tokenizeTypeScript(source) {
   const advanceUnits = (units) => {
     let end = Math.min(n, i + units);
     while (i < end) {
-      if (source[i] === "\n") {
+      const cur = source[i];
+      if (cur === "\r") {
+        // CRLF 視為單一換行，避免把 Windows 檔案的行號誤計成兩倍。
+        line += 1;
+        col = 1;
+        i += source[i + 1] === "\n" ? 2 : 1;
+      } else if (cur === "\n" || cur === "\u2028" || cur === "\u2029") {
         line += 1;
         col = 1;
         i += 1;
@@ -750,13 +810,13 @@ export function tokenizeTypeScript(source) {
   while (i < n) {
     const ch = source[i];
 
-    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
+    if (ch === " " || ch === "\t" || isLineTerminator(ch)) {
       advanceUnits(1);
       continue;
     }
 
     if (ch === "/" && source[i + 1] === "/") {
-      while (i < n && source[i] !== "\n") advanceUnits(1);
+      while (i < n && !isLineTerminator(source[i])) advanceUnits(1);
       continue;
     }
 
@@ -775,7 +835,8 @@ export function tokenizeTypeScript(source) {
       const startCol = col;
       const startIdx = i;
       advanceUnits(1);
-      while (i < n && source[i] !== quote && source[i] !== "\n") {
+      // 單引號與雙引號字串在未跳脫 CR/LF 處必須停止；ES2019 起原始 U+2028/U+2029 可合法出現在字串內。
+      while (i < n && source[i] !== quote && source[i] !== "\n" && source[i] !== "\r") {
         advanceUnits(source[i] === "\\" ? 2 : 1);
       }
       if (i < n && source[i] === quote) advanceUnits(1);
@@ -1530,7 +1591,7 @@ export function scanSourceForTypeAssertions(
   filePath,
   { allowedLines = null, lineNumberMap = null } = {}
 ) {
-  const lines = source.split(/\r?\n/);
+  const lines = source.split(/\r\n|\r|\n|\u2028|\u2029/);
   const tokens = tokenizeTypeScript(source);
   const violations = [];
   const braceStack = [];
@@ -1945,6 +2006,20 @@ function collectFiles(targets) {
   };
 
   for (const target of targets) {
+    const symlinkHit = findSymlinkComponent(target, process.cwd());
+    if (symlinkHit !== null) {
+      skippedSymlinks.push(symlinkHit);
+      violations.push({
+        rule: "symlink-rejected",
+        file: symlinkHit,
+        line: 1,
+        column: 1,
+        snippet: "",
+        message: "Symlinked file, directory, or ancestor directory is not followed during invariant scanning.",
+        remediation: REMEDIATION_SYMLINK,
+      });
+      continue;
+    }
     visit(target, true);
   }
   return { files, skippedSymlinks, violations };
@@ -2092,6 +2167,27 @@ function main() {
 
   try {
     if (opts.stdinDiff || opts.diffFile) {
+      if (opts.diffFile) {
+        const symlinkHit = findSymlinkComponent(opts.diffFile, process.cwd());
+        if (symlinkHit !== null) {
+          return emitReport({
+            json: opts.json,
+            checkedFiles: 0,
+            skippedSymlinks: [symlinkHit],
+            violations: [
+              {
+                rule: "symlink-rejected",
+                file: symlinkHit,
+                line: 1,
+                column: 1,
+                snippet: "",
+                message: `Refusing to read symlinked diff file or ancestor \`${symlinkHit}\`.`,
+                remediation: REMEDIATION_SYMLINK,
+              },
+            ],
+          });
+        }
+      }
       const diffText = opts.stdinDiff
         ? fs.readFileSync(0, "utf8")
         : fs.readFileSync(opts.diffFile, "utf8");

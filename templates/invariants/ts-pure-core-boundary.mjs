@@ -218,6 +218,68 @@ function readIdentCharWidth(source, idx, isStart) {
  * 解碼 ECMAScript 識別字中的 `\uXXXX` 與 `\u{...}` Unicode 跳脫，
  * 攔截 `\u0066etch`、`\u0070rocess`、`globalThis.\u0070rocess` 等詞法繞過；遇到損壞跳脫回傳 `ok: false` 以 fail-closed 舉報違規。
  */
+// ECMAScript 行終止符號：除 LF/CR 外，U+2028 與 U+2029 在單行註解、正規表示式與識別字跳脫中也一律視為換行。
+function isLineTerminator(ch) {
+  return ch === "\n" || ch === "\r" || ch === "\u2028" || ch === "\u2029";
+}
+
+class SymlinkRejectedError extends Error {
+  constructor(linkPath, message) {
+    super(message);
+    this.name = "SymlinkRejectedError";
+    this.linkPath = linkPath;
+  }
+}
+
+function isPlatformSymlinkPrefix(candidatePath) {
+  // macOS 將 /var、/tmp、/etc 設為指向 private/* 的系統符號連結；僅在非最終元件且目標符合系統約定時放行。
+  if (process.platform !== "darwin") return false;
+  if (
+    candidatePath !== "/var" &&
+    candidatePath !== "/tmp" &&
+    candidatePath !== "/etc"
+  ) {
+    return false;
+  }
+  try {
+    const target = fs.readlinkSync(candidatePath);
+    const name = path.posix.basename(candidatePath);
+    return target === `private/${name}` || target === `/private/${name}`;
+  } catch {
+    return false;
+  }
+}
+
+function findSymlinkComponent(rawPath, baseDir = process.cwd()) {
+  // 不先 realpath，逐層檢查使用者供應的每一段路徑元件，防止符號連結祖先目錄（含 `link/../real`）繞過拒讀。
+  const isAbs = path.isAbsolute(rawPath);
+  const parsed = path.parse(rawPath);
+  const rest = isAbs ? rawPath.slice(parsed.root.length) : rawPath;
+  const parts = rest.split(/[\\/]+/).filter(Boolean);
+  let cursor = isAbs ? parsed.root : baseDir;
+
+  for (let idx = 0; idx < parts.length; idx += 1) {
+    const part = parts[idx];
+    if (part === ".") continue;
+    cursor = path.join(cursor, part);
+    if (part === "..") continue;
+    const isFinal = idx === parts.length - 1;
+    let st;
+    try {
+      st = fs.lstatSync(cursor);
+    } catch {
+      return null;
+    }
+    if (st.isSymbolicLink()) {
+      if (!isFinal && isPlatformSymlinkPrefix(cursor)) {
+        continue;
+      }
+      return isAbs ? cursor : path.relative(baseDir, cursor) || part;
+    }
+  }
+  return null;
+}
+
 function readIdentUnit(source, idx, isStart) {
   if (source[idx] !== "\\") {
     const cp = source.codePointAt(idx);
@@ -230,13 +292,13 @@ function readIdentUnit(source, idx, isStart) {
 
   const n = source.length;
   if (source[idx + 1] !== "u") {
-    const step = idx + 1 < n && source[idx + 1] !== "\n" && source[idx + 1] !== "\r" ? 2 : 1;
+    const step = idx + 1 < n && !isLineTerminator(source[idx + 1]) ? 2 : 1;
     return { ok: false, width: step };
   }
 
   if (source[idx + 2] === "{") {
     let k = idx + 3;
-    while (k < n && source[k] !== "}" && source[k] !== "\n" && source[k] !== "\r") {
+    while (k < n && source[k] !== "}" && !isLineTerminator(source[k])) {
       k += 1;
     }
     if (k >= n || source[k] !== "}") {
@@ -258,7 +320,7 @@ function readIdentUnit(source, idx, isStart) {
   }
 
   let end = idx + 2;
-  while (end < Math.min(n, idx + 6) && source[end] !== "\n" && source[end] !== "\r") {
+  while (end < Math.min(n, idx + 6) && !isLineTerminator(source[end])) {
     end += 1;
   }
   const hex = source.slice(idx + 2, end);
@@ -323,11 +385,11 @@ function canPrecedeRegex(tokens, prevIdx) {
 function scanRegexEnd(source, slashIdx) {
   const n = source.length;
   let i = slashIdx + 1;
-  if (i >= n || source[i] === "\n" || source[i] === "\r") return -1;
+  if (i >= n || isLineTerminator(source[i])) return -1;
   let inClass = false;
   while (i < n) {
     const ch = source[i];
-    if (ch === "\n" || ch === "\r") return -1;
+    if (isLineTerminator(ch)) return -1;
     if (ch === "\\") {
       i += 2;
       continue;
@@ -704,7 +766,13 @@ export function tokenizeModule(source) {
   const advanceUnits = (units) => {
     const end = Math.min(n, i + units);
     while (i < end) {
-      if (source[i] === "\n") {
+      const cur = source[i];
+      if (cur === "\r") {
+        // CRLF 視為單一換行，避免把 Windows 檔案的行號誤計成兩倍。
+        line += 1;
+        col = 1;
+        i += source[i + 1] === "\n" ? 2 : 1;
+      } else if (cur === "\n" || cur === "\u2028" || cur === "\u2029") {
         line += 1;
         col = 1;
         i += 1;
@@ -769,12 +837,12 @@ export function tokenizeModule(source) {
 
   while (i < n) {
     const ch = source[i];
-    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
+    if (ch === " " || ch === "\t" || isLineTerminator(ch)) {
       advanceUnits(1);
       continue;
     }
     if (ch === "/" && source[i + 1] === "/") {
-      while (i < n && source[i] !== "\n") advanceUnits(1);
+      while (i < n && !isLineTerminator(source[i])) advanceUnits(1);
       continue;
     }
     if (ch === "/" && source[i + 1] === "*") {
@@ -791,7 +859,8 @@ export function tokenizeModule(source) {
       const startCol = col;
       const startIdx = i;
       advanceUnits(1);
-      while (i < n && source[i] !== quote && source[i] !== "\n") {
+      // 單引號與雙引號字串在未跳脫 CR/LF 處必須停止；ES2019 起原始 U+2028/U+2029 可合法出現在字串內。
+      while (i < n && source[i] !== quote && source[i] !== "\n" && source[i] !== "\r") {
         if (source[i] === "\\") {
           if (source[i + 1] === "\r" && source[i + 2] === "\n") {
             advanceUnits(3);
@@ -1205,18 +1274,116 @@ function stripKnownSourceExt(p) {
   return SOURCE_EXTENSIONS.has(ext) ? p.slice(0, -ext.length) : p;
 }
 
-function matchesAllowedImport(trimmedSpec, allowedPatterns) {
-  const slashSpec = trimmedSpec.replace(/\\/g, "/");
-  for (const rawAllow of allowedPatterns) {
-    const allow = rawAllow.trim().replace(/\\/g, "/");
-    if (!allow) continue;
-    if (slashSpec === allow || slashSpec.startsWith(`${allow}/`)) {
-      return true;
+function isRelativeModuleSpecifier(slashPath) {
+  return (
+    slashPath === "." ||
+    slashPath === ".." ||
+    slashPath.startsWith("./") ||
+    slashPath.startsWith("../")
+  );
+}
+
+function normalizeRelativePosix(slashPath) {
+  const norm = path.posix.normalize(slashPath);
+  if (
+    norm === "." ||
+    norm === ".." ||
+    norm.startsWith("../") ||
+    norm.startsWith("./")
+  ) {
+    return norm;
+  }
+  // 保留前導 `./`，避免 `./pure/../adapters/db.js` 被正規化為無前綴字串後失配 `./adapters`。
+  return `./${norm}`;
+}
+
+function prepareModuleSpecifier(rawSpecifier) {
+  if (rawSpecifier.includes("\0")) {
+    return { ok: false, reason: "contains NUL byte" };
+  }
+  // WHATWG URL 解析會先剝除前後 C0 控制字元與空白（如 `" data:text/javascript,..."`），必須以剝除後字串檢查。
+  const urlTrimmed = rawSpecifier.replace(
+    /^[\u0000-\u0020]+|[\u0000-\u0020]+$/g,
+    ""
+  );
+  const qIdx = urlTrimmed.indexOf("?");
+  const hIdx = urlTrimmed.indexOf("#");
+  let cut = urlTrimmed.length;
+  if (qIdx !== -1 && qIdx < cut) cut = qIdx;
+  if (hIdx !== -1 && hIdx < cut) cut = hIdx;
+  const withoutQueryHash = urlTrimmed.slice(0, cut);
+
+  const slashBeforeDecode = withoutQueryHash.replace(/\\/g, "/");
+  const isFileScheme = /^file:/i.test(withoutQueryHash);
+  const isNodeScheme = /^node:/i.test(withoutQueryHash);
+  const hasPercent = withoutQueryHash.includes("%");
+  const shouldDecodePercent =
+    hasPercent &&
+    (isRelativeModuleSpecifier(slashBeforeDecode) ||
+      slashBeforeDecode.startsWith("/") ||
+      isFileScheme ||
+      isNodeScheme ||
+      /^%2e/i.test(withoutQueryHash) ||
+      /%2f|%5c|%00/i.test(withoutQueryHash));
+
+  let decoded = withoutQueryHash;
+  if (shouldDecodePercent) {
+    if (/%5c/i.test(withoutQueryHash)) {
+      return {
+        ok: false,
+        reason: "percent-encoded backslash traversal is rejected",
+      };
     }
-    if (
-      allow.endsWith(":") &&
-      slashSpec.toLowerCase().startsWith(allow.toLowerCase())
-    ) {
+    try {
+      decoded = decodeURIComponent(withoutQueryHash);
+    } catch {
+      return { ok: false, reason: "malformed percent-encoding" };
+    }
+    if (decoded.includes("\0")) {
+      return { ok: false, reason: "decoded specifier contains NUL byte" };
+    }
+  }
+
+  let normalized = decoded.replace(/\\/g, "/");
+  const isRelative = isRelativeModuleSpecifier(normalized);
+  if (isRelative) {
+    normalized = normalizeRelativePosix(normalized);
+  } else if (/^file:/i.test(normalized)) {
+    const schemeRest = normalized.slice(5);
+    if (schemeRest.startsWith("//")) {
+      const afterSlashes = schemeRest.slice(2);
+      const slashIdx = afterSlashes.indexOf("/");
+      if (slashIdx !== -1) {
+        const authority = afterSlashes.slice(0, slashIdx);
+        const rawPath = afterSlashes.slice(slashIdx);
+        normalized = `file://${authority}${path.posix.normalize(rawPath)}`;
+      }
+    } else {
+      normalized = `file:${path.posix.normalize(schemeRest)}`;
+    }
+  }
+
+  return { ok: true, urlTrimmed, normalized, isRelative };
+}
+
+function matchesAllowedImport(normalizedSpec, allowedPatterns) {
+  const slashSpec = normalizedSpec.replace(/\\/g, "/");
+  for (const rawAllow of allowedPatterns) {
+    let allow = rawAllow.trim().replace(/\\/g, "/");
+    if (!allow) continue;
+    if (allow.endsWith(":")) {
+      if (slashSpec.toLowerCase().startsWith(allow.toLowerCase())) {
+        return true;
+      }
+      continue;
+    }
+    if (isRelativeModuleSpecifier(allow)) {
+      allow = normalizeRelativePosix(allow);
+    }
+    if (allow.length > 1 && allow.endsWith("/") && allow !== "./") {
+      allow = allow.replace(/\/+$/, "");
+    }
+    if (slashSpec === allow || slashSpec.startsWith(`${allow}/`)) {
       return true;
     }
   }
@@ -1228,18 +1395,16 @@ function matchesForbiddenImport(
   forbiddenPatterns,
   { allowedPatterns = [], filePath = null, boundaryRoot = null } = {}
 ) {
-  // WHATWG URL 解析會先剝除前後 C0 控制字元與空白（如 `" data:text/javascript,..."`），必須以剝除後字串檢查 URL scheme。
-  const urlTrimmed = specifier.replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/g, "");
-  if (matchesAllowedImport(urlTrimmed, allowedPatterns)) {
+  const prepared = prepareModuleSpecifier(specifier);
+  if (!prepared.ok) {
+    return "malformed-specifier";
+  }
+  const { urlTrimmed, normalized: normalizedSpec, isRelative: specIsRelative } =
+    prepared;
+  if (matchesAllowedImport(normalizedSpec, allowedPatterns)) {
     return null;
   }
 
-  const slashSpec = urlTrimmed.replace(/\\/g, "/");
-  // 在正規化前先記錄原始路徑是否為相對路徑，避免 `./adapters` 正規化為 `adapters` 後跳過目標路徑比對。
-  const specIsRelative = slashSpec.startsWith(".");
-  const normalizedSpec = specIsRelative
-    ? path.posix.normalize(slashSpec)
-    : slashSpec;
   const strippedSpec = normalizedSpec.startsWith("node:")
     ? normalizedSpec.slice("node:".length)
     : normalizedSpec;
@@ -1247,7 +1412,7 @@ function matchesForbiddenImport(
   for (const rawPattern of forbiddenPatterns) {
     const slashPattern = rawPattern.trim().replace(/\\/g, "/");
     if (!slashPattern) continue;
-    const patternIsRelative = slashPattern.startsWith(".");
+    const patternIsRelative = isRelativeModuleSpecifier(slashPattern);
     const pattern = patternIsRelative
       ? path.posix.normalize(slashPattern)
       : slashPattern;
@@ -1269,8 +1434,8 @@ function matchesForbiddenImport(
       }
     } else if (
       patternIsRelative === specIsRelative &&
-      (normalizedSpec === pattern ||
-        normalizedSpec.startsWith(`${pattern}/`))
+      (path.posix.normalize(normalizedSpec) === pattern ||
+        path.posix.normalize(normalizedSpec).startsWith(`${pattern}/`))
     ) {
       return rawPattern;
     }
@@ -1309,12 +1474,14 @@ function matchesForbiddenImport(
   return null;
 }
 
-function escapesPureBoundary(filePath, specifier, boundaryRoot) {
-  if (!boundaryRoot || !specifier.startsWith(".")) return false;
+function escapesPureBoundary(filePath, normalizedSpecifier, boundaryRoot) {
+  if (!boundaryRoot || !isRelativeModuleSpecifier(normalizedSpecifier)) {
+    return false;
+  }
   const resolvedRoot = path.resolve(boundaryRoot);
   const resolvedTarget = path.resolve(
     path.dirname(path.resolve(filePath)),
-    specifier
+    normalizedSpecifier
   );
   // 使用 `rel === ".."` 或 `rel.startsWith(".." + path.sep)`，避免把純目錄內合法的 `..data/foo.ts` 子目錄誤判為逃逸。
   return isPathOutsideRoot(resolvedRoot, resolvedTarget);
@@ -1812,10 +1979,44 @@ export function scanPureBoundarySource(
     disallowParentEscape = false,
   } = {}
 ) {
-  const lines = source.split(/\r?\n/);
+  const lines = source.split(/\r\n|\r|\n|\u2028|\u2029/);
   const tokens = tokenizeModule(source);
   const typeOnlyIndices = computeTypeOnlyTokenIndices(tokens);
   const globalRules = parseGlobalRules(forbiddenGlobals);
+  const isRequireBlockedByGlobalRule = (reqIdx) => {
+    const prevTok = tokens[reqIdx - 1];
+    const carrierTok =
+      prevTok?.type === "punct" && (prevTok.value === "." || prevTok.value === "?.")
+        ? tokens[reqIdx - 2]
+        : null;
+    const carrierName =
+      carrierTok?.type === "ident" && GLOBAL_RECEIVERS.has(carrierTok.value)
+        ? carrierTok.value
+        : null;
+    return globalRules.some((rule) => {
+      if (rule.mode === "member") return false;
+      if (rule.segments.length === 1 && rule.segments[0] === "require") {
+        return true;
+      }
+      if (
+        carrierName &&
+        rule.segments.length === 1 &&
+        rule.segments[0] === carrierName &&
+        rule.mode !== "call"
+      ) {
+        return true;
+      }
+      if (
+        carrierName &&
+        rule.segments.length === 2 &&
+        rule.segments[0] === carrierName &&
+        rule.segments[1] === "require"
+      ) {
+        return true;
+      }
+      return false;
+    });
+  };
   const violations = [];
   const snippetAt = (lineNo) => (lines[lineNo - 1] ?? "").trim();
 
@@ -1834,9 +2035,23 @@ export function scanPureBoundarySource(
       return;
     }
 
+    const prepared = prepareModuleSpecifier(specifier);
+    if (!prepared.ok) {
+      violations.push({
+        rule: "forbidden-import",
+        file: filePath,
+        line: specTok.line,
+        column: specTok.column,
+        snippet: snippetAt(specTok.line),
+        message: `Pure module uses malformed or unsafe ${kindLabel} \`${specifier}\` (${prepared.reason}).`,
+        remediation: REMEDIATION_FORBIDDEN_IMPORT,
+      });
+      return;
+    }
+
     if (
       disallowParentEscape &&
-      escapesPureBoundary(filePath, specifier, boundaryRoot)
+      escapesPureBoundary(filePath, prepared.normalized, boundaryRoot)
     ) {
       violations.push({
         rule: "relative-import-escape",
@@ -2083,23 +2298,25 @@ export function scanPureBoundarySource(
           closeTok?.type === "punct" &&
           (closeTok.value === ")" || closeTok.value === ",")
         ) {
+          const prevViolationCount = violations.length;
           checkSpecifier(argTok, "require()");
-          if (isModuleRequire) {
-            // 即使 `module.require("./helper")` 載入相對路徑，純核心亦不應依賴 CommonJS `module.require` 物件。
-            const alreadyFlagged = violations.some(
-              (v) => v.line === argTok.line && v.column === argTok.column
-            );
-            if (!alreadyFlagged) {
-              violations.push({
-                rule: "forbidden-global",
-                file: filePath,
-                line: tok.line,
-                column: tok.column,
-                snippet: snippetAt(tok.line),
-                message: "Pure module accesses CommonJS `module.require(...)`.",
-                remediation: REMEDIATION_FORBIDDEN_GLOBAL,
-              });
-            }
+          const specifierFlagged = violations.length > prevViolationCount;
+          if (
+            !specifierFlagged &&
+            (isModuleRequire || isRequireBlockedByGlobalRule(i))
+          ) {
+            // 即使載入相對路徑（如 `require("./a.js")`、`globalThis.require("./a.js")` 或 `module.require("./helper")`），只要未在 checkSpecifier 報錯仍須遵循禁止全域 require 規則。
+            violations.push({
+              rule: "forbidden-global",
+              file: filePath,
+              line: tok.line,
+              column: tok.column,
+              snippet: snippetAt(tok.line),
+              message: isModuleRequire
+                ? "Pure module accesses CommonJS `module.require(...)`."
+                : "Pure module accesses forbidden global `require(...)`.",
+              remediation: REMEDIATION_FORBIDDEN_GLOBAL,
+            });
           }
         } else {
           violations.push({
@@ -2242,8 +2459,50 @@ function collectPureTargets(pureDirs, pureFiles) {
     }
   };
 
-  for (const dir of pureDirs) visit(dir, dir, false);
-  for (const file of pureFiles) visit(file, path.dirname(file), true);
+  for (const dirEntry of pureDirs) {
+    const rawPath = typeof dirEntry === "string" ? dirEntry : dirEntry.rawPath;
+    const baseDir =
+      typeof dirEntry === "string" ? process.cwd() : dirEntry.baseDir;
+    const targetPath =
+      typeof dirEntry === "string" ? dirEntry : dirEntry.targetPath;
+    const symlinkHit = findSymlinkComponent(rawPath, baseDir);
+    if (symlinkHit !== null) {
+      skippedSymlinks.push(symlinkHit);
+      violations.push({
+        rule: "symlink-rejected",
+        file: symlinkHit,
+        line: 1,
+        column: 1,
+        snippet: "",
+        message: "Symlinked directory or ancestor directory inside pure boundary is rejected (not followed).",
+        remediation: REMEDIATION_SYMLINK,
+      });
+      continue;
+    }
+    visit(targetPath, targetPath, false);
+  }
+  for (const fileEntry of pureFiles) {
+    const rawPath = typeof fileEntry === "string" ? fileEntry : fileEntry.rawPath;
+    const baseDir =
+      typeof fileEntry === "string" ? process.cwd() : fileEntry.baseDir;
+    const targetPath =
+      typeof fileEntry === "string" ? fileEntry : fileEntry.targetPath;
+    const symlinkHit = findSymlinkComponent(rawPath, baseDir);
+    if (symlinkHit !== null) {
+      skippedSymlinks.push(symlinkHit);
+      violations.push({
+        rule: "symlink-rejected",
+        file: symlinkHit,
+        line: 1,
+        column: 1,
+        snippet: "",
+        message: "Symlinked file or ancestor directory inside pure boundary is rejected (not followed).",
+        remediation: REMEDIATION_SYMLINK,
+      });
+      continue;
+    }
+    visit(targetPath, path.dirname(targetPath), true);
+  }
   return { entries, skippedSymlinks, violations };
 }
 
@@ -2334,13 +2593,28 @@ function assertStringArray(value, keyName) {
 function loadConfig(opts) {
   let useDefaults = !opts.noDefaults;
   let disallowParentEscape = opts.disallowParentEscape;
-  const pureDirs = [...opts.pureDirs];
-  const pureFiles = [...opts.pureFiles];
+  const pureDirs = opts.pureDirs.map((p) => ({
+    rawPath: p,
+    baseDir: process.cwd(),
+    targetPath: p,
+  }));
+  const pureFiles = opts.pureFiles.map((p) => ({
+    rawPath: p,
+    baseDir: process.cwd(),
+    targetPath: p,
+  }));
   const extraImports = [...opts.forbiddenImports];
   const allowedImports = [...opts.allowedImports];
   const extraGlobals = [...opts.forbiddenGlobals];
 
   if (opts.configPath) {
+    const symlinkHit = findSymlinkComponent(opts.configPath, process.cwd());
+    if (symlinkHit !== null) {
+      throw new SymlinkRejectedError(
+        symlinkHit,
+        `Refusing to load symlinked config file or ancestor \`${symlinkHit}\`.`
+      );
+    }
     const raw = JSON.parse(fs.readFileSync(opts.configPath, "utf8"));
     if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
       throw new Error("Configuration JSON root must be an object.");
@@ -2351,9 +2625,12 @@ function loadConfig(opts) {
       }
     }
     const cfgDir = path.dirname(path.resolve(opts.configPath));
-    // 設定檔內的相對路徑一律相對於設定檔所在目錄解析，若不存在則由後續 lstat 直接 fail-closed 回傳 exit 2。
-    const resolveCfgPath = (p) =>
-      path.isAbsolute(p) ? p : path.resolve(cfgDir, p);
+    // 設定檔內的相對路徑一律相對於設定檔所在目錄解析，同時保留 rawPath 以免 `link/../real` 在 resolve 時消去符號連結。
+    const toCfgEntry = (p) => ({
+      rawPath: p,
+      baseDir: path.isAbsolute(p) ? process.cwd() : cfgDir,
+      targetPath: path.isAbsolute(p) ? p : path.resolve(cfgDir, p),
+    });
 
     if (raw.useDefaults !== undefined) {
       if (typeof raw.useDefaults !== "boolean") {
@@ -2369,11 +2646,11 @@ function loadConfig(opts) {
     }
     if (raw.pureDirs !== undefined) {
       assertStringArray(raw.pureDirs, "pureDirs");
-      pureDirs.push(...raw.pureDirs.map(resolveCfgPath));
+      pureDirs.push(...raw.pureDirs.map(toCfgEntry));
     }
     if (raw.pureFiles !== undefined) {
       assertStringArray(raw.pureFiles, "pureFiles");
-      pureFiles.push(...raw.pureFiles.map(resolveCfgPath));
+      pureFiles.push(...raw.pureFiles.map(toCfgEntry));
     }
     if (raw.forbiddenImports !== undefined) {
       assertStringArray(raw.forbiddenImports, "forbiddenImports");
@@ -2469,6 +2746,38 @@ function main() {
   try {
     cfg = loadConfig(opts);
   } catch (err) {
+    if (err instanceof SymlinkRejectedError) {
+      const violation = {
+        rule: "symlink-rejected",
+        file: err.linkPath,
+        line: 1,
+        column: 1,
+        snippet: "",
+        message: err.message,
+        remediation: REMEDIATION_SYMLINK,
+      };
+      if (opts.json) {
+        process.stdout.write(
+          `${JSON.stringify(
+            {
+              ok: false,
+              invariant: "ts-pure-core-boundary",
+              checkedFiles: 0,
+              skippedSymlinks: [err.linkPath],
+              violations: [violation],
+            },
+            null,
+            2
+          )}\n`
+        );
+      } else {
+        process.stderr.write(
+          `${violation.file}:1:1 [${violation.rule}] ${violation.message}\n` +
+            `  Remediation: ${violation.remediation}\n`
+        );
+      }
+      return 1;
+    }
     return emitError(opts.json, err.message);
   }
 
