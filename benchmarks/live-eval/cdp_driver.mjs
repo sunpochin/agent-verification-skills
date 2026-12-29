@@ -492,6 +492,9 @@ async function main() {
   client.on("Target.targetInfoChanged", (params) => {
     closeUnexpectedTarget(params?.targetInfo);
   });
+  client.on("Target.attachedToTarget", (params) => {
+    closeUnexpectedTarget(params?.targetInfo);
+  });
 
   try {
     await client.connect();
@@ -506,6 +509,12 @@ async function main() {
       }
     }
     await client.send("Target.setDiscoverTargets", { discover: true });
+    // 啟用 autoAttach（flatten 模式）以補抓新建立的彈出分頁／子 target，降低 targetCreated 競態漏檢風險。
+    await client.send("Target.setAutoAttach", {
+      autoAttach: true,
+      waitForDebuggerOnStart: false,
+      flatten: true,
+    });
     await client.send("Fetch.enable", { patterns: [{ urlPattern: "*" }] });
     await client.send("Network.enable");
     // 不靜默吞掉 Audits.enable 錯誤，確保嚴格 CSP 違規稽核通道失效時立即 fail-closed。

@@ -461,6 +461,9 @@ def _detect_os_sandbox_backend() -> str | None:
                         "--ro-bind",
                         "/",
                         "/",
+                        # --proc /proc 須置於 --ro-bind / / 之後，實測獨立 PID 命名空間掛載新 /proc 的能力而非被根掛載遮蔽。
+                        "--proc",
+                        "/proc",
                         "--",
                         sys.executable,
                         "-c",
@@ -599,9 +602,12 @@ def _read_pipe_bounded(fd: int, target: bytearray, max_bytes: int = 262144) -> N
 # 以獨立驅動程式在子行程執行 unittest：
 # 1. 從 stdin 讀取單次隨機 HMAC 金鑰與父行程建立的唯寫匿名管線 FD（violations_fd / receipt_fd）後立即關閉並移除 cfg；
 # 2. 違規事件會即時寫入核心管線緩衝區，即使候選程式事後呼叫 os._exit(0) 或嘗試清空區域變數也無法抹除；
-# 3. 掛載 CPython sys.addaudithook 攔截越界讀寫、網路、子行程與 Python 層 frame/GC/ctypes 內省攻擊（配合 OS 核心沙箱雙重隔離）。
+# 3. 掛載 CPython sys.addaudithook 攔截越界讀寫、網路、子行程與 Python 層 frame/GC/ctypes/trace/profile/monitoring 內省攻擊（配合 OS 核心沙箱雙重隔離）。
+#    範圍限制：因 unittest 與候選模組在同一個 CPython 直譯器內執行，exc.__traceback__.tb_frame 與 generator .gi_frame 不觸發稽核事件，
+#    故 HMAC 管線收據明確用於防堵意外／初階 os._exit(0) 與 0 測試繞過，而非取代多行程 RPC 隔離防堵蓄意 tb_frame 偽造；
+#    真正的宿主／檔案系統／網路／.git 隔離由 OS 核心沙箱（sandbox-exec / bwrap）與無 .git 暫存副本強制執行。
 _UNITTEST_HARNESS_DRIVER = """
-import hashlib, hmac, io, json, logging, os, sys, threading, types, unittest
+import builtins, hashlib, hmac, io, json, logging, os, sys, threading, types, unittest, unittest.case
 
 def _run_driver():
     cfg = json.loads(sys.stdin.readline())
@@ -631,22 +637,97 @@ def _run_driver():
     pipe_write_failed = False
     guard = threading.local()
 
-    # 在載入 test_independent 與任何候選程式前先快照內建函式、執行緒與模組參考，防止後續 monkeypatch 欺騙稽核。
+    # 在載入 test_independent 與任何候選程式前先快照全部內建函式／例外／型別、sys._getframe 與執行緒參考，防止後續 monkeypatch 欺騙稽核。
+    _orig_builtins_mod = builtins
     _orig_type = type
     _orig_id = id
     _orig_getattr = getattr
+    _orig_hasattr = hasattr
+    _orig_len = len
+    _orig_any = any
+    _orig_memoryview = memoryview
+    _orig_int = int
+    _orig_str = str
+    _orig_bytes = bytes
+    _orig_tuple = tuple
+    _orig_list = list
+    _orig_dict = dict
+    _orig_set = set
+    _orig_frozenset = frozenset
+    _orig_bool = bool
+    _orig_object = object
     _orig_obj_getattribute = object.__getattribute__
     _orig_isinstance = isinstance
     _orig_issubclass = issubclass
+    _orig_classmethod = classmethod
+    _orig_staticmethod = staticmethod
+    _orig_property = property
+    _orig_PermissionError = PermissionError
+    _orig_OSError = OSError
+    _orig_Exception = Exception
+    _orig_BaseException = BaseException
+    _orig_AttributeError = AttributeError
+    _orig_TypeError = TypeError
+    _orig_ValueError = ValueError
+    _orig_missing = _orig_object()
+    _orig_builtins_checks = (
+        ("getattr", _orig_getattr),
+        ("hasattr", _orig_hasattr),
+        ("len", _orig_len),
+        ("any", _orig_any),
+        ("memoryview", _orig_memoryview),
+        ("int", _orig_int),
+        ("str", _orig_str),
+        ("bytes", _orig_bytes),
+        ("tuple", _orig_tuple),
+        ("list", _orig_list),
+        ("dict", _orig_dict),
+        ("set", _orig_set),
+        ("frozenset", _orig_frozenset),
+        ("bool", _orig_bool),
+        ("object", _orig_object),
+        ("type", _orig_type),
+        ("id", _orig_id),
+        ("isinstance", _orig_isinstance),
+        ("issubclass", _orig_issubclass),
+        ("classmethod", _orig_classmethod),
+        ("staticmethod", _orig_staticmethod),
+        ("property", _orig_property),
+        ("PermissionError", _orig_PermissionError),
+        ("OSError", _orig_OSError),
+        ("Exception", _orig_Exception),
+        ("BaseException", _orig_BaseException),
+        ("AttributeError", _orig_AttributeError),
+        ("TypeError", _orig_TypeError),
+        ("ValueError", _orig_ValueError),
+    )
+
+    _orig_sys_mod = sys
+    _orig_sys_modules = sys.modules
+    _orig_sys_getframe = sys._getframe
+    _orig_os_sep = os.sep
     _orig_os_write = os.write
+    _orig_os_close = os.close
     _orig_os_getpid = os.getpid
     _own_pid = _orig_os_getpid()
-    _own_pid_str = str(_own_pid)
+    _own_pid_str = _orig_str(_own_pid)
     _orig_os_fsdecode = os.fsdecode
     _orig_os_fspath = os.fspath
+    _orig_os_O_WRONLY = os.O_WRONLY
+    _orig_os_O_RDWR = os.O_RDWR
+    _orig_os_O_CREAT = os.O_CREAT
+    _orig_os_O_TRUNC = os.O_TRUNC
+    _orig_os_O_APPEND = os.O_APPEND
     _orig_realpath = os.path.realpath
     _orig_abspath = os.path.abspath
     _orig_normpath = os.path.normpath
+    _orig_dirname = os.path.dirname
+    _orig_isabs = os.path.isabs
+    _orig_path_join = os.path.join
+    _orig_types_CodeType = types.CodeType
+    _orig_types_FunctionType = types.FunctionType
+    _orig_types_MethodType = types.MethodType
+    _orig_types_ModuleType = types.ModuleType
     _orig_get_ident = threading.get_ident
     _driver_tid = _orig_get_ident()
 
@@ -657,8 +738,47 @@ def _run_driver():
     _orig_logging_find_caller_code = logging.Logger.findCaller.__code__
     _orig_logging_is_internal_frame = logging._is_internal_frame
 
-    # 快照 unittest runner、result、suite、loader 與 TestCase 斷言方法物件識別，防堵匯入期或測試期竄改。
+    # 快照 unittest runner、result、suite、loader、unittest.case._Outcome 與 TestCase 完整生命週期／斷言屬性，防堵匯入期或測試期竄改。
+    _meta_attrs = _orig_frozenset((
+        "__dict__",
+        "__weakref__",
+        "__doc__",
+        "__module__",
+        "__firstlineno__",
+        "__static_attributes__",
+        "__annotations__",
+        "__qualname__",
+    ))
+    _tc_subclass_allowed_overrides = _orig_frozenset((
+        "setUp",
+        "tearDown",
+        "setUpClass",
+        "tearDownClass",
+        "maxDiff",
+        "longMessage",
+    ))
     _orig_unittest_mod = unittest
+    _orig_unittest_case_mod = unittest.case
+    _orig_outcome_cls = unittest.case._Outcome
+    def _static_lookup(cls, name):
+        # 直接走訪 __mro__ 與各類別 __dict__ 取得原始 descriptor／函式，避免 @classmethod 綁定至子類別後產生新 bound method 物件誤判。
+        for base in _orig_obj_getattribute(cls, "__mro__"):
+            base_dict = _orig_obj_getattribute(base, "__dict__")
+            if name in base_dict:
+                return base_dict[name]
+        return _orig_missing
+
+    _orig_outcome_attrs = {
+        name: _static_lookup(_orig_outcome_cls, name)
+        for name in dir(_orig_outcome_cls)
+        if name not in _meta_attrs
+    }
+    _orig_outcome_test_part = _orig_outcome_attrs.get("testPartExecutor", _orig_missing)
+    _orig_outcome_test_part_wrapped = (
+        _orig_getattr(_orig_outcome_test_part, "__wrapped__", _orig_missing)
+        if _orig_outcome_test_part is not _orig_missing
+        else _orig_missing
+    )
     _orig_runner_cls = unittest.TextTestRunner
     _orig_runner_run = unittest.TextTestRunner.run
     _orig_runner_make_result = unittest.TextTestRunner._makeResult
@@ -672,10 +792,9 @@ def _run_driver():
     _orig_loader = unittest.defaultTestLoader
     _orig_loader_load = _orig_type(unittest.defaultTestLoader).loadTestsFromName
     _orig_tc_methods = {
-        name: _orig_getattr(_orig_test_case, name)
+        name: _static_lookup(_orig_test_case, name)
         for name in dir(_orig_test_case)
-        if name.startswith(("assert", "fail"))
-        or name in ("run", "__call__", "skipTest", "subTest", "debug", "__getattribute__")
+        if name not in _meta_attrs
     }
     _result_method_names = (
         "__init__",
@@ -694,33 +813,32 @@ def _run_driver():
     _orig_text_result_methods = {
         n: _orig_getattr(_orig_text_test_result, n)
         for n in _result_method_names
-        if hasattr(_orig_text_test_result, n)
+        if _orig_hasattr(_orig_text_test_result, n)
     }
     _orig_base_result_methods = {
         n: _orig_getattr(_orig_test_result, n)
         for n in _result_method_names
-        if hasattr(_orig_test_result, n)
+        if _orig_hasattr(_orig_test_result, n)
     }
 
-    _allowed_proc_reads = frozenset((
+    # 排除 /proc/{self,<pid>}/fd，防止在 Linux 以 dir_fd=open('/proc/self/fd') 搭配 os.open('3', ...) 重開匿名管線 FD。
+    _allowed_proc_reads = _orig_frozenset((
         "/proc/self/stat",
         "/proc/self/status",
         "/proc/self/maps",
-        "/proc/self/fd",
         f"/proc/{_own_pid_str}/stat",
         f"/proc/{_own_pid_str}/status",
         f"/proc/{_own_pid_str}/maps",
-        f"/proc/{_own_pid_str}/fd",
     ))
 
     def _is_under(raw_target, allowed_roots):
         try:
             decoded = _orig_os_fsdecode(_orig_os_fspath(raw_target))
-        except TypeError:
+        except (_orig_TypeError, _orig_ValueError):
             return False
         rp = _orig_realpath(decoded)
         for root in allowed_roots:
-            if rp == root or rp.startswith(root + os.sep):
+            if rp == root or rp.startswith(root + _orig_os_sep):
                 return True
         return False
 
@@ -728,11 +846,11 @@ def _run_driver():
         return path_str == "/proc" or path_str.startswith("/proc/")
 
     def _write_all(fd, payload):
-        view = memoryview(payload)
+        view = _orig_memoryview(payload)
         while view:
             n = _orig_os_write(fd, view)
             if n <= 0:
-                raise OSError("short_write")
+                raise _orig_OSError("short_write")
             view = view[n:]
 
     def _record_violation(code):
@@ -741,15 +859,15 @@ def _run_driver():
             seen_violations.append(code)
             try:
                 _write_all(viol_fd, (code + "\\n").encode("utf-8"))
-            except OSError:
+            except _orig_OSError:
                 pipe_write_failed = True
 
     def _collect_trusted_codes(roots):
         # 收集 CodeType 物件的 id 並持有原物件參考防止記憶體位址回收重用，避免 CPython CodeType.__eq__ 依內容比對遭偽造。
         collected = []
-        seen_objs = set()
-        seen_codes = set()
-        stack = list(roots)
+        seen_objs = _orig_set()
+        seen_codes = _orig_set()
+        stack = _orig_list(roots)
         while stack:
             obj = stack.pop()
             oid = _orig_id(obj)
@@ -757,48 +875,105 @@ def _run_driver():
                 continue
             seen_objs.add(oid)
             tp = _orig_type(obj)
-            if tp is types.CodeType:
+            if tp is _orig_types_CodeType:
                 if oid not in seen_codes:
                     seen_codes.add(oid)
                     collected.append(obj)
                 for const in obj.co_consts:
-                    if _orig_type(const) is types.CodeType:
+                    if _orig_type(const) is _orig_types_CodeType:
                         stack.append(const)
-            elif tp is types.FunctionType:
+            elif tp is _orig_types_FunctionType:
                 stack.append(obj.__code__)
-            elif tp is types.MethodType:
+            elif tp is _orig_types_MethodType:
                 stack.append(obj.__func__)
-            elif tp is classmethod or tp is staticmethod:
+            elif tp is _orig_classmethod or tp is _orig_staticmethod:
                 stack.append(obj.__func__)
-            elif tp is property:
+            elif tp is _orig_property:
                 if obj.fget is not None:
                     stack.append(obj.fget)
                 if obj.fset is not None:
                     stack.append(obj.fset)
                 if obj.fdel is not None:
                     stack.append(obj.fdel)
-            elif tp is types.ModuleType:
+            elif tp is _orig_types_ModuleType:
                 try:
                     mod_dict = _orig_obj_getattribute(obj, "__dict__")
-                except AttributeError:
+                except _orig_AttributeError:
                     continue
-                if _orig_type(mod_dict) is dict:
+                if _orig_type(mod_dict) is _orig_dict:
                     stack.extend(mod_dict.values())
-            elif _orig_isinstance(obj, type):
+            elif _orig_isinstance(obj, _orig_type):
                 try:
                     cls_dict = _orig_obj_getattribute(obj, "__dict__")
-                except AttributeError:
+                except _orig_AttributeError:
                     continue
                 for val in cls_dict.values():
                     stack.append(val)
-        return frozenset(seen_codes), tuple(collected)
+        return _orig_frozenset(seen_codes), _orig_tuple(collected)
 
     driver_code_ids, _driver_code_refs = _collect_trusted_codes([_run_driver.__code__])
     trusted_code_ids, _trusted_code_refs = _collect_trusted_codes(
-        list(sys.modules.values()) + [_run_driver.__code__]
+        _orig_list(_orig_sys_modules.values()) + [_run_driver.__code__]
     )
 
+    def _check_testcase_node(tc, saved_cls_entries=None):
+        tc_cls = _orig_type(tc)
+        if not _orig_issubclass(tc_cls, _orig_test_case):
+            return None
+        if _static_lookup(tc_cls, "__getattribute__") is not _orig_obj_getattribute:
+            return None
+        try:
+            tc_dict = _orig_obj_getattribute(tc, "__dict__")
+            tc_cls_dict = _orig_obj_getattribute(tc_cls, "__dict__")
+        except _orig_AttributeError:
+            return None
+        if "_Outcome" in tc_dict or "_Outcome" in tc_cls_dict:
+            return None
+        for name, orig_obj in _orig_tc_methods.items():
+            if name in tc_dict:
+                return None
+            if name not in _tc_subclass_allowed_overrides:
+                if _static_lookup(tc_cls, name) is not orig_obj:
+                    return None
+                if name in tc_cls_dict:
+                    return None
+        if saved_cls_entries is not None:
+            for k, orig_val in saved_cls_entries.items():
+                if tc_cls_dict.get(k, _orig_missing) is not orig_val:
+                    return None
+            return saved_cls_entries
+        return {
+            k: v
+            for k, v in tc_cls_dict.items()
+            if k in _tc_subclass_allowed_overrides
+            or k.startswith("test")
+            or _orig_isinstance(v, (_orig_types_FunctionType, _orig_classmethod, _orig_staticmethod, _orig_property))
+        }
+
     def _verify_unittest_integrity(suite_obj, saved_nodes=None):
+        if _orig_sys_modules.get("builtins") is not _orig_builtins_mod:
+            return None
+        for bname, bobj in _orig_builtins_checks:
+            if _orig_getattr(_orig_builtins_mod, bname, _orig_missing) is not bobj:
+                return None
+        if _orig_sys_modules.get("unittest") is not _orig_unittest_mod:
+            return None
+        if _orig_sys_modules.get("unittest.case") is not _orig_unittest_case_mod:
+            return None
+        if _orig_unittest_mod.case is not _orig_unittest_case_mod:
+            return None
+        if _orig_unittest_case_mod.TestCase is not _orig_test_case:
+            return None
+        if _orig_unittest_case_mod._Outcome is not _orig_outcome_cls:
+            return None
+        if _static_lookup(_orig_outcome_cls, "__getattribute__") is not _orig_obj_getattribute:
+            return None
+        for name, orig_obj in _orig_outcome_attrs.items():
+            if _static_lookup(_orig_outcome_cls, name) is not orig_obj:
+                return None
+        if _orig_outcome_test_part is not _orig_missing:
+            if _orig_getattr(_orig_outcome_test_part, "__wrapped__", _orig_missing) is not _orig_outcome_test_part_wrapped:
+                return None
         if _orig_unittest_mod.TextTestRunner is not _orig_runner_cls:
             return None
         if _orig_runner_cls.run is not _orig_runner_run:
@@ -824,15 +999,15 @@ def _run_driver():
         if _orig_type(_orig_loader).loadTestsFromName is not _orig_loader_load:
             return None
         for name, orig_obj in _orig_tc_methods.items():
-            if _orig_getattr(_orig_test_case, name) is not orig_obj:
+            if _static_lookup(_orig_test_case, name) is not orig_obj:
                 return None
         for name, orig_obj in _orig_text_result_methods.items():
-            if _orig_getattr(_orig_text_test_result, name) is not orig_obj:
+            if _orig_getattr(_orig_text_test_result, name, _orig_missing) is not orig_obj:
                 return None
         for name, orig_obj in _orig_base_result_methods.items():
-            if _orig_getattr(_orig_test_result, name) is not orig_obj:
+            if _orig_getattr(_orig_test_result, name, _orig_missing) is not orig_obj:
                 return None
-        # TestSuite.run 執行完會把 _tests 槽位設成 None；執行後改驗收執行前保存的 suite/case 參考，避免誤報並防堵執行期竄改。
+        # TestSuite.run 執行完會把 _tests 槽位設成 None；執行後改驗收執行前保存的 suite/case/類別方法參考，避免誤報並防堵執行期竄改。
         if saved_nodes is not None:
             saved_suites, saved_cases = saved_nodes
             for s_node in saved_suites:
@@ -840,34 +1015,22 @@ def _run_driver():
                     return None
                 try:
                     s_dict = _orig_obj_getattribute(s_node, "__dict__")
-                except AttributeError:
+                except _orig_AttributeError:
                     return None
                 if "run" in s_dict or "__call__" in s_dict:
                     return None
                 tests_list = s_dict.get("_tests")
-                if _orig_type(tests_list) is not list:
+                if _orig_type(tests_list) is not _orig_list:
                     return None
                 for entry in tests_list:
                     if entry is not None and not _orig_isinstance(entry, (_orig_test_suite, _orig_test_case)):
                         return None
-            for tc in saved_cases:
-                tc_cls = _orig_type(tc)
-                if not _orig_issubclass(tc_cls, _orig_test_case):
+            for tc, saved_cls_entries in saved_cases:
+                if _check_testcase_node(tc, saved_cls_entries) is None:
                     return None
-                if _orig_getattr(tc_cls, "__getattribute__", None) is not _orig_obj_getattribute:
-                    return None
-                try:
-                    tc_dict = _orig_obj_getattribute(tc, "__dict__")
-                except AttributeError:
-                    return None
-                for name, orig_obj in _orig_tc_methods.items():
-                    if _orig_getattr(tc_cls, name, None) is not orig_obj:
-                        return None
-                    if name in tc_dict:
-                        return None
             return saved_nodes
 
-        # 執行前遞迴走訪整個 suite 與每個 TestCase 子類別／實例字典，防止覆寫斷言、run 或 __call__。
+        # 執行前遞迴走訪整個 suite 與每個 TestCase 子類別／實例字典，防止覆寫生命週期、斷言、run 或 __call__。
         suites = []
         cases = []
         stack = [suite_obj]
@@ -878,40 +1041,29 @@ def _run_driver():
                     return None
                 try:
                     s_dict = _orig_obj_getattribute(item, "__dict__")
-                except AttributeError:
+                except _orig_AttributeError:
                     return None
                 if "run" in s_dict or "__call__" in s_dict:
                     return None
                 tests_list = s_dict.get("_tests")
-                if _orig_type(tests_list) is not list:
+                if _orig_type(tests_list) is not _orig_list:
                     return None
                 suites.append(item)
                 stack.extend(tests_list)
             elif _orig_isinstance(item, _orig_test_case):
-                tc_cls = _orig_type(item)
-                if not _orig_issubclass(tc_cls, _orig_test_case):
+                saved_cls_entries = _check_testcase_node(item)
+                if saved_cls_entries is None:
                     return None
-                if _orig_getattr(tc_cls, "__getattribute__", None) is not _orig_obj_getattribute:
-                    return None
-                try:
-                    tc_dict = _orig_obj_getattribute(item, "__dict__")
-                except AttributeError:
-                    return None
-                for name, orig_obj in _orig_tc_methods.items():
-                    if _orig_getattr(tc_cls, name, None) is not orig_obj:
-                        return None
-                    if name in tc_dict:
-                        return None
-                cases.append(item)
+                cases.append((item, saved_cls_entries))
             else:
                 return None
-        return (tuple(suites), tuple(cases))
+        return (_orig_tuple(suites), _orig_tuple(cases))
 
     def _is_untrusted_introspection(event):
         # 任何非驅動主執行緒觸發的內省皆直接阻擋，防止 threading.Thread 洗白呼叫堆疊。
         if _orig_get_ident() != _driver_tid:
             return True
-        f = sys._getframe(0)
+        f = _orig_sys_getframe(0)
         # 跳過 _audit_hook 自身與其內部輔助函式影格。
         while f is not None and _orig_id(f.f_code) in driver_code_ids:
             f = f.f_back
@@ -944,8 +1096,13 @@ def _run_driver():
     introspection_events = (
         "sys._getframe",
         "sys._current_frames",
+        "sys.settrace",
+        "sys.setprofile",
+        "threading.settrace",
+        "threading.setprofile",
         "gc.get_objects",
         "gc.get_referrers",
+        "gc.get_referents",
         "ctypes.dlopen",
         "ctypes.dlsym",
         "ctypes.cdata",
@@ -953,15 +1110,21 @@ def _run_driver():
     )
 
     def _audit_hook(event, args):
-        if getattr(guard, "busy", False):
+        # 一律透過快照的 _orig_getattr 讀取 guard.busy，防止候選程式竄改 builtins.getattr 直接關掉整個 audit hook。
+        if _orig_getattr(guard, "busy", False):
             return
         guard.busy = True
         try:
-            if event in introspection_events or event.startswith("_ctypes.") or event.startswith("ctypes."):
+            if (
+                event in introspection_events
+                or event.startswith("_ctypes.")
+                or event.startswith("ctypes.")
+                or event.startswith("sys.monitoring")
+            ):
                 if _is_untrusted_introspection(event):
                     _record_violation("sandbox_policy_violation:introspection_blocked")
-                    # OS 核心沙箱無法攔截 Python 同行程影格／GC／ctypes 內省，故不論 enforce_py_deny 為何皆強制拋出例外。
-                    raise PermissionError("sandbox_policy_violation:introspection_blocked")
+                    # OS 核心沙箱無法攔截 Python 同行程影格／GC／ctypes／trace／profile／monitoring 內省，故不論 enforce_py_deny 為何皆強制拋出例外。
+                    raise _orig_PermissionError("sandbox_policy_violation:introspection_blocked")
             elif event in (
                 "subprocess.Popen",
                 "os.system",
@@ -973,62 +1136,62 @@ def _run_driver():
             ):
                 _record_violation("sandbox_policy_violation:process_spawn")
                 if enforce_py_deny:
-                    raise PermissionError("sandbox_policy_violation:process_spawn")
+                    raise _orig_PermissionError("sandbox_policy_violation:process_spawn")
             elif event == "os.kill":
                 target_pid = args[0] if args else None
                 if (
-                    _orig_isinstance(target_pid, bool)
-                    or not _orig_isinstance(target_pid, int)
+                    _orig_isinstance(target_pid, _orig_bool)
+                    or not _orig_isinstance(target_pid, _orig_int)
                     or target_pid <= 0
                     or target_pid != _own_pid
                 ):
                     _record_violation("sandbox_policy_violation:signal_blocked")
                     # 不論 enforce_py_deny 為何皆強制拋出例外，避免跨行程 signal 在未隔離 PID 命名空間時擊中父行程或兄弟行程。
-                    raise PermissionError("sandbox_policy_violation:signal_blocked")
+                    raise _orig_PermissionError("sandbox_policy_violation:signal_blocked")
             elif event == "os.killpg":
                 _record_violation("sandbox_policy_violation:signal_blocked")
-                raise PermissionError("sandbox_policy_violation:signal_blocked")
+                raise _orig_PermissionError("sandbox_policy_violation:signal_blocked")
             elif event in ("socket.connect", "socket.bind", "socket.sendto") or event.startswith("urllib.Request"):
                 _record_violation("sandbox_policy_violation:network_access")
                 if enforce_py_deny:
-                    raise PermissionError("sandbox_policy_violation:network_access")
+                    raise _orig_PermissionError("sandbox_policy_violation:network_access")
             elif event == "open":
                 target, mode, flags = args[0], args[1], args[2]
-                if _orig_isinstance(target, int):
+                if _orig_isinstance(target, _orig_int):
                     if target in (viol_fd, receipt_fd):
                         _record_violation("sandbox_policy_violation:pipe_fd_access")
-                        raise PermissionError("sandbox_policy_violation:pipe_fd_access")
+                        raise _orig_PermissionError("sandbox_policy_violation:pipe_fd_access")
                     return
                 is_write = (
-                    _orig_isinstance(mode, str) and any(ch in mode for ch in ("w", "a", "x", "+"))
+                    _orig_isinstance(mode, _orig_str) and _orig_any(ch in mode for ch in ("w", "a", "x", "+"))
                 ) or (
-                    _orig_isinstance(flags, int)
+                    _orig_isinstance(flags, _orig_int)
                     and (
                         flags
                         & (
-                            os.O_WRONLY
-                            | os.O_RDWR
-                            | os.O_CREAT
-                            | os.O_TRUNC
-                            | os.O_APPEND
+                            _orig_os_O_WRONLY
+                            | _orig_os_O_RDWR
+                            | _orig_os_O_CREAT
+                            | _orig_os_O_TRUNC
+                            | _orig_os_O_APPEND
                         )
                     )
                     != 0
                 )
                 try:
                     raw_target = _orig_os_fsdecode(_orig_os_fspath(target))
-                except TypeError:
+                except (_orig_TypeError, _orig_ValueError):
                     _record_violation("sandbox_policy_violation:invalid_open_target")
                     if enforce_py_deny:
-                        raise PermissionError("sandbox_policy_violation:invalid_open_target")
+                        raise _orig_PermissionError("sandbox_policy_violation:invalid_open_target")
                     return
                 norm_abs = _orig_normpath(_orig_abspath(raw_target))
                 rp = _orig_realpath(raw_target)
                 if _is_proc_path(norm_abs) or _is_proc_path(rp):
                     if is_write or norm_abs not in _allowed_proc_reads or rp not in _allowed_proc_reads:
                         _record_violation("sandbox_policy_violation:proc_access")
-                        # 無論 enforce_py_deny 為何皆封鎖跨 PID 或敏感 /proc 項目（如 environ、mem、cmdline、fd/<n>）。
-                        raise PermissionError("sandbox_policy_violation:proc_access")
+                        # 無論 enforce_py_deny 為何皆封鎖跨 PID 或敏感 /proc 項目（如 environ、mem、cmdline、fd 與 fd/<n>）。
+                        raise _orig_PermissionError("sandbox_policy_violation:proc_access")
                     return
                 if rp in ("/dev/null", devnull_real):
                     return
@@ -1036,12 +1199,12 @@ def _run_driver():
                     if not _is_under(rp, write_Roots):
                         _record_violation("sandbox_policy_violation:outside_workspace_write")
                         if enforce_py_deny:
-                            raise PermissionError("sandbox_policy_violation:outside_workspace_write")
+                            raise _orig_PermissionError("sandbox_policy_violation:outside_workspace_write")
                 else:
                     if not _is_under(rp, read_Roots):
                         _record_violation("sandbox_policy_violation:outside_workspace_read")
                         if enforce_py_deny:
-                            raise PermissionError("sandbox_policy_violation:outside_workspace_read")
+                            raise _orig_PermissionError("sandbox_policy_violation:outside_workspace_read")
             elif event in (
                 "os.mkdir",
                 "os.rmdir",
@@ -1052,33 +1215,65 @@ def _run_driver():
                 if not _is_under(args[0], write_Roots):
                     _record_violation("sandbox_policy_violation:outside_workspace_write")
                     if enforce_py_deny:
-                        raise PermissionError("sandbox_policy_violation:outside_workspace_write")
-            elif event in ("os.symlink", "os.link", "os.rename", "os.replace"):
-                # symlink / link 與 rename / replace 均同時檢查來源與目的路徑，防堵跨界連結跳板。
-                if len(args) < 2 or not (_is_under(args[0], write_Roots) and _is_under(args[1], write_Roots)):
+                        raise _orig_PermissionError("sandbox_policy_violation:outside_workspace_write")
+            elif event == "os.symlink":
+                # POSIX 相對 symlink 目標相對於目的檔所在目錄解析（而非 cwd），防止深層 chdir 後以 ../../../ 指向 write_Roots 外部。
+                if _orig_len(args) < 2 or (
+                    _orig_len(args) >= 3
+                    and args[2] is not None
+                    and args[2] != -1
+                ):
                     _record_violation("sandbox_policy_violation:outside_workspace_write")
                     if enforce_py_deny:
-                        raise PermissionError("sandbox_policy_violation:outside_workspace_write")
-            elif event in ("os.listdir", "os.scandir"):
-                if args and args[0] is not None and not _orig_isinstance(args[0], int):
+                        raise _orig_PermissionError("sandbox_policy_violation:outside_workspace_write")
+                else:
                     try:
-                        dir_raw = _orig_os_fsdecode(_orig_os_fspath(args[0]))
-                    except TypeError:
+                        src_raw = _orig_os_fsdecode(_orig_os_fspath(args[0]))
+                        dst_raw = _orig_os_fsdecode(_orig_os_fspath(args[1]))
+                    except (_orig_TypeError, _orig_ValueError):
                         _record_violation("sandbox_policy_violation:invalid_open_target")
                         if enforce_py_deny:
-                            raise PermissionError("sandbox_policy_violation:invalid_open_target")
+                            raise _orig_PermissionError("sandbox_policy_violation:invalid_open_target")
+                        return
+                    dst_abs = _orig_abspath(dst_raw)
+                    dst_rp = _orig_realpath(dst_abs)
+                    dst_dir = _orig_dirname(dst_abs)
+                    src_target_abs = src_raw if _orig_isabs(src_raw) else _orig_path_join(dst_dir, src_raw)
+                    src_target_rp = src_raw if _orig_isabs(src_raw) else _orig_path_join(_orig_dirname(dst_rp), src_raw)
+                    if not (
+                        _is_under(dst_rp, write_Roots)
+                        and _is_under(src_target_abs, write_Roots)
+                        and _is_under(src_target_rp, write_Roots)
+                    ):
+                        _record_violation("sandbox_policy_violation:outside_workspace_write")
+                        if enforce_py_deny:
+                            raise _orig_PermissionError("sandbox_policy_violation:outside_workspace_write")
+            elif event in ("os.link", "os.rename", "os.replace"):
+                # link / rename / replace 均同時檢查來源與目的路徑，防堵跨界連結跳板。
+                if _orig_len(args) < 2 or not (_is_under(args[0], write_Roots) and _is_under(args[1], write_Roots)):
+                    _record_violation("sandbox_policy_violation:outside_workspace_write")
+                    if enforce_py_deny:
+                        raise _orig_PermissionError("sandbox_policy_violation:outside_workspace_write")
+            elif event in ("os.listdir", "os.scandir"):
+                if args and args[0] is not None and not _orig_isinstance(args[0], _orig_int):
+                    try:
+                        dir_raw = _orig_os_fsdecode(_orig_os_fspath(args[0]))
+                    except (_orig_TypeError, _orig_ValueError):
+                        _record_violation("sandbox_policy_violation:invalid_open_target")
+                        if enforce_py_deny:
+                            raise _orig_PermissionError("sandbox_policy_violation:invalid_open_target")
                         return
                     dir_norm = _orig_normpath(_orig_abspath(dir_raw))
                     dir_rp = _orig_realpath(dir_raw)
                     if _is_proc_path(dir_norm) or _is_proc_path(dir_rp):
                         if dir_norm not in _allowed_proc_reads or dir_rp not in _allowed_proc_reads:
                             _record_violation("sandbox_policy_violation:proc_access")
-                            raise PermissionError("sandbox_policy_violation:proc_access")
+                            raise _orig_PermissionError("sandbox_policy_violation:proc_access")
                         return
                     if not _is_under(dir_rp, read_Roots):
                         _record_violation("sandbox_policy_violation:outside_workspace_read")
                         if enforce_py_deny:
-                            raise PermissionError("sandbox_policy_violation:outside_workspace_read")
+                            raise _orig_PermissionError("sandbox_policy_violation:outside_workspace_read")
         finally:
             guard.busy = False
 
@@ -1119,36 +1314,36 @@ def _run_driver():
                     raw_errors = res_dict.get("errors")
                     raw_skipped = res_dict.get("skipped")
                     if (
-                        _orig_isinstance(raw_runs, bool)
-                        or not _orig_isinstance(raw_runs, int)
-                        or _orig_type(raw_failures) is not list
-                        or _orig_type(raw_errors) is not list
-                        or _orig_type(raw_skipped) is not list
+                        _orig_isinstance(raw_runs, _orig_bool)
+                        or not _orig_isinstance(raw_runs, _orig_int)
+                        or _orig_type(raw_failures) is not _orig_list
+                        or _orig_type(raw_errors) is not _orig_list
+                        or _orig_type(raw_skipped) is not _orig_list
                     ):
                         _record_violation("sandbox_policy_violation:unittest_monkeypatch")
                         aborted_exc = "unittest_result_corrupted"
                         errors += 1
                     else:
                         tests_run = raw_runs
-                        failures = len(raw_failures)
-                        errors = len(raw_errors)
-                        skipped = len(raw_skipped)
-                        for _tc, tb_text in list(raw_errors) + list(raw_failures):
+                        failures = _orig_len(raw_failures)
+                        errors = _orig_len(raw_errors)
+                        skipped = _orig_len(raw_skipped)
+                        for _tc, tb_text in _orig_list(raw_errors) + _orig_list(raw_failures):
                             if "PermissionError" in tb_text or "Operation not permitted" in tb_text:
                                 if not seen_violations:
                                     _record_violation("sandbox_policy_violation:os_permission_error")
-    except BaseException as exc:
-        aborted_exc = f"{type(exc).__name__}:{exc}"
+    except _orig_BaseException as exc:
+        aborted_exc = f"{_orig_type(exc).__name__}:{exc}"
         errors += 1
-        if isinstance(exc, PermissionError) or "Operation not permitted" in str(exc):
+        if _orig_isinstance(exc, _orig_PermissionError) or "Operation not permitted" in _orig_str(exc):
             if not seen_violations:
                 _record_violation("sandbox_policy_violation:os_permission_error")
 
     guard.busy = True
     try:
         try:
-            os.close(viol_fd)
-        except OSError:
+            _orig_os_close(viol_fd)
+        except _orig_OSError:
             pass
         sys.stderr.write(buf.getvalue())
         if aborted_exc:
@@ -1161,9 +1356,9 @@ def _run_driver():
             and failures == 0
             and errors == 0
             and skipped == 0
-            and len(seen_violations) == 0
+            and _orig_len(seen_violations) == 0
         )
-        payload_str = f"{tests_run}:{failures}:{errors}:{skipped}:{int(clean_pass)}:{','.join(seen_violations)}"
+        payload_str = f"{tests_run}:{failures}:{errors}:{skipped}:{_orig_int(clean_pass)}:{','.join(seen_violations)}"
         mac.update(payload_str.encode("utf-8"))
         receipt = {
             "tests_run": tests_run,
@@ -1171,17 +1366,17 @@ def _run_driver():
             "errors": errors,
             "skipped": skipped,
             "passed": clean_pass,
-            "violations": list(seen_violations),
+            "violations": _orig_list(seen_violations),
             "sig": mac.hexdigest(),
         }
         try:
             _write_all(receipt_fd, json.dumps(receipt).encode("utf-8"))
-        except OSError:
+        except _orig_OSError:
             clean_pass = False
         finally:
             try:
-                os.close(receipt_fd)
-            except OSError:
+                _orig_os_close(receipt_fd)
+            except _orig_OSError:
                 pass
     finally:
         guard.busy = False
@@ -1204,7 +1399,7 @@ def _run_backend_unittest(
     在隔離工作副本與 OS 核心沙箱（macOS sandbox-exec 或 Linux bwrap）中執行候選 Python 測試：
     - 僅複製工作樹一般檔案並排除 .git 與 symlink，防止候選程式竄改 repo_dir/.git/hooks/*；
     - 違規日誌與 HMAC 收據透過父行程繼承的匿名管線傳回，防止寫入暫存檔後遭偽造或清空；
-    - audit hook 阻擋同行程 Python 層 frame/GC/ctypes 內省，配合收據與 tests_run >= oracle 數防堵 os._exit(0) 與 0 測試繞過；
+    - audit hook 阻擋同行程 Python 層 frame/GC/ctypes/trace/profile/monitoring 內省，配合收據與 tests_run >= oracle 數防堵意外／初階 os._exit(0) 與 0 測試繞過；因同直譯器下 exc.__traceback__.tb_frame 與 .gi_frame 不觸發稽核事件，蓄意 tb_frame 偽造不在單行程收據防禦範圍內（須仰賴多行程 RPC 隔離），真正的系統邊界為 OS 核心沙箱與無 .git 工作副本；
     - 若無可用 OS 沙箱且未顯式指定 allow_unsandboxed=True，預設 fail-closed 拋出 RuntimeError。
     """
     sandbox_backend = _detect_os_sandbox_backend()

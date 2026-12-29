@@ -334,12 +334,15 @@ class _QuietStaticHandler(http.server.SimpleHTTPRequestHandler):
             self.send_header("Last-Modified", self.date_time_string(fd_stat.st_mtime))
             csp_port = self._resolve_csp_port()
             if csp_port is not None:
-                # 嚴格限定 connect-src 僅允許精確 HTTP loopback 來源，讓 Chromium 在發送 TCP/WS 握手前即封鎖所有 ws:/wss: 與跨 port 連線。
+                # 嚴格限定 connect-src 僅允許精確 HTTP loopback 來源並停用 worker/child/frame，讓 Chromium 在發送 TCP/WS 握手或建立子框架前即封鎖違規連線。
                 self.send_header(
                     "Content-Security-Policy",
                     f"default-src http://127.0.0.1:{csp_port} 'unsafe-inline' data: blob:; "
                     f"connect-src http://127.0.0.1:{csp_port}; "
                     "object-src 'none'; "
+                    "worker-src 'none'; "
+                    "child-src 'none'; "
+                    "frame-src 'none'; "
                     f"base-uri http://127.0.0.1:{csp_port}; "
                     f"form-action http://127.0.0.1:{csp_port}",
                 )
