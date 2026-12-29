@@ -1006,6 +1006,32 @@ class TsNoTypeAssertionsTemplateTests(unittest.TestCase):
         )
         self.assertEqual(sorted(v["line"] for v in violations), [2, 3, 4, 5, 6, 7, 8])
 
+    def test_arrow_labels_asi_type_compound_keyof_and_class_generic_type_body(self) -> None:
+        # 驗證 label/case/default 冒號、跨行 ASI `type\nfn =`、複合 `as`/`satisfies keyof` 皆保留斷言語境，且類別泛型內物件型別不誤判為 class_body。
+        src = (
+            "label: () => { return 1; } as unknown;\n"
+            "switch (1) { case 1: () => { return 1; } as unknown; default: () => { return 2; } as unknown; }\n"
+            "const a = type\n"
+            "fn = () => { return 1; } as unknown;\n"
+            'const k1 = "a" satisfies "b" | keyof { a: number } as unknown;\n'
+            'const k2 = "a" satisfies string extends number ? never : keyof { a: number } as unknown;\n'
+            "class Foo<T extends { [K in keyof Obj as string]: number }> { x = 1; }\n"
+            "export { a, k1, k2, Foo };\n"
+        )
+        target = self.workdir / "round2_ts_as_edges.ts"
+        target.write_text(src, encoding="utf-8")
+        proc = subprocess.run(
+            [NODE_BIN, str(self.copied_script), "--json", str(target)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        violations = assert_valid_json_report(
+            self, json.loads(proc.stdout), expected_invariant="ts-no-type-assertions", expected_ok=False
+        )
+        self.assertEqual(sorted(v["line"] for v in violations), [1, 2, 2, 4, 5, 6])
+
 
 @unittest.skipUnless(NODE_BIN is not None, "Node.js >= 18 is required to execute .mjs invariant templates")
 class TsPureCoreBoundaryTemplateTests(unittest.TestCase):
@@ -2224,6 +2250,56 @@ class TsPureCoreBoundaryTemplateTests(unittest.TestCase):
                 (5, "forbidden-global"),
             ],
         )
+
+    def test_arrow_labels_asi_type_compound_keyof_and_class_generic_regex(self) -> None:
+        # 驗證 label/case/default、跨行 ASI `type\nfn =` 與複合 `satisfies keyof` 後的 `/` 維持除法，且類別泛型內 `typeof fetch` 不誤報。
+        case_dir = self.workdir / "round2_ts_pure_edges"
+        case_dir.mkdir()
+        (case_dir / "entry.ts").write_text(
+            'label: () => { return 1; } / fetch("https://evil") / 1;\n'
+            'switch (1) { case 1: () => { return 1; } / fetch("https://evil") / 1; }\n'
+            "const a = type\n"
+            'fn = () => { return 1; } / fetch("https://evil") / 1;\n'
+            'const k1 = 1 satisfies 2 | keyof { [n: number]: unknown } / fetch("https://evil") / 1;\n'
+            'const k2 = 1 satisfies string extends number ? never : keyof { [n: number]: unknown } / fetch("https://evil") / 1;\n'
+            "export class Foo extends Base<{ fetch(): void }> {}\n"
+            "export { a, k1, k2 };\n",
+            encoding="utf-8",
+        )
+        proc, payload = self.run_checker("--pure-dir", str(case_dir))
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        violations = assert_valid_json_report(
+            self, payload, expected_invariant="ts-pure-core-boundary", expected_ok=False
+        )
+        self.assertEqual(
+            sorted((v["line"], v["rule"]) for v in violations),
+            [
+                (1, "forbidden-global"),
+                (2, "forbidden-global"),
+                (4, "forbidden-global"),
+                (5, "forbidden-global"),
+                (6, "forbidden-global"),
+            ],
+        )
+
+        # 同時驗證 `--config` 內 `ghost/../symlink_dir` 無法繞過 findSymlinkComponent。
+        outside_dir = self.workdir / "outside_pure_ghost"
+        outside_sub = outside_dir / "sub"
+        outside_sub.mkdir(parents=True)
+        (outside_sub / "mod.ts").write_text("export const x = 1;\n", encoding="utf-8")
+        sym_dir = self.workdir / "sym_pure_ghost"
+        sym_dir.symlink_to(outside_dir)
+        cfg_file = self.workdir / "ghost_pure.json"
+        cfg_file.write_text(
+            json.dumps({"pureDirs": ["ghost/../sym_pure_ghost/sub"]}),
+            encoding="utf-8",
+        )
+        ghost_proc, ghost_payload = self.run_checker("--config", str(cfg_file))
+        self.assertEqual(ghost_proc.returncode, 1, ghost_proc.stdout + ghost_proc.stderr)
+        ghost_violations = assert_valid_json_report(
+            self, ghost_payload, expected_invariant="ts-pure-core-boundary", expected_ok=False
+        )
+        self.assertEqual(ghost_violations[0]["rule"], "symlink-rejected")
 
 
 class PyImportBoundaryTemplateTests(unittest.TestCase):
@@ -5053,6 +5129,37 @@ class RunInvariantsRunnerTemplateTests(unittest.TestCase):
         real_cfg.write_text(json.dumps({"steps": []}), encoding="utf-8")
         base_proc, base_payload = self.run_runner(
             "--config", str(real_cfg), "--base-dir", str(link_dir / "sub")
+        )
+        self.assertEqual(base_proc.returncode, 1, base_proc.stderr + base_proc.stdout)
+        base_violations = assert_valid_json_report(
+            self, base_payload, expected_invariant="run-invariants", expected_ok=False
+        )
+        self.assertEqual(base_violations[0]["rule"], "symlink-rejected")
+
+    def test_rejects_ghost_dotdot_symlink_ancestor_bypass(self) -> None:
+        # 驗證 `ghost/../symlink_dir/sub/...` 與檔案路徑 `README.md/sub/../../symlink_dir/sub/...` 折疊後仍會觸發 symlink-rejected。
+        outside_root = self.workdir / "outside_ghost_root"
+        outside_sub = outside_root / "sub"
+        outside_sub.mkdir(parents=True)
+        (outside_sub / "invariants.json").write_text(json.dumps({"steps": []}), encoding="utf-8")
+
+        link_dir = self.repo_dir / "symlink_dir"
+        if not link_dir.exists():
+            link_dir.symlink_to(outside_root)
+
+        ghost_cfg = self.repo_dir / "ghost" / ".." / "symlink_dir" / "sub" / "invariants.json"
+        ghost_proc, ghost_payload = self.run_runner("--config", str(ghost_cfg))
+        self.assertEqual(ghost_proc.returncode, 1, ghost_proc.stderr + ghost_proc.stdout)
+        ghost_violations = assert_valid_json_report(
+            self, ghost_payload, expected_invariant="run-invariants", expected_ok=False
+        )
+        self.assertEqual(ghost_violations[0]["rule"], "symlink-rejected")
+
+        real_cfg = self.repo_dir / "valid_ghost_cfg.json"
+        real_cfg.write_text(json.dumps({"steps": []}), encoding="utf-8")
+        ghost_base = self.repo_dir / "ghost" / ".." / "symlink_dir" / "sub"
+        base_proc, base_payload = self.run_runner(
+            "--config", str(real_cfg), "--base-dir", str(ghost_base)
         )
         self.assertEqual(base_proc.returncode, 1, base_proc.stderr + base_proc.stdout)
         base_violations = assert_valid_json_report(

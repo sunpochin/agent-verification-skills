@@ -322,30 +322,46 @@ function isPlatformSymlinkPrefix(candidatePath) {
 }
 
 function findSymlinkComponent(rawPath, baseDir = process.cwd()) {
-  // 不先 realpath，逐層檢查使用者供應的每一段路徑元件，防止符號連結祖先目錄（含 `link/../real`）繞過拒讀。
+  // 不先 realpath，逐層檢查使用者供應的每一段路徑元件，防止 `link/../real` 或 `ghost/../link` 繞過拒讀。
   const isAbs = path.isAbsolute(rawPath);
   const parsed = path.parse(rawPath);
   const rest = isAbs ? rawPath.slice(parsed.root.length) : rawPath;
   const parts = rest.split(/[\\/]+/).filter(Boolean);
   let cursor = isAbs ? parsed.root : baseDir;
+  let lastEffectiveIdx = -1;
+  for (let idx = 0; idx < parts.length; idx += 1) {
+    if (parts[idx] !== "." && parts[idx] !== "..") {
+      lastEffectiveIdx = idx;
+    }
+  }
 
   for (let idx = 0; idx < parts.length; idx += 1) {
     const part = parts[idx];
     if (part === ".") continue;
     cursor = path.join(cursor, part);
     if (part === "..") continue;
-    const isFinal = idx === parts.length - 1;
+    const isFinal = idx === lastEffectiveIdx;
     let st;
     try {
       st = fs.lstatSync(cursor);
     } catch {
-      return null;
+      // 遇不存在之中間元件不可提前返回 null，否則後續 `..` 折疊後會放行後段符號連結。
+      continue;
     }
     if (st.isSymbolicLink()) {
       if (!isFinal && isPlatformSymlinkPrefix(cursor)) {
         continue;
       }
       return isAbs ? cursor : path.relative(baseDir, cursor) || part;
+    }
+  }
+  if (parts.length > 0 && (parts[parts.length - 1] === "." || parts[parts.length - 1] === "..")) {
+    try {
+      if (fs.lstatSync(cursor).isSymbolicLink()) {
+        return isAbs ? cursor : path.relative(baseDir, cursor) || cursor;
+      }
+    } catch {
+      // 目標不存在交由後續存在性檢查處理。
     }
   }
   return null;
@@ -633,7 +649,11 @@ function findClassHeaderStart(tokens, prevIdx) {
         // 僅在頂層泛型參數外調整 depthAngle，避免 `extends Base(1 > 0)` 內的比較運算子破壞 `<...>` 配對。
         if (depthParen === 0 && depthBracket === 0) depthAngle += 1;
       } else if (t.value === "<") {
-        if (depthParen === 0 && depthBracket === 0 && depthAngle > 0) depthAngle -= 1;
+        if (depthParen === 0 && depthBracket === 0) {
+          // 頂層未配對 `<` 表示正位於泛型參數或 heritage 型別引數內（如 `class Foo<T extends { ... }>`），不得誤判為 `class_body`。
+          if (depthAngle === 0) return -1;
+          depthAngle -= 1;
+        }
       } else if (
         depthParen === 0 &&
         depthBracket === 0 &&
@@ -977,6 +997,138 @@ function isTypeAliasEqualsBeforeBrace(tokens, prevIdx) {
   );
 }
 
+function isLabelOrCaseColon(tokens, colonIdx, enclosingBraceKind) {
+  const beforeColon = tokens[colonIdx - 1];
+  if (
+    beforeColon?.type === "ident" &&
+    !beforeColon.escaped &&
+    beforeColon.value === "default"
+  ) {
+    return true;
+  }
+  for (let k = colonIdx - 1; k >= 0; k -= 1) {
+    const t = tokens[k];
+    if (
+      t.type === "punct" &&
+      (t.value === ";" || t.value === "{" || t.value === "}")
+    ) {
+      break;
+    }
+    if (t.type === "ident" && !t.escaped && t.value === "case") {
+      return true;
+    }
+  }
+  if (
+    beforeColon?.type === "ident" &&
+    (enclosingBraceKind === null || enclosingBraceKind === "statement_block")
+  ) {
+    const beforeLabel = tokens[colonIdx - 2];
+    if (
+      !beforeLabel ||
+      (beforeLabel.type === "punct" &&
+        (beforeLabel.value === ";" ||
+          beforeLabel.value === "{" ||
+          beforeLabel.value === "}"))
+    ) {
+      return true;
+    }
+    const isDeclPrefix =
+      beforeLabel.type === "ident" &&
+      !beforeLabel.escaped &&
+      (beforeLabel.value === "const" ||
+        beforeLabel.value === "let" ||
+        beforeLabel.value === "var" ||
+        beforeLabel.value === "function" ||
+        beforeLabel.value === "class" ||
+        beforeLabel.value === "export" ||
+        beforeLabel.value === "declare" ||
+        beforeLabel.value === "public" ||
+        beforeLabel.value === "private" ||
+        beforeLabel.value === "protected" ||
+        beforeLabel.value === "readonly" ||
+        beforeLabel.value === "static" ||
+        beforeLabel.value === "abstract");
+    if (!isDeclPrefix && beforeLabel.endLine !== beforeColon.line) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isInsideAsOrSatisfiesTypeExpr(tokens, startIdx) {
+  // 在型別運算子 `keyof` 內回溯複合型別（`|`、`&`、條件型別 `?`/`:`、`extends` 與成對括號），判斷是否受外層 `as`/`satisfies` 包圍。
+  let depthParen = 0;
+  let depthBracket = 0;
+  let depthBrace = 0;
+  let depthAngle = 0;
+  for (let k = startIdx; k >= 0; k -= 1) {
+    const t = tokens[k];
+    if (t.type === "punct") {
+      if (t.value === ")") depthParen += 1;
+      else if (t.value === "(") {
+        if (depthParen === 0) return false;
+        depthParen -= 1;
+      } else if (t.value === "]") depthBracket += 1;
+      else if (t.value === "[") {
+        if (depthBracket === 0) return false;
+        depthBracket -= 1;
+      } else if (t.value === "}") depthBrace += 1;
+      else if (t.value === "{") {
+        if (depthBrace === 0) return false;
+        depthBrace -= 1;
+      } else if (t.value === ">") {
+        if (depthParen === 0 && depthBracket === 0 && depthBrace === 0) {
+          depthAngle += 1;
+        }
+      } else if (t.value === "<") {
+        if (depthParen === 0 && depthBracket === 0 && depthBrace === 0) {
+          if (depthAngle === 0) return false;
+          depthAngle -= 1;
+        }
+      } else if (
+        depthParen === 0 &&
+        depthBracket === 0 &&
+        depthBrace === 0 &&
+        depthAngle === 0 &&
+        (t.value === ";" ||
+          t.value === "," ||
+          t.value === "=" ||
+          t.value === "=>")
+      ) {
+        return false;
+      }
+      continue;
+    }
+    if (
+      depthParen === 0 &&
+      depthBracket === 0 &&
+      depthBrace === 0 &&
+      depthAngle === 0 &&
+      t.type === "ident" &&
+      !t.escaped
+    ) {
+      const prev = tokens[k - 1];
+      if (prev?.value === "." || prev?.value === "?.") continue;
+      if (t.value === "as" || t.value === "satisfies") {
+        return true;
+      }
+      if (
+        t.value === "return" ||
+        t.value === "const" ||
+        t.value === "let" ||
+        t.value === "var" ||
+        t.value === "type" ||
+        t.value === "interface" ||
+        t.value === "function" ||
+        t.value === "class"
+      ) {
+        return false;
+      }
+    }
+  }
+  return false;
+}
+
 function classifyArrowBodyBrace(tokens, arrowIdx, enclosingBraceKind) {
   const beforeArrow = tokens[arrowIdx - 1];
   if (!beforeArrow || beforeArrow.type !== "punct" || beforeArrow.value !== ")") {
@@ -1051,7 +1203,8 @@ function classifyArrowBodyBrace(tokens, arrowIdx, enclosingBraceKind) {
     headTok?.type === "punct" &&
     headTok.value === ":" &&
     headTok.isTernaryColon !== true &&
-    !(enclosingBraceKind === "object_literal" && beforeHead?.value !== ")")
+    !(enclosingBraceKind === "object_literal" && beforeHead?.value !== ")") &&
+    !isLabelOrCaseColon(tokens, headIdx, enclosingBraceKind)
   ) {
     return { kind: "type_body", isExprBody: false };
   }
@@ -1075,13 +1228,24 @@ function classifyArrowBodyBrace(tokens, arrowIdx, enclosingBraceKind) {
     }
     const aliasName = tokens[aliasIdx];
     const typeKw = tokens[aliasIdx - 1];
+    const beforeTypeKw = tokens[aliasIdx - 2];
+    const atTypeStmtBoundary =
+      !beforeTypeKw ||
+      (beforeTypeKw.type === "punct" &&
+        (beforeTypeKw.value === ";" ||
+          beforeTypeKw.value === "{" ||
+          beforeTypeKw.value === "}")) ||
+      (beforeTypeKw.type === "ident" &&
+        !beforeTypeKw.escaped &&
+        (beforeTypeKw.value === "export" || beforeTypeKw.value === "declare")) ||
+      beforeTypeKw.endLine !== typeKw?.line;
     if (
       aliasName?.type === "ident" &&
       typeKw?.type === "ident" &&
       !typeKw.escaped &&
       typeKw.value === "type" &&
-      tokens[aliasIdx - 2]?.value !== "." &&
-      tokens[aliasIdx - 2]?.value !== "?."
+      aliasName.line === typeKw.endLine &&
+      atTypeStmtBoundary
     ) {
       return { kind: "type_body", isExprBody: false };
     }
@@ -1136,33 +1300,10 @@ function classifyOpenBrace(
     return { kind: "type_body", isExprBody: false };
   }
   if (prevIsKeyword && prev.value === "keyof") {
-    // 跳過連續 `keyof` / `readonly` 前綴鏈，使 `as keyof { ... }` 與 `satisfies keyof { ... }` 閉合 `}` 維持運算式語境。
-    let k = prevIdx - 1;
-    while (k >= 0) {
-      const cur = tokens[k];
-      const beforeCur = tokens[k - 1];
-      if (
-        cur.type === "ident" &&
-        !cur.escaped &&
-        beforeCur?.value !== "." &&
-        beforeCur?.value !== "?." &&
-        (cur.value === "keyof" || cur.value === "readonly")
-      ) {
-        k -= 1;
-        continue;
-      }
-      break;
-    }
-    const prefixTok = tokens[k];
-    const beforePrefix = tokens[k - 1];
-    const isAsOrSatisfies =
-      prefixTok !== undefined &&
-      prefixTok.type === "ident" &&
-      !prefixTok.escaped &&
-      beforePrefix?.value !== "." &&
-      beforePrefix?.value !== "?." &&
-      (prefixTok.value === "as" || prefixTok.value === "satisfies");
-    return { kind: "type_body", isExprBody: isAsOrSatisfies };
+    return {
+      kind: "type_body",
+      isExprBody: isInsideAsOrSatisfiesTypeExpr(tokens, prevIdx - 1),
+    };
   }
   if (prev.type === "punct" && prev.value === "=>") {
     return classifyArrowBodyBrace(tokens, prevIdx, enclosingBraceKind);

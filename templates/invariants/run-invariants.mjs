@@ -86,30 +86,46 @@ function isPlatformSymlinkPrefix(candidatePath) {
 }
 
 function findSymlinkComponent(rawPath, baseDir = process.cwd()) {
-  // 不先 realpath/resolve，逐層檢查使用者供應的每一段路徑元件，防止符號連結祖先目錄（含 `link/sub` 或 `link/../real`）繞過拒讀。
+  // 不先 realpath/resolve，逐層檢查使用者供應的每一段路徑元件，防止 `link/sub`、`link/../real` 或 `ghost/../link` 繞過拒讀。
   const isAbs = path.isAbsolute(rawPath);
   const parsed = path.parse(rawPath);
   const rest = isAbs ? rawPath.slice(parsed.root.length) : rawPath;
   const parts = rest.split(/[\\/]+/).filter(Boolean);
   let cursor = isAbs ? parsed.root : baseDir;
+  let lastEffectiveIdx = -1;
+  for (let idx = 0; idx < parts.length; idx += 1) {
+    if (parts[idx] !== '.' && parts[idx] !== '..') {
+      lastEffectiveIdx = idx;
+    }
+  }
 
   for (let idx = 0; idx < parts.length; idx += 1) {
     const part = parts[idx];
     if (part === '.') continue;
     cursor = path.join(cursor, part);
     if (part === '..') continue;
-    const isFinal = idx === parts.length - 1;
+    const isFinal = idx === lastEffectiveIdx;
     let st;
     try {
       st = fs.lstatSync(cursor);
     } catch {
-      return null;
+      // 遇不存在之中間元件不可提前返回 null，否則後續 `..` 經 path.resolve 折疊後會放行後段符號連結。
+      continue;
     }
     if (st.isSymbolicLink()) {
       if (!isFinal && isPlatformSymlinkPrefix(cursor)) {
         continue;
       }
       return isAbs ? cursor : toPosixRelative(cursor, baseDir) || part;
+    }
+  }
+  if (parts.length > 0 && (parts[parts.length - 1] === '.' || parts[parts.length - 1] === '..')) {
+    try {
+      if (fs.lstatSync(cursor).isSymbolicLink()) {
+        return isAbs ? cursor : toPosixRelative(cursor, baseDir) || cursor;
+      }
+    } catch {
+      // 目標不存在交由後續存在性檢查處理。
     }
   }
   return null;
