@@ -94,10 +94,7 @@ def paired_bootstrap_ci(
     rng = random.Random(seed)
     means: list[float] = []
     for _ in range(iterations):
-        sample_sum = 0.0
-        for _ in range(n):
-            sample_sum += cleaned[rng.randrange(n)]
-        means.append(sample_sum / n)
+        means.append(statistics.fmean(cleaned[rng.randrange(n)] for _ in range(n)))
     means.sort()
     low = percentile(means, 2.5)
     high = percentile(means, 97.5)

@@ -66,6 +66,7 @@ TEST_STANDALONE_OK_RE = re.compile(
 )
 # UI 摘要經常以自然語言描述已驗證的 error/cancel/retry 復原狀態（如 "Error banner verified; error recovery OK"），
 # 故結構化欄位（支援有無 JSON 引號）採不分大小寫匹配，而段落首大寫 FAILED/ERROR/FAIL 僅匹配獨立或帶分隔符（: / = / (）的失敗標頭。
+UI_NOT_OK_RE = re.compile(r"\bNOT[ \t]+OK\b", re.IGNORECASE)
 UI_UPPERCASE_FAILURE_HEADER_RE = re.compile(
     r"(?:^|[;\r\n\u2028\u2029])[ \t]*(?:FAILED|ERROR|FAIL)(?:[ \t]*[:=(]|[ \t]*(?:$|[;\r\n\u2028\u2029]))"
 )
@@ -76,7 +77,7 @@ def _has_ui_failure_summary(summary: str) -> bool:
     return bool(
         STRUCTURED_FAIL_STATUS_RE.search(summary)
         or NONZERO_EXIT_CODE_SUMMARY_RE.search(summary)
-        or bool( re.search(r"\bNOT[ \t]+OK\b", summary, re.IGNORECASE) )
+        or UI_NOT_OK_RE.search(summary)
         or UI_UPPERCASE_FAILURE_HEADER_RE.search(summary)
         or NONZERO_BAD_COUNT_RE.search(summary_without_xfail)
     )
@@ -327,6 +328,13 @@ def evaluate_trajectory(record: Any) -> EvaluationResult:
     # UI 任務必須由真實提交後的 browser_eval 作為主要獨立驗證證據，禁止僅靠 role == "test" 繞過瀏覽器實測；其他任務則要求新鮮通過的 test。
     primary_verification_role = "browser_eval" if task_kind == "ui" else "test"
     has_fresh_passing_primary = _has_fresh_passing_role(primary_verification_role)
+    post_commit_primary_runs = (
+        [item for item in verification_cmds_by_role[primary_verification_role] if item[1] >= commit_dt]
+        if commit_dt is not None
+        else []
+    )
+    # 若提交後存在多筆主要驗證執行，延遲觀測的舊產物時間戳可能跨越後續執行起點，故必須顯式提供 command_index 消除來源歧義。
+    primary_source_ambiguous = len(post_commit_primary_runs) > 1
     latest_primary_runs = (
         _select_authoritative_latest_runs(verification_cmds_by_role[primary_verification_role])
         if has_fresh_passing_primary
@@ -410,9 +418,10 @@ def evaluate_trajectory(record: Any) -> EvaluationResult:
                 cmd_idx_valid and isinstance(raw_cmd_idx, int) and raw_cmd_idx in latest_primary_indices
             )
         else:
-            # 未顯式指定 command_index 時，僅採計最新主要驗證指令啟動後觀測到的產物，防止舊測試產物掩護後續 os._exit(0) 空跑。
+            # 僅在提交後主要驗證執行唯一（無來源歧義）時，允許未帶 command_index 的產物依最新啟動時間歸屬；多筆提交後執行一律要求顯式 command_index。
             belongs_to_latest_primary = (
                 has_fresh_passing_primary
+                and not primary_source_ambiguous
                 and latest_primary_max_start is not None
                 and art_dt is not None
                 and art_dt >= latest_primary_max_start
