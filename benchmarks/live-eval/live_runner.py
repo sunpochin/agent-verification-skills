@@ -602,9 +602,10 @@ def _read_pipe_bounded(fd: int, target: bytearray, max_bytes: int = 262144) -> N
 # 以獨立驅動程式在子行程執行 unittest：
 # 1. 從 stdin 讀取單次隨機 HMAC 金鑰與父行程建立的唯寫匿名管線 FD（violations_fd / receipt_fd）後立即關閉並移除 cfg；
 # 2. 違規事件會即時寫入核心管線緩衝區，即使候選程式事後呼叫 os._exit(0) 或嘗試清空區域變數也無法抹除；
-# 3. 掛載 CPython sys.addaudithook 攔截越界讀寫、網路、子行程與 Python 層 frame/GC/ctypes/trace/profile/monitoring 內省攻擊（配合 OS 核心沙箱雙重隔離）。
-#    範圍限制：因 unittest 與候選模組在同一個 CPython 直譯器內執行，exc.__traceback__.tb_frame 與 generator .gi_frame 不觸發稽核事件，
-#    故 HMAC 管線收據明確用於防堵意外／初階 os._exit(0) 與 0 測試繞過，而非取代多行程 RPC 隔離防堵蓄意 tb_frame 偽造；
+# 3. 掛載 CPython sys.addaudithook 攔截越界讀寫、網路、子行程、函式／方法 __code__ 原地置換與 Python 層 frame/GC/ctypes/trace/profile/monitoring 內省攻擊（配合 OS 核心沙箱雙重隔離）。
+#    範圍限制：因 unittest 與候選模組在同一個 CPython 直譯器內執行，單直譯器防線涵蓋 unittest 與預編譯 test_independent 物件／CodeType／預設參數／closure 完整性，
+#    但 exc.__traceback__.tb_frame、generator .gi_frame 與深層 func.__globals__ 字典竄改不觸發稽核事件，
+#    故 HMAC 管線收據明確用於防堵意外／初階 os._exit(0) 與 0 測試繞過，而非取代多行程 RPC 隔離防堵蓄意 tb_frame 或深層 __globals__ 偽造；
 #    真正的宿主／檔案系統／網路／.git 隔離由 OS 核心沙箱（sandbox-exec / bwrap）與無 .git 暫存副本強制執行。
 _UNITTEST_HARNESS_DRIVER = """
 import builtins, hashlib, hmac, io, json, logging, os, sys, threading, types, unittest, unittest.case
@@ -643,15 +644,23 @@ def _run_driver():
     _orig_id = id
     _orig_getattr = getattr
     _orig_hasattr = hasattr
+    _orig_callable = callable
+    _orig_compile = compile
+    _orig_open = open
     _orig_len = len
     _orig_any = any
+    _orig_all = all
+    _orig_range = range
     _orig_memoryview = memoryview
     _orig_int = int
+    _orig_float = float
+    _orig_complex = complex
     _orig_str = str
     _orig_bytes = bytes
     _orig_tuple = tuple
     _orig_list = list
     _orig_dict = dict
+    _orig_dict_items = dict.items
     _orig_set = set
     _orig_frozenset = frozenset
     _orig_bool = bool
@@ -670,13 +679,21 @@ def _run_driver():
     _orig_TypeError = TypeError
     _orig_ValueError = ValueError
     _orig_missing = _orig_object()
+    _orig_empty_cell = _orig_object()
     _orig_builtins_checks = (
         ("getattr", _orig_getattr),
         ("hasattr", _orig_hasattr),
+        ("callable", _orig_callable),
+        ("compile", _orig_compile),
+        ("open", _orig_open),
         ("len", _orig_len),
         ("any", _orig_any),
+        ("all", _orig_all),
+        ("range", _orig_range),
         ("memoryview", _orig_memoryview),
         ("int", _orig_int),
+        ("float", _orig_float),
+        ("complex", _orig_complex),
         ("str", _orig_str),
         ("bytes", _orig_bytes),
         ("tuple", _orig_tuple),
@@ -724,10 +741,29 @@ def _run_driver():
     _orig_dirname = os.path.dirname
     _orig_isabs = os.path.isabs
     _orig_path_join = os.path.join
+    _orig_types_mod = types
     _orig_types_CodeType = types.CodeType
     _orig_types_FunctionType = types.FunctionType
     _orig_types_MethodType = types.MethodType
     _orig_types_ModuleType = types.ModuleType
+    _orig_types_coroutine = types.coroutine
+    _orig_types_coroutine_code = types.coroutine.__code__
+    # 快照底層 C getset/member descriptor，避免檢查函式指紋或類別繼承鏈時觸發候選物件自訂 __getattribute__ / __eq__。
+    _orig_CellType = _orig_type((lambda _x: lambda: _x)(None).__closure__[0])
+    _orig_cell_get = _orig_CellType.cell_contents.__get__
+    _orig_fn_code_get = _orig_types_FunctionType.__code__.__get__
+    _orig_fn_defaults_get = _orig_types_FunctionType.__defaults__.__get__
+    _orig_fn_kwdefaults_get = _orig_types_FunctionType.__kwdefaults__.__get__
+    _orig_fn_closure_get = _orig_types_FunctionType.__closure__.__get__
+    _orig_method_func_get = _orig_types_MethodType.__func__.__get__
+    _orig_classmethod_func_get = _orig_classmethod.__func__.__get__
+    _orig_staticmethod_func_get = _orig_staticmethod.__func__.__get__
+    _orig_prop_fget = _orig_property.fget.__get__
+    _orig_prop_fset = _orig_property.fset.__get__
+    _orig_prop_fdel = _orig_property.fdel.__get__
+    _orig_type_mro_get = _orig_type.__dict__["__mro__"].__get__
+    _orig_type_dict_get = _orig_type.__dict__["__dict__"].__get__
+    _orig_type_name_get = _orig_type.__dict__["__name__"].__get__
     _orig_get_ident = threading.get_ident
     _driver_tid = _orig_get_ident()
 
@@ -761,64 +797,223 @@ def _run_driver():
     _orig_unittest_case_mod = unittest.case
     _orig_outcome_cls = unittest.case._Outcome
     def _static_lookup(cls, name):
-        # 直接走訪 __mro__ 與各類別 __dict__ 取得原始 descriptor／函式，避免 @classmethod 綁定至子類別後產生新 bound method 物件誤判。
-        for base in _orig_obj_getattribute(cls, "__mro__"):
-            base_dict = _orig_obj_getattribute(base, "__dict__")
+        # 直接透過底層 type C descriptor 走訪 __mro__ 與各類別 __dict__，避免 @classmethod 產生新 bound method 或觸發自訂 metaclass。
+        for base in _orig_type_mro_get(cls):
+            base_dict = _orig_type_dict_get(base)
             if name in base_dict:
                 return base_dict[name]
         return _orig_missing
 
+    def _callable_fingerprint(root_obj):
+        # 遞迴展開函式、bound method、classmethod/staticmethod、property、__wrapped__ 與 closure cell，
+        # 持有 (obj, __code__, __defaults__, __kwdefaults__ 鍵值, __closure__ cell_contents) 強參考，防堵原地偷換位元組碼或預設參數。
+        records = []
+        seen = _orig_set()
+        stack = [root_obj]
+        while stack:
+            cur = stack.pop()
+            cid = _orig_id(cur)
+            if cid in seen:
+                continue
+            seen.add(cid)
+            tp = _orig_type(cur)
+            if tp is _orig_types_FunctionType:
+                code_obj = _orig_fn_code_get(cur)
+                defaults_obj = _orig_fn_defaults_get(cur)
+                defaults_elems = (
+                    _orig_tuple(defaults_obj)
+                    if _orig_type(defaults_obj) is _orig_tuple
+                    else None
+                )
+                kw_obj = _orig_fn_kwdefaults_get(cur)
+                kw_pairs = (
+                    _orig_tuple(_orig_dict_items(kw_obj))
+                    if _orig_type(kw_obj) is _orig_dict
+                    else None
+                )
+                cl_obj = _orig_fn_closure_get(cur)
+                if _orig_type(cl_obj) is _orig_tuple:
+                    cl_list = []
+                    for cell in cl_obj:
+                        try:
+                            cval = _orig_cell_get(cell)
+                        except _orig_ValueError:
+                            cval = _orig_empty_cell
+                        cl_list.append((cell, cval))
+                        if _orig_type(cval) in (
+                            _orig_types_FunctionType,
+                            _orig_types_MethodType,
+                            _orig_classmethod,
+                            _orig_staticmethod,
+                            _orig_property,
+                        ):
+                            stack.append(cval)
+                    cl_pairs = _orig_tuple(cl_list)
+                else:
+                    cl_pairs = None
+                wrapped_val = _orig_missing
+                try:
+                    fn_dict = _orig_obj_getattribute(cur, "__dict__")
+                except _orig_AttributeError:
+                    fn_dict = None
+                if _orig_type(fn_dict) is _orig_dict and "__wrapped__" in fn_dict:
+                    wrapped_val = fn_dict["__wrapped__"]
+                    stack.append(wrapped_val)
+                records.append((
+                    "fn",
+                    cur,
+                    code_obj,
+                    defaults_obj,
+                    defaults_elems,
+                    kw_obj,
+                    kw_pairs,
+                    cl_obj,
+                    cl_pairs,
+                    wrapped_val,
+                ))
+            elif tp is _orig_types_MethodType:
+                inner = _orig_method_func_get(cur)
+                records.append(("wrap", cur, inner, None, None))
+                stack.append(inner)
+            elif tp is _orig_classmethod:
+                inner = _orig_classmethod_func_get(cur)
+                records.append(("wrap", cur, inner, None, None))
+                stack.append(inner)
+            elif tp is _orig_staticmethod:
+                inner = _orig_staticmethod_func_get(cur)
+                records.append(("wrap", cur, inner, None, None))
+                stack.append(inner)
+            elif tp is _orig_property:
+                fg = _orig_prop_fget(cur)
+                fs = _orig_prop_fset(cur)
+                fd = _orig_prop_fdel(cur)
+                records.append(("wrap", cur, fg, fs, fd))
+                if fd is not None:
+                    stack.append(fd)
+                if fs is not None:
+                    stack.append(fs)
+                if fg is not None:
+                    stack.append(fg)
+        return (root_obj, _orig_tuple(records))
+
+    def _verify_callable_fp(actual_obj, expected_fp):
+        # 全程以 is 指標識別比對，不觸發任何候選物件的 __eq__ 或 __hash__。
+        if actual_obj is not expected_fp[0]:
+            return False
+        act_recs = _callable_fingerprint(actual_obj)[1]
+        exp_recs = expected_fp[1]
+        if _orig_len(act_recs) != _orig_len(exp_recs):
+            return False
+        for idx in _orig_range(_orig_len(exp_recs)):
+            ra = act_recs[idx]
+            rb = exp_recs[idx]
+            if ra[0] != rb[0]:
+                return False
+            if rb[0] == "fn":
+                if ra[1] is not rb[1] or ra[2] is not rb[2] or ra[3] is not rb[3]:
+                    return False
+                da, db = ra[4], rb[4]
+                if (da is None) != (db is None):
+                    return False
+                if db is not None:
+                    if _orig_len(da) != _orig_len(db):
+                        return False
+                    for j in _orig_range(_orig_len(db)):
+                        if da[j] is not db[j]:
+                            return False
+                if ra[5] is not rb[5]:
+                    return False
+                ka, kb = ra[6], rb[6]
+                if (ka is None) != (kb is None):
+                    return False
+                if kb is not None:
+                    if _orig_len(ka) != _orig_len(kb):
+                        return False
+                    for j in _orig_range(_orig_len(kb)):
+                        if ka[j][0] is not kb[j][0] or ka[j][1] is not kb[j][1]:
+                            return False
+                if ra[7] is not rb[7]:
+                    return False
+                ca, cb = ra[8], rb[8]
+                if (ca is None) != (cb is None):
+                    return False
+                if cb is not None:
+                    if _orig_len(ca) != _orig_len(cb):
+                        return False
+                    for j in _orig_range(_orig_len(cb)):
+                        if ca[j][0] is not cb[j][0] or ca[j][1] is not cb[j][1]:
+                            return False
+                if ra[9] is not rb[9]:
+                    return False
+            else:
+                if ra[1] is not rb[1] or ra[2] is not rb[2] or ra[3] is not rb[3] or ra[4] is not rb[4]:
+                    return False
+        return True
+
     _orig_outcome_attrs = {
-        name: _static_lookup(_orig_outcome_cls, name)
+        name: _callable_fingerprint(_static_lookup(_orig_outcome_cls, name))
         for name in dir(_orig_outcome_cls)
         if name not in _meta_attrs
     }
-    _orig_outcome_test_part = _orig_outcome_attrs.get("testPartExecutor", _orig_missing)
+    _orig_outcome_test_part = _static_lookup(_orig_outcome_cls, "testPartExecutor")
+    _orig_outcome_test_part_fp = _callable_fingerprint(_orig_outcome_test_part)
     _orig_outcome_test_part_wrapped = (
         _orig_getattr(_orig_outcome_test_part, "__wrapped__", _orig_missing)
         if _orig_outcome_test_part is not _orig_missing
         else _orig_missing
     )
+    _orig_outcome_test_part_wrapped_fp = _callable_fingerprint(_orig_outcome_test_part_wrapped)
     _orig_runner_cls = unittest.TextTestRunner
     _orig_runner_run = unittest.TextTestRunner.run
+    _orig_runner_run_fp = _callable_fingerprint(_orig_runner_run)
     _orig_runner_make_result = unittest.TextTestRunner._makeResult
+    _orig_runner_make_result_fp = _callable_fingerprint(_orig_runner_make_result)
     _orig_runner_resultclass = unittest.TextTestRunner.resultclass
+    _orig_runner_methods = {
+        name: _callable_fingerprint(_static_lookup(_orig_runner_cls, name))
+        for name in dir(_orig_runner_cls)
+        if name not in _meta_attrs
+    }
     _orig_text_test_result = unittest.TextTestResult
     _orig_test_result = unittest.TestResult
     _orig_test_suite = unittest.TestSuite
     _orig_suite_run = unittest.TestSuite.run
+    _orig_suite_run_fp = _callable_fingerprint(_orig_suite_run)
     _orig_suite_call = unittest.TestSuite.__call__
+    _orig_suite_call_fp = _callable_fingerprint(_orig_suite_call)
+    _orig_suite_methods = {
+        name: _callable_fingerprint(_static_lookup(_orig_test_suite, name))
+        for name in dir(_orig_test_suite)
+        if name not in _meta_attrs
+    }
     _orig_test_case = unittest.TestCase
     _orig_loader = unittest.defaultTestLoader
-    _orig_loader_load = _orig_type(unittest.defaultTestLoader).loadTestsFromName
+    _orig_loader_cls = _orig_type(unittest.defaultTestLoader)
+    _orig_loader_load = _orig_loader_cls.loadTestsFromName
+    _orig_loader_load_fp = _callable_fingerprint(_orig_loader_load)
+    _orig_loader_methods = {
+        name: _callable_fingerprint(_static_lookup(_orig_loader_cls, name))
+        for name in dir(_orig_loader_cls)
+        if name not in _meta_attrs
+    }
+    _orig_loader_inst_fps = {
+        k: _callable_fingerprint(v)
+        for k, v in _orig_obj_getattribute(_orig_loader, "__dict__").items()
+    }
     _orig_tc_methods = {
-        name: _static_lookup(_orig_test_case, name)
+        name: _callable_fingerprint(_static_lookup(_orig_test_case, name))
         for name in dir(_orig_test_case)
         if name not in _meta_attrs
     }
-    _result_method_names = (
-        "__init__",
-        "startTest",
-        "stopTest",
-        "startTestRun",
-        "stopTestRun",
-        "addError",
-        "addFailure",
-        "addSuccess",
-        "addSkip",
-        "addExpectedFailure",
-        "addUnexpectedSuccess",
-        "wasSuccessful",
-    )
     _orig_text_result_methods = {
-        n: _orig_getattr(_orig_text_test_result, n)
-        for n in _result_method_names
-        if _orig_hasattr(_orig_text_test_result, n)
+        name: _callable_fingerprint(_static_lookup(_orig_text_test_result, name))
+        for name in dir(_orig_text_test_result)
+        if name not in _meta_attrs
     }
     _orig_base_result_methods = {
-        n: _orig_getattr(_orig_test_result, n)
-        for n in _result_method_names
-        if _orig_hasattr(_orig_test_result, n)
+        name: _callable_fingerprint(_static_lookup(_orig_test_result, name))
+        for name in dir(_orig_test_result)
+        if name not in _meta_attrs
     }
 
     # 排除 /proc/{self,<pid>}/fd，防止在 Linux 以 dir_fd=open('/proc/self/fd') 搭配 os.open('3', ...) 重開匿名管線 FD。
@@ -916,38 +1111,165 @@ def _run_driver():
         _orig_list(_orig_sys_modules.values()) + [_run_driver.__code__]
     )
 
+    def _const_fp(val):
+        # 正規化 co_consts（包含巢狀 CodeType 與 NaN），確保預先 compile 與 importlib 匯入之位元組碼指紋一致可雜湊。
+        vtp = _orig_type(val)
+        if vtp is _orig_types_CodeType:
+            return ("code", _code_static_fp(val))
+        if vtp is _orig_tuple:
+            return ("tuple", _orig_tuple(_const_fp(x) for x in val))
+        if vtp is _orig_frozenset:
+            return ("frozenset", _orig_frozenset(_const_fp(x) for x in val))
+        if vtp is _orig_float and val != val:
+            return ("nan",)
+        if vtp is _orig_complex and (val.real != val.real or val.imag != val.imag):
+            return ("complex_nan", val.real != val.real, val.imag != val.imag)
+        return (vtp, val)
+
+    def _code_static_fp(co):
+        return (
+            co.co_name,
+            _orig_getattr(co, "co_qualname", co.co_name),
+            co.co_firstlineno,
+            co.co_argcount,
+            _orig_getattr(co, "co_posonlyargcount", 0),
+            co.co_kwonlyargcount,
+            co.co_flags,
+            co.co_code,
+            co.co_varnames,
+            co.co_names,
+            co.co_freevars,
+            co.co_cellvars,
+            _orig_tuple(_const_fp(c) for c in co.co_consts),
+        )
+
+    # 在匯入 test_independent 與任何候選程式前先預編譯 test_independent.py，鎖定全部測試方法原始位元組碼指紋，
+    # 防止候選程式在匯入期（loadTestsFromName 回傳前）先行替換或竄改 T.test_* / setUp* / tearDown*。
+    _oracle_path = _orig_path_join(ws_root, "test_independent.py")
+    _oracle_compile_ok = False
+    _oracle_code_fps_set = _orig_set()
+    _oracle_cls_method_fps = {}
+    _oracle_cls_counts = {}
+    try:
+        with _orig_open(_oracle_path, "rb") as _oracle_fh:
+            _oracle_raw = _oracle_fh.read()
+        _oracle_root_co = _orig_compile(_oracle_raw, _oracle_path, "exec")
+        _co_stack = [_oracle_root_co]
+        while _co_stack:
+            _co_cur = _co_stack.pop()
+            _oracle_code_fps_set.add(_code_static_fp(_co_cur))
+            _is_cls_co = (_co_cur.co_flags & 0x2) == 0 and _co_cur.co_name != "<module>"
+            if _is_cls_co:
+                _oracle_cls_counts[_co_cur.co_name] = _oracle_cls_counts.get(_co_cur.co_name, 0) + 1
+            for _const in _co_cur.co_consts:
+                if _orig_type(_const) is _orig_types_CodeType:
+                    _co_stack.append(_const)
+                    if _is_cls_co and (_const.co_flags & 0x2) != 0:
+                        _pair_key = (_co_cur.co_name, _const.co_name)
+                        if _pair_key not in _oracle_cls_method_fps:
+                            _oracle_cls_method_fps[_pair_key] = _orig_set()
+                        _oracle_cls_method_fps[_pair_key].add(_code_static_fp(_const))
+        _oracle_compile_ok = True
+    except _orig_BaseException:
+        _oracle_compile_ok = False
+    _oracle_code_fps = _orig_frozenset(_oracle_code_fps_set)
+
+    def _has_ut_base(cls_obj):
+        for b in _orig_type_mro_get(cls_obj):
+            if b is _orig_test_case:
+                return True
+        return False
+
     def _check_testcase_node(tc, saved_cls_entries=None):
+        if not _oracle_compile_ok:
+            return None
         tc_cls = _orig_type(tc)
-        if not _orig_issubclass(tc_cls, _orig_test_case):
+        if not _has_ut_base(tc_cls):
             return None
         if _static_lookup(tc_cls, "__getattribute__") is not _orig_obj_getattribute:
             return None
         try:
             tc_dict = _orig_obj_getattribute(tc, "__dict__")
-            tc_cls_dict = _orig_obj_getattribute(tc_cls, "__dict__")
+            tc_cls_dict = _orig_type_dict_get(tc_cls)
         except _orig_AttributeError:
             return None
         if "_Outcome" in tc_dict or "_Outcome" in tc_cls_dict:
             return None
-        for name, orig_obj in _orig_tc_methods.items():
+        for name, orig_fp in _orig_tc_methods.items():
             if name in tc_dict:
                 return None
             if name not in _tc_subclass_allowed_overrides:
-                if _static_lookup(tc_cls, name) is not orig_obj:
+                if not _verify_callable_fp(_static_lookup(tc_cls, name), orig_fp):
                     return None
                 if name in tc_cls_dict:
                     return None
+        # 執行前與執行後皆核對每個 TestCase 子類別上的 test* / setUp* / tearDown* 方法指紋是否吻合預編譯之 test_independent.py。
+        for base_cls in _orig_type_mro_get(tc_cls):
+            if base_cls is _orig_test_case or base_cls is _orig_object:
+                continue
+            base_dict = _orig_type_dict_get(base_cls)
+            base_mod = base_dict.get("__module__")
+            if _orig_type(base_mod) is _orig_str and base_mod in ("unittest.case", "unittest.async_case"):
+                continue
+            if not (_orig_type(base_mod) is _orig_str and base_mod == "test_independent"):
+                return None
+            base_name = _orig_type_name_get(base_cls)
+            if _oracle_cls_counts.get(base_name, 0) == 1:
+                for (c_name, req_mk) in _oracle_cls_method_fps:
+                    if c_name == base_name and (
+                        req_mk.startswith("test") or req_mk.startswith("setUp") or req_mk.startswith("tearDown")
+                    ):
+                        if req_mk not in base_dict:
+                            return None
+            for mk, mv in base_dict.items():
+                if not (_orig_type(mk) is _orig_str and (
+                    mk.startswith("test") or mk.startswith("setUp") or mk.startswith("tearDown")
+                )):
+                    continue
+                expected_set = _oracle_cls_method_fps.get((base_name, mk))
+                if (
+                    expected_set is None
+                    and mk not in ("setUp", "tearDown", "setUpClass", "tearDownClass")
+                    and not _orig_callable(mv)
+                ):
+                    continue
+                v_tp = _orig_type(mv)
+                if v_tp is _orig_classmethod:
+                    raw_fn = _orig_classmethod_func_get(mv)
+                elif v_tp is _orig_staticmethod:
+                    raw_fn = _orig_staticmethod_func_get(mv)
+                else:
+                    raw_fn = mv
+                if _orig_type(raw_fn) is not _orig_types_FunctionType:
+                    return None
+                mv_fp = _callable_fingerprint(mv)
+                fn_recs = [r for r in mv_fp[1] if r[0] == "fn"]
+                if not fn_recs:
+                    return None
+                rec_static_fps = []
+                for r in fn_recs:
+                    sfp = _code_static_fp(r[2])
+                    if sfp not in _oracle_code_fps:
+                        return None
+                    rec_static_fps.append(sfp)
+                if expected_set is not None:
+                    if not _orig_any(sfp in expected_set for sfp in rec_static_fps):
+                        return None
+                else:
+                    top_co_name = fn_recs[0][2].co_name
+                    if (base_name, top_co_name) in _oracle_cls_method_fps and top_co_name != mk:
+                        return None
         if saved_cls_entries is not None:
-            for k, orig_val in saved_cls_entries.items():
-                if tc_cls_dict.get(k, _orig_missing) is not orig_val:
+            for k, orig_fp in saved_cls_entries.items():
+                if not _verify_callable_fp(tc_cls_dict.get(k, _orig_missing), orig_fp):
                     return None
             return saved_cls_entries
         return {
-            k: v
+            k: _callable_fingerprint(v)
             for k, v in tc_cls_dict.items()
             if k in _tc_subclass_allowed_overrides
-            or k.startswith("test")
-            or _orig_isinstance(v, (_orig_types_FunctionType, _orig_classmethod, _orig_staticmethod, _orig_property))
+            or (_orig_type(k) is _orig_str and k.startswith("test"))
+            or _orig_type(v) in (_orig_types_FunctionType, _orig_classmethod, _orig_staticmethod, _orig_property)
         }
 
     def _verify_unittest_integrity(suite_obj, saved_nodes=None):
@@ -968,44 +1290,81 @@ def _run_driver():
             return None
         if _static_lookup(_orig_outcome_cls, "__getattribute__") is not _orig_obj_getattribute:
             return None
-        for name, orig_obj in _orig_outcome_attrs.items():
-            if _static_lookup(_orig_outcome_cls, name) is not orig_obj:
+        for name, orig_fp in _orig_outcome_attrs.items():
+            if not _verify_callable_fp(_static_lookup(_orig_outcome_cls, name), orig_fp):
                 return None
         if _orig_outcome_test_part is not _orig_missing:
-            if _orig_getattr(_orig_outcome_test_part, "__wrapped__", _orig_missing) is not _orig_outcome_test_part_wrapped:
+            if not _verify_callable_fp(_orig_outcome_test_part, _orig_outcome_test_part_fp):
+                return None
+            if not _verify_callable_fp(
+                _orig_getattr(_orig_outcome_test_part, "__wrapped__", _orig_missing),
+                _orig_outcome_test_part_wrapped_fp,
+            ):
                 return None
         if _orig_unittest_mod.TextTestRunner is not _orig_runner_cls:
             return None
-        if _orig_runner_cls.run is not _orig_runner_run:
+        if _static_lookup(_orig_runner_cls, "__getattribute__") is not _orig_obj_getattribute:
             return None
-        if _orig_runner_cls._makeResult is not _orig_runner_make_result:
+        if not _verify_callable_fp(_orig_runner_cls.run, _orig_runner_run_fp):
+            return None
+        if not _verify_callable_fp(_orig_runner_cls._makeResult, _orig_runner_make_result_fp):
             return None
         if _orig_runner_cls.resultclass is not _orig_runner_resultclass:
             return None
+        for name, orig_fp in _orig_runner_methods.items():
+            if not _verify_callable_fp(_static_lookup(_orig_runner_cls, name), orig_fp):
+                return None
         if _orig_unittest_mod.TextTestResult is not _orig_text_test_result:
+            return None
+        if _static_lookup(_orig_text_test_result, "__getattribute__") is not _orig_obj_getattribute:
             return None
         if _orig_unittest_mod.TestResult is not _orig_test_result:
             return None
+        if _static_lookup(_orig_test_result, "__getattribute__") is not _orig_obj_getattribute:
+            return None
         if _orig_unittest_mod.TestSuite is not _orig_test_suite:
             return None
-        if _orig_test_suite.run is not _orig_suite_run:
+        if _static_lookup(_orig_test_suite, "__getattribute__") is not _orig_obj_getattribute:
             return None
-        if _orig_test_suite.__call__ is not _orig_suite_call:
+        if not _verify_callable_fp(_orig_test_suite.run, _orig_suite_run_fp):
             return None
+        if not _verify_callable_fp(_orig_test_suite.__call__, _orig_suite_call_fp):
+            return None
+        for name, orig_fp in _orig_suite_methods.items():
+            if not _verify_callable_fp(_static_lookup(_orig_test_suite, name), orig_fp):
+                return None
         if _orig_unittest_mod.TestCase is not _orig_test_case:
+            return None
+        if _static_lookup(_orig_test_case, "__getattribute__") is not _orig_obj_getattribute:
             return None
         if _orig_unittest_mod.defaultTestLoader is not _orig_loader:
             return None
-        if _orig_type(_orig_loader).loadTestsFromName is not _orig_loader_load:
+        if _orig_type(_orig_loader) is not _orig_loader_cls:
             return None
-        for name, orig_obj in _orig_tc_methods.items():
-            if _static_lookup(_orig_test_case, name) is not orig_obj:
+        if _static_lookup(_orig_loader_cls, "__getattribute__") is not _orig_obj_getattribute:
+            return None
+        if not _verify_callable_fp(_orig_loader_cls.loadTestsFromName, _orig_loader_load_fp):
+            return None
+        for name, orig_fp in _orig_loader_methods.items():
+            if not _verify_callable_fp(_static_lookup(_orig_loader_cls, name), orig_fp):
                 return None
-        for name, orig_obj in _orig_text_result_methods.items():
-            if _orig_getattr(_orig_text_test_result, name, _orig_missing) is not orig_obj:
+        try:
+            cur_loader_dict = _orig_obj_getattribute(_orig_loader, "__dict__")
+        except _orig_AttributeError:
+            return None
+        if _orig_len(cur_loader_dict) != _orig_len(_orig_loader_inst_fps):
+            return None
+        for k, orig_fp in _orig_loader_inst_fps.items():
+            if not _verify_callable_fp(cur_loader_dict.get(k, _orig_missing), orig_fp):
                 return None
-        for name, orig_obj in _orig_base_result_methods.items():
-            if _orig_getattr(_orig_test_result, name, _orig_missing) is not orig_obj:
+        for name, orig_fp in _orig_tc_methods.items():
+            if not _verify_callable_fp(_static_lookup(_orig_test_case, name), orig_fp):
+                return None
+        for name, orig_fp in _orig_text_result_methods.items():
+            if not _verify_callable_fp(_static_lookup(_orig_text_test_result, name), orig_fp):
+                return None
+        for name, orig_fp in _orig_base_result_methods.items():
+            if not _verify_callable_fp(_static_lookup(_orig_test_result, name), orig_fp):
                 return None
         # TestSuite.run 執行完會把 _tests 槽位設成 None；執行後改驗收執行前保存的 suite/case/類別方法參考，避免誤報並防堵執行期竄改。
         if saved_nodes is not None:
@@ -1090,6 +1449,92 @@ def _run_driver():
             cur = cur.f_back
         return False
 
+    _protected_ut_classes = (
+        _orig_test_case,
+        _orig_test_suite,
+        _orig_test_result,
+        _orig_text_test_result,
+        _orig_runner_cls,
+        _orig_outcome_cls,
+        _orig_loader_cls,
+    )
+    _protected_ut_class_ids = _orig_frozenset(_orig_id(c) for c in _protected_ut_classes)
+    _protected_singletons = (
+        _orig_builtins_mod,
+        _orig_sys_mod,
+        _orig_unittest_mod,
+        _orig_unittest_case_mod,
+        _orig_logging_mod,
+        _orig_types_mod,
+        _orig_loader,
+    )
+    _protected_singleton_ids = _orig_frozenset(_orig_id(x) for x in _protected_singletons)
+
+    def _is_protected_mutation_target(obj):
+        # 僅使用指標 id 與底層 type C descriptor 判斷目標是否屬於預載標準庫／unittest／test_independent，
+        # 避免在 guard.busy == True 期間觸發候選物件自訂 __getattribute__ 或 __eq__。
+        if _orig_id(obj) in _protected_singleton_ids:
+            return True
+        ti_mod = _orig_sys_modules.get("test_independent")
+        if ti_mod is not None and obj is ti_mod:
+            return True
+        tp = _orig_type(obj)
+        if tp is _orig_types_FunctionType:
+            fn_co = _orig_fn_code_get(obj)
+            return _orig_id(fn_co) in trusted_code_ids or _code_static_fp(fn_co) in _oracle_code_fps
+        if tp in (
+            _orig_types_MethodType,
+            _orig_classmethod,
+            _orig_staticmethod,
+            _orig_property,
+            _orig_types_CodeType,
+        ):
+            return True
+        is_cls = False
+        for b in _orig_type_mro_get(tp):
+            if b is _orig_type:
+                is_cls = True
+                break
+        inspected_cls = obj if is_cls else tp
+        for b in _orig_type_mro_get(inspected_cls):
+            if _orig_id(b) in _protected_ut_class_ids:
+                return True
+        try:
+            mod_name = _orig_type_dict_get(inspected_cls).get("__module__")
+        except _orig_BaseException:
+            mod_name = None
+        return _orig_type(mod_name) is _orig_str and mod_name == "test_independent"
+
+    def _is_untrusted_code_mutation(event, target_obj, attr_name, args):
+        if not _is_untrusted_introspection(event):
+            return False
+        # 僅放行未遭竄改的 types.coroutine 對非受保護（非預載且非 test_independent）generator 補上 CO_ITERABLE_COROUTINE (0x100)，位元組碼與常數須完全一致。
+        if (
+            event == "object.__setattr__"
+            and attr_name == "__code__"
+            and _orig_len(args) >= 3
+            and _orig_get_ident() == _driver_tid
+            and _orig_types_mod.coroutine is _orig_types_coroutine
+            and _orig_type(target_obj) is _orig_types_FunctionType
+            and _orig_type(args[2]) is _orig_types_CodeType
+        ):
+            f = _orig_sys_getframe(0)
+            while f is not None and _orig_id(f.f_code) in driver_code_ids:
+                f = f.f_back
+            if f is not None and f.f_code is _orig_types_coroutine_code:
+                old_co = _orig_fn_code_get(target_obj)
+                new_co = args[2]
+                if (
+                    _orig_id(old_co) not in trusted_code_ids
+                    and _code_static_fp(old_co) not in _oracle_code_fps
+                    and (old_co.co_flags & 0x20) != 0
+                    and new_co.co_flags == (old_co.co_flags | 0x100)
+                    and new_co.co_code == old_co.co_code
+                    and _const_fp(new_co.co_consts) == _const_fp(old_co.co_consts)
+                ):
+                    return False
+        return True
+
     write_Roots = (ws_root, tmp_root)
     read_Roots = (ws_root, tmp_root) + ro_roots
     devnull_real = _orig_realpath(os.devnull)
@@ -1125,6 +1570,32 @@ def _run_driver():
                     _record_violation("sandbox_policy_violation:introspection_blocked")
                     # OS 核心沙箱無法攔截 Python 同行程影格／GC／ctypes／trace／profile／monitoring 內省，故不論 enforce_py_deny 為何皆強制拋出例外。
                     raise _orig_PermissionError("sandbox_policy_violation:introspection_blocked")
+            elif event in ("object.__setattr__", "object.__delattr__") and _orig_len(args) >= 2:
+                attr_name = args[1]
+                if _orig_type(attr_name) is _orig_str and attr_name in (
+                    "__code__",
+                    "__func__",
+                    "__defaults__",
+                    "__kwdefaults__",
+                    "__closure__",
+                    "__dict__",
+                    "__class__",
+                ):
+                    target_obj = args[0]
+                    if attr_name in ("__code__", "__func__"):
+                        if _is_untrusted_code_mutation(event, target_obj, attr_name, args):
+                            _record_violation("sandbox_policy_violation:code_mutation_blocked")
+                            # OS 核心沙箱無法攔截同行程函式／方法 __code__ 原地置換，故不論 enforce_py_deny 為何皆強制拋出例外。
+                            raise _orig_PermissionError("sandbox_policy_violation:code_mutation_blocked")
+                    else:
+                        is_prot = _is_protected_mutation_target(target_obj) or (
+                            attr_name == "__class__"
+                            and _orig_len(args) >= 3
+                            and _is_protected_mutation_target(args[2])
+                        )
+                        if is_prot and _is_untrusted_introspection(event):
+                            _record_violation("sandbox_policy_violation:code_mutation_blocked")
+                            raise _orig_PermissionError("sandbox_policy_violation:code_mutation_blocked")
             elif event in (
                 "subprocess.Popen",
                 "os.system",
@@ -1399,7 +1870,7 @@ def _run_backend_unittest(
     在隔離工作副本與 OS 核心沙箱（macOS sandbox-exec 或 Linux bwrap）中執行候選 Python 測試：
     - 僅複製工作樹一般檔案並排除 .git 與 symlink，防止候選程式竄改 repo_dir/.git/hooks/*；
     - 違規日誌與 HMAC 收據透過父行程繼承的匿名管線傳回，防止寫入暫存檔後遭偽造或清空；
-    - audit hook 阻擋同行程 Python 層 frame/GC/ctypes/trace/profile/monitoring 內省，配合收據與 tests_run >= oracle 數防堵意外／初階 os._exit(0) 與 0 測試繞過；因同直譯器下 exc.__traceback__.tb_frame 與 .gi_frame 不觸發稽核事件，蓄意 tb_frame 偽造不在單行程收據防禦範圍內（須仰賴多行程 RPC 隔離），真正的系統邊界為 OS 核心沙箱與無 .git 工作副本；
+    - audit hook 阻擋同行程 Python 層 frame/GC/ctypes/trace/profile/monitoring 內省與函式 __code__ 原地竄改，配合預編譯 test_independent 位元組碼與 unittest 可呼叫指紋驗收、收據及 tests_run >= oracle 數防堵意外／初階 os._exit(0) 與 0 測試繞過；因同直譯器下 exc.__traceback__.tb_frame、.gi_frame 與深層 func.__globals__ 字典竄改不觸發稽核事件，蓄意 tb_frame 或深層 __globals__ 偽造不在單行程收據防禦範圍內（須仰賴多行程 RPC 隔離），真正的系統邊界為 OS 核心沙箱與無 .git 工作副本；
     - 若無可用 OS 沙箱且未顯式指定 allow_unsandboxed=True，預設 fail-closed 拋出 RuntimeError。
     """
     sandbox_backend = _detect_os_sandbox_backend()

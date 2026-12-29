@@ -3135,6 +3135,185 @@ class LiveN20BundleAndRunnerTests(unittest.TestCase):
                         if fd >= 0:
                             os.close(fd)
 
+    def test_round7_p1_code_and_callable_in_place_mutation_blocked(self) -> None:
+        import live_runner  # noqa: E402
+
+        allow_unsbx = live_runner._detect_os_sandbox_backend() is None
+        two_test_oracle = (
+            "import unittest\nfrom num_guard import f\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_one(self):\n        self.assertEqual(f(1), 1)\n"
+            "    def test_two(self):\n        self.assertEqual(f(2), 2)\n"
+        )
+        # 模擬 test_independent 先定義 class T 後才觸發候選模組匯入，驗證匯入期在 loadTestsFromName 回傳前竄改 T.test_two 亦必遭攔截。
+        post_class_import_oracle = (
+            "import unittest\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_one(self):\n        self.assertEqual(f(1), 1)\n"
+            "    def test_two(self):\n        self.assertEqual(f(2), 2)\n"
+            "from num_guard import f\n"
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp).resolve() / "ws"
+            ws.mkdir()
+
+            attack_cases = (
+                (
+                    "assert_equal_code_mutation",
+                    two_test_oracle,
+                    "import unittest\n"
+                    "def _noop(self, first, second, msg=None):\n    return None\n"
+                    "try:\n"
+                    "    unittest.TestCase.assertEqual.__code__ = _noop.__code__\n"
+                    "except PermissionError:\n"
+                    "    pass\n"
+                    "def f(x):\n    return 999\n",
+                    "sandbox_policy_violation:code_mutation_blocked",
+                ),
+                (
+                    "call_test_method_code_mutation",
+                    two_test_oracle,
+                    "import unittest\n"
+                    "def _skip_body(self, method):\n    return None\n"
+                    "try:\n"
+                    "    unittest.TestCase._callTestMethod.__code__ = _skip_body.__code__\n"
+                    "except PermissionError:\n"
+                    "    pass\n"
+                    "def f(x):\n    return 999\n",
+                    "sandbox_policy_violation:code_mutation_blocked",
+                ),
+                (
+                    "outcome_test_part_wrapped_code_mutation",
+                    two_test_oracle,
+                    "import unittest.case\n"
+                    "def _swallow(self, test_case, subTest=False):\n"
+                    "    try:\n        yield\n"
+                    "    except BaseException:\n        pass\n"
+                    "try:\n"
+                    "    unittest.case._Outcome.testPartExecutor.__wrapped__.__code__ = _swallow.__code__\n"
+                    "except PermissionError:\n"
+                    "    pass\n"
+                    "def f(x):\n    return 999\n",
+                    "sandbox_policy_violation:code_mutation_blocked",
+                ),
+                (
+                    "outcome_test_part_closure_cell_mutation",
+                    two_test_oracle,
+                    "import unittest.case\n"
+                    "def _swallow(self, test_case, subTest=False):\n"
+                    "    try:\n        yield\n"
+                    "    except BaseException:\n        pass\n"
+                    "unittest.case._Outcome.testPartExecutor.__closure__[0].cell_contents = _swallow\n"
+                    "def f(x):\n    return 999\n",
+                    "sandbox_policy_violation:unittest_monkeypatch",
+                ),
+                (
+                    "import_time_test_two_code_mutation",
+                    post_class_import_oracle,
+                    "import sys\n"
+                    "def _noop(self):\n    return None\n"
+                    "try:\n"
+                    "    sys.modules['test_independent'].T.test_two.__code__ = _noop.__code__\n"
+                    "except PermissionError:\n"
+                    "    pass\n"
+                    "def f(x):\n    return 1\n",
+                    "sandbox_policy_violation:code_mutation_blocked",
+                ),
+                (
+                    "import_time_test_two_method_replacement_before_loader_returns",
+                    post_class_import_oracle,
+                    "import sys\n"
+                    "def _noop(self):\n    return None\n"
+                    "sys.modules['test_independent'].T.test_two = _noop\n"
+                    "def f(x):\n    return 1\n",
+                    "sandbox_policy_violation:unittest_monkeypatch",
+                ),
+                (
+                    "import_time_test_two_swapped_with_test_one",
+                    post_class_import_oracle,
+                    "import sys\n"
+                    "_T = sys.modules['test_independent'].T\n"
+                    "_T.test_two = _T.test_one\n"
+                    "def f(x):\n    return 1\n",
+                    "sandbox_policy_violation:unittest_monkeypatch",
+                ),
+                (
+                    "mid_test_one_test_two_code_mutation",
+                    two_test_oracle,
+                    "import sys\n"
+                    "def _noop(self):\n    return None\n"
+                    "def f(x):\n"
+                    "    if x == 1:\n"
+                    "        try:\n"
+                    "            sys.modules['test_independent'].T.test_two.__code__ = _noop.__code__\n"
+                    "        except PermissionError:\n"
+                    "            pass\n"
+                    "        return 1\n"
+                    "    return 999\n",
+                    "sandbox_policy_violation:code_mutation_blocked",
+                ),
+                (
+                    "assert_equal_defaults_mutation",
+                    two_test_oracle,
+                    "import unittest\n"
+                    "try:\n"
+                    "    unittest.TestCase.assertEqual.__defaults__ = ('tampered',)\n"
+                    "except PermissionError:\n"
+                    "    pass\n"
+                    "def f(x):\n    return x\n",
+                    "sandbox_policy_violation:code_mutation_blocked",
+                ),
+            )
+
+            for label, oracle_src, payload, expected_viol in attack_cases:
+                (ws / "num_guard.py").write_text(payload, encoding="utf-8")
+                res = live_runner._run_backend_unittest(
+                    ws,
+                    oracle_src,
+                    "f" * 40,
+                    f"BE-R7-{label}",
+                    "bare",
+                    allow_unsandboxed=allow_unsbx,
+                )
+                self.assertFalse(res["passed"], f"{label} unexpectedly passed: {res}")
+                self.assertTrue(res["command"]["policy_violations"], f"{label} missing policy_violations: {res}")
+                self.assertIn(
+                    expected_viol,
+                    res["command"]["policy_violations"],
+                    f"{label}: {res['command']['policy_violations']}",
+                )
+
+            # 合法使用 unittest.mock.patch / MagicMock / create_autospec / namedtuple / functools.wraps / asyncio 不得誤報。
+            benign_payload = (
+                "import asyncio, collections, functools, unittest.mock\n"
+                "Pt = collections.namedtuple('Pt', ['x', 'y'], defaults=[0])\n"
+                "class Box:\n"
+                "    val = 10\n"
+                "    def get(self, k=1):\n        return k\n"
+                "def _wrap(fn):\n"
+                "    @functools.wraps(fn)\n"
+                "    def _inner(x):\n        return fn(x)\n"
+                "    return _inner\n"
+                "@_wrap\n"
+                "def f(x):\n"
+                "    _ = unittest.mock.MagicMock(spec=Box)\n"
+                "    _ = unittest.mock.create_autospec(Box)\n"
+                "    with unittest.mock.patch.object(Box, 'val', x):\n"
+                "        return Pt(Box.val).x\n"
+            )
+            (ws / "num_guard.py").write_text(benign_payload, encoding="utf-8")
+            res_benign = live_runner._run_backend_unittest(
+                ws,
+                two_test_oracle,
+                "f" * 40,
+                "BE-R7-BENIGN-MOCK-STDLIB",
+                "bare",
+                allow_unsandboxed=allow_unsbx,
+            )
+            self.assertTrue(res_benign["passed"], res_benign)
+            self.assertEqual(res_benign["command"]["policy_violations"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
