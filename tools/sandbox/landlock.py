@@ -538,7 +538,23 @@ def _helper_exec_main(argv: Sequence[str] | None = None) -> int:
         with os.fdopen(args.exec_policy_fd, "rb") as stream:
             raw = json.loads(stream.read().decode("utf-8"))
 
-        policy = load_policy(raw["policy"], check_symlinks=False)
+        raw_policy = raw["policy"]
+        # 當 run_under_landlock 以 block_secret_env_vars=True 啟動 helper 時，環境變數 HOME 已預先淨化為 policy.temp_dir；
+        # 暫時移除人造 HOME 讓 load_policy 改以宿主真實家目錄檢查，避免 temp_dir 等於自身 HOME 而誤觸發 PolicyValidationError。
+        restore_home: str | None = None
+        popped_synthetic_home = False
+        if (
+            isinstance(raw_policy, dict)
+            and raw_policy.get("block_secret_env_vars", True) is True
+            and os.environ.get("HOME") == raw_policy.get("temp_dir")
+        ):
+            restore_home = os.environ.pop("HOME", None)
+            popped_synthetic_home = True
+        try:
+            policy = load_policy(raw_policy, check_symlinks=False)
+        finally:
+            if popped_synthetic_home and restore_home is not None:
+                os.environ["HOME"] = restore_home
         allow_no_net = bool(raw.get("allow_no_net_enforcement", False))
         apply_landlock_rules(policy, allow_no_net_enforcement=allow_no_net)
         child_env = _build_child_env(policy)

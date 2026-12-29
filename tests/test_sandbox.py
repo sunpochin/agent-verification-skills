@@ -1644,6 +1644,25 @@ class CrossVendorP1HardeningTests(unittest.TestCase):
             self.assertNotIn("AMBIENT_TOP_SECRET_KEY", passed_env)
             self.assertEqual(passed_env.get("HOME"), "/tmp/avs-scratch")
 
+        # _helper_exec_main 在 HOME 已淨化為 policy.temp_dir 的子行程環境中仍必須通過 load_policy 並正常 exec
+        payload = json.dumps({"policy": deny_policy.to_dict(), "allow_no_net_enforcement": False}).encode("utf-8")
+        with tempfile.TemporaryFile(mode="w+b") as tmp_fd_file:
+            tmp_fd_file.write(payload)
+            tmp_fd_file.flush()
+            os.lseek(tmp_fd_file.fileno(), 0, os.SEEK_SET)
+            dup_fd = os.dup(tmp_fd_file.fileno())
+            with (
+                mock.patch.dict(os.environ, {"HOME": deny_policy.temp_dir}, clear=False),
+                mock.patch.object(landlock, "apply_landlock_rules") as mocked_apply,
+                mock.patch.object(landlock.os, "execvpe", side_effect=PermissionError("synthetic exec stop")) as mocked_exec,
+            ):
+                rc_helper = landlock._helper_exec_main(
+                    ["--exec-policy-fd", str(dup_fd), "--", "/bin/echo", "hi"]
+                )
+            self.assertEqual(rc_helper, 126)
+            mocked_apply.assert_called_once()
+            self.assertEqual(mocked_exec.call_args.args[2].get("HOME"), deny_policy.temp_dir)
+
     def test_p1_4_bwrap_effective_denied_secret_paths_and_discovery_symlink_hardening(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir).resolve()
