@@ -564,7 +564,7 @@ function isTypeAliasEqualsBeforeBrace(tokens, prevIdx) {
   );
 }
 
-function classifyOpenBrace(tokens, enclosingBraceKind, isTernaryColon) {
+function classifyOpenBrace(tokens, enclosingBraceKind) {
   const prevIdx = tokens.length - 1;
   const prev = tokens[prevIdx];
   if (!prev) return "statement_block";
@@ -597,7 +597,8 @@ function classifyOpenBrace(tokens, enclosingBraceKind, isTernaryColon) {
   }
 
   if (prev.type === "punct" && prev.value === ":") {
-    if (enclosingBraceKind === "object_literal" || isTernaryColon) {
+    // 直接讀取掛在 `:` token 上的 isTernaryColon，避免跨迴圈區域旗標在空白、換行或註解後於 `{` 抵達前被重置。
+    if (enclosingBraceKind === "object_literal" || prev.isTernaryColon === true) {
       return "object_literal";
     }
     if (beforePrev?.type === "ident" && !beforePrev.escaped && beforePrev.value === "default") {
@@ -962,7 +963,7 @@ export function tokenizeModule(source) {
 
     const prevTok = tokens[tokens.length - 1];
     const prevPrevTok = tokens[tokens.length - 2];
-    let lastColonWasTernary = false;
+    let colonIsTernary = false;
     if (ch === "?") {
       let look = i + 1;
       while (look < n && (source[look] === " " || source[look] === "\t")) look += 1;
@@ -970,7 +971,7 @@ export function tokenizeModule(source) {
         incTernary();
       }
     } else if (ch === ":") {
-      lastColonWasTernary = consumeTernary();
+      colonIsTernary = consumeTernary();
     }
 
     if (ch === "(") {
@@ -1049,7 +1050,7 @@ export function tokenizeModule(source) {
         braceKindStack.length > 0
           ? braceKindStack[braceKindStack.length - 1].kind
           : null;
-      const braceKind = classifyOpenBrace(tokens, enclosingKind, lastColonWasTernary);
+      const braceKind = classifyOpenBrace(tokens, enclosingKind);
       braceDepth += 1;
       groupSeq += 1;
       braceKindStack.push({ kind: braceKind, ternaryCount: 0, seq: groupSeq });
@@ -1086,6 +1087,7 @@ export function tokenizeModule(source) {
     tokens.push({
       type: "punct",
       value: ch,
+      ...(colonIsTernary ? { isTernaryColon: true } : {}),
       line: startLine,
       column: startCol,
       endLine: line,
@@ -1550,45 +1552,111 @@ function computeTypeOnlyTokenIndices(tokens) {
       }
     }
 
-    // `import ... from "..."` 或 `export ... from "..."` 的匯入／轉出子句標頭（避免 `import { fetch } from "./pure.js"` 被誤判為全域 `fetch`，但保留無 `from` 的 `export { fetch };` 檢查）
+    // `import ... from "..."` 或 `export ... from "..."` 的匯入／轉出子句標頭（避免 `import { fetch } from "./pure.js"` 被誤判為全域 `fetch`，但保留無 `from` 的 `export { fetch }` 檢查，並對無分號 ASI 語句立即中止前瞻）
     if (
       tok.type === "ident" &&
       !tok.escaped &&
       (tok.value === "import" || tok.value === "export") &&
       prev?.value !== "." &&
       prev?.value !== "?." &&
-      tokens[i + 1]?.value !== "("
+      tokens[i + 1]?.value !== "(" &&
+      tokens[i + 1]?.type !== "string" &&
+      !(
+        tok.value === "export" &&
+        tokens[i + 1]?.type === "ident" &&
+        !tokens[i + 1].escaped &&
+        tokens[i + 1].value === "default"
+      )
     ) {
       let braceDepth = 0;
       let fromIdx = -1;
       for (let k = i + 1; k < tokens.length; k += 1) {
         const cur = tokens[k];
-        if (cur.type === "punct" && cur.value === "{") braceDepth += 1;
-        else if (cur.type === "punct" && cur.value === "}") {
-          if (braceDepth > 0) braceDepth -= 1;
-        } else if (
-          braceDepth === 0 &&
-          cur.type === "ident" &&
-          cur.value === "from" &&
-          tokens[k + 1]?.type === "string"
-        ) {
-          fromIdx = k + 1;
-          break;
-        } else if (
-          braceDepth === 0 &&
-          ((cur.type === "punct" && (cur.value === ";" || cur.value === "=")) ||
-            (tok.value === "export" &&
-              cur.type === "ident" &&
-              (cur.value === "const" ||
-                cur.value === "let" ||
-                cur.value === "var" ||
-                cur.value === "function" ||
-                cur.value === "class" ||
-                cur.value === "interface" ||
-                cur.value === "enum")))
-        ) {
+        if (braceDepth > 0) {
+          if (cur.type === "punct" && cur.value === "{") {
+            // 合法匯入／轉出清單不存在巢狀 `{`，立即放棄前瞻以免跨入一般區塊。
+            break;
+          }
+          if (cur.type === "punct" && cur.value === "}") {
+            braceDepth -= 1;
+            const afterClose = tokens[k + 1];
+            if (
+              afterClose?.type !== "ident" ||
+              afterClose.escaped ||
+              afterClose.value !== "from"
+            ) {
+              // 例如無分號 `export { fetch }\nimport { a } from "./b"`，`}` 後未緊接 `from` 即非 `from` 子句。
+              break;
+            }
+            continue;
+          }
+          if (cur.type === "punct" && cur.value !== ",") {
+            break;
+          }
+          continue;
+        }
+
+        if (cur.type === "ident" && !cur.escaped && cur.value === "from") {
+          if (tokens[k + 1]?.type === "string") {
+            fromIdx = k + 1;
+          }
           break;
         }
+
+        if (cur.type === "punct") {
+          if (cur.value === "{") {
+            braceDepth = 1;
+            continue;
+          }
+          if (cur.value === "*" && (k === i + 1 || tokens[k - 1]?.value === "type" || tokens[k - 1]?.value === ",")) {
+            const afterStar = tokens[k + 1];
+            if (afterStar?.type === "ident" && !afterStar.escaped && afterStar.value === "from") {
+              continue;
+            }
+            if (
+              afterStar?.type === "ident" &&
+              !afterStar.escaped &&
+              afterStar.value === "as" &&
+              (tokens[k + 2]?.type === "ident" || tokens[k + 2]?.type === "string") &&
+              tokens[k + 3]?.type === "ident" &&
+              !tokens[k + 3].escaped &&
+              tokens[k + 3].value === "from"
+            ) {
+              k += 2;
+              continue;
+            }
+            break;
+          }
+          if (cur.value === "," && tok.value === "import") {
+            continue;
+          }
+          break;
+        }
+
+        if (cur.type === "ident") {
+          if (
+            k === i + 1 &&
+            !cur.escaped &&
+            cur.value === "type" &&
+            (tokens[k + 1]?.value === "{" ||
+              tokens[k + 1]?.value === "*" ||
+              tokens[k + 1]?.type === "ident")
+          ) {
+            continue;
+          }
+          if (
+            tok.value === "import" &&
+            (tokens[k + 1]?.value === "," ||
+              (tokens[k + 1]?.type === "ident" &&
+                !tokens[k + 1].escaped &&
+                tokens[k + 1].value === "from"))
+          ) {
+            continue;
+          }
+          break;
+        }
+
+        break;
       }
       if (fromIdx !== -1) {
         for (let m = i; m <= fromIdx; m += 1) {

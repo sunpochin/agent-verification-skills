@@ -233,6 +233,21 @@ def _collect_store_names(target: ast.AST) -> list[str]:
     return names
 
 
+def _collect_del_names(target: ast.AST) -> list[str]:
+    """以非遞迴堆疊抽取 `del` 目標中的識別字名稱（涵蓋 `del x` 與 `del (x, y)`）。"""
+    names: list[str] = []
+    stack = [target]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, ast.Name) and isinstance(cur.ctx, ast.Del):
+            names.append(cur.id)
+        elif isinstance(cur, (ast.Tuple, ast.List)):
+            stack.extend(cur.elts)
+        elif isinstance(cur, ast.Starred):
+            stack.append(cur.value)
+    return names
+
+
 def _resolve_identifier(
     ident: str, scope_chain: list[_LexicalScope]
 ) -> tuple[str, str | None, bool]:
@@ -283,6 +298,16 @@ def _bind_alias(
     else:
         target_scope.restricted_aliases.discard(name)
     target_scope.locals.discard(name)
+
+
+def _unbind_name(name: str, scope_chain: list[_LexicalScope]) -> None:
+    """移除 `del` 解除綁定的符號，防止 `open = safe; del open; open(...)` 刪除遮蔽後逃過內建呼叫檢查。"""
+    target_scope = (
+        scope_chain[0] if name in scope_chain[-1].globals_declared else scope_chain[-1]
+    )
+    target_scope.locals.discard(name)
+    target_scope.aliases.pop(name, None)
+    target_scope.restricted_aliases.discard(name)
 
 
 def scan_python_bytes(
@@ -472,6 +497,10 @@ def scan_python_bytes(
             if op == "bind_names":
                 for bound_name in payload:  # type: ignore[union-attr]
                     _bind_local(str(bound_name), scopes)
+                continue
+            if op == "unbind_names":
+                for unbound_name in payload:  # type: ignore[union-attr]
+                    _unbind_name(str(unbound_name), scopes)
                 continue
 
             node = payload  # type: ignore[assignment]
@@ -669,6 +698,15 @@ def scan_python_bytes(
                 work_stack.append(("bind_names", bound, scopes))
                 work_stack.append(("node", node.target, scopes))
                 work_stack.append(("node", node.value, scopes))
+                continue
+
+            if isinstance(node, ast.Delete):
+                # 依左至右求值順序逐一檢查目標子樹（如 `del d[open("x")]`），再解除該目標的名稱綁定。
+                for target in reversed(node.targets):
+                    del_names = _collect_del_names(target)
+                    if del_names:
+                        work_stack.append(("unbind_names", del_names, scopes))
+                    work_stack.append(("node", target, scopes))
                 continue
 
             if isinstance(node, (ast.For, ast.AsyncFor)):

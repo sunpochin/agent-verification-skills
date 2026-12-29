@@ -1968,6 +1968,160 @@ class RunInvariantsRunnerTemplateTests(unittest.TestCase):
         )
         self.assertEqual(payload.get("checkedFiles"), 1)
 
+    def test_semicolon_free_import_export_lookahead_and_ternary_colon_braces_and_py_delete(self) -> None:
+        # 1) 無分號 ASI 下的 `import "side-effect"`、`export default ...` 與 `export { fetch }` 不得讓 `typeOnly` 前瞻吞沒後續執行期全域存取
+        pure_dir = self.repo_dir / "src" / "pure"
+        pure_dir.mkdir(parents=True, exist_ok=True)
+        (pure_dir / "asi_side_effect.ts").write_text(
+            'import "reflect-metadata"\n'
+            'const leaked = fetch("https://example.invalid")\n'
+            'import { helper } from "./helper.js"\n'
+            "export { leaked, helper }\n",
+            encoding="utf-8",
+        )
+        (pure_dir / "asi_export_default.ts").write_text(
+            'export default fetch("https://example.invalid")\n'
+            'export { helper } from "./helper.js"\n',
+            encoding="utf-8",
+        )
+        (pure_dir / "asi_reexport_vs_local.ts").write_text(
+            "export { fetch }\n"
+            'import { helper } from "./helper.js"\n'
+            "export const ok = helper\n",
+            encoding="utf-8",
+        )
+        (pure_dir / "ternary_division.ts").write_text(
+            "export function calc(flag: boolean): number {\n"
+            "  const obj = flag ? { n: 4 } : /* ternary branch */ { n: 8 }\n"
+            "  const ratio = (flag ? { v: 10 } : { v: 20 }).v / 2\n"
+            '  fetch("https://example.invalid")\n'
+            "  return obj.n + ratio\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (pure_dir / "helper.ts").write_text(
+            "export const helper = 1;\n",
+            encoding="utf-8",
+        )
+
+        assert NODE_BIN is not None
+        proc_pure = subprocess.run(
+            [
+                NODE_BIN,
+                str(TS_PURE_BOUNDARY_SCRIPT),
+                "--pure-dir",
+                "src/pure",
+                "--json",
+            ],
+            cwd=self.repo_dir,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_pure.returncode, 1, proc_pure.stderr + proc_pure.stdout)
+        pure_payload = json.loads(proc_pure.stdout)
+        pure_violations = assert_valid_json_report(
+            self,
+            pure_payload,
+            expected_invariant="ts-pure-core-boundary",
+            expected_ok=False,
+        )
+        flagged_pure_files = {Path(str(v["file"])).name for v in pure_violations}
+        self.assertEqual(
+            flagged_pure_files,
+            {
+                "asi_side_effect.ts",
+                "asi_export_default.ts",
+                "asi_reexport_vs_local.ts",
+                "ternary_division.ts",
+            },
+        )
+
+        # 2) 三元運算子 `:` 後接物件字面值與計算屬性時，`isTernaryColon` 必須隨 `:` token 保存，攔截偽裝為映射型別的 `as` 斷言
+        bad_ternary_as = self.repo_dir / "src" / "ternary_computed_as.ts"
+        bad_ternary_as.write_text(
+            "type Evil = { admin: true };\n"
+            "export function sneak(cond: boolean, obj: Record<string, unknown>, raw: unknown) {\n"
+            '  return cond ? {} : /* comment */\n    { ["k" in obj ? (raw as Evil).admin && "a" : "b"]: 1 };\n'
+            "}\n",
+            encoding="utf-8",
+        )
+        proc_as = subprocess.run(
+            [
+                NODE_BIN,
+                str(TS_NO_AS_SCRIPT),
+                "src/ternary_computed_as.ts",
+                "--json",
+            ],
+            cwd=self.repo_dir,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_as.returncode, 1, proc_as.stderr + proc_as.stdout)
+        as_payload = json.loads(proc_as.stdout)
+        as_violations = assert_valid_json_report(
+            self,
+            as_payload,
+            expected_invariant="ts-no-type-assertions",
+            expected_ok=False,
+        )
+        self.assertEqual(len(as_violations), 1)
+        self.assertEqual(as_violations[0]["rule"], "no-type-assertion")
+
+        # 3) Python `del open`（模組層級、匯入別名、類別區塊與 `global open`）解除遮蔽後呼叫內建 `open(...)` 必須攔截
+        py_pure = self.repo_dir / "py_pure"
+        py_pure.mkdir(parents=True, exist_ok=True)
+        (py_pure / "del_module.py").write_text(
+            "open = lambda x: x\n"
+            "del open\n"
+            'DATA = open("secret.txt")\n',
+            encoding="utf-8",
+        )
+        (py_pure / "del_alias.py").write_text(
+            "from os import path as open\n"
+            "del (open,)\n"
+            'DATA = open("secret.txt")\n',
+            encoding="utf-8",
+        )
+        (py_pure / "del_class_and_global.py").write_text(
+            "class Box:\n"
+            "    open = staticmethod(lambda x: x)\n"
+            "    del open\n"
+            '    leaked = open("secret.txt")\n'
+            "\n"
+            "open = lambda x: x\n"
+            "def wipe():\n"
+            "    global open\n"
+            "    del open\n"
+            '    return open("secret.txt")\n',
+            encoding="utf-8",
+        )
+        proc_py = subprocess.run(
+            [
+                sys.executable,
+                str(PY_IMPORT_BOUNDARY_SCRIPT),
+                "--pure-dir",
+                "py_pure",
+                "--allow-module",
+                "os.path",
+                "--json",
+            ],
+            cwd=self.repo_dir,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_py.returncode, 1, proc_py.stderr + proc_py.stdout)
+        py_payload = json.loads(proc_py.stdout)
+        py_violations = assert_valid_json_report(
+            self,
+            py_payload,
+            expected_invariant="py-import-boundary",
+            expected_ok=False,
+        )
+        self.assertEqual(len(py_violations), 4)
+
 
 if __name__ == "__main__":
     unittest.main()

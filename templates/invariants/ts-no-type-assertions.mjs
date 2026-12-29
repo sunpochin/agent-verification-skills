@@ -528,7 +528,7 @@ function isInterfaceHeaderBeforeBrace(tokens, prevIdx) {
  * 執行期物件字面值（`object_literal`）與一般語句區塊（`statement_block`），
  * 確保語句區塊 `}` 之後的 `/.../` 解析為正規表示式，且執行期計算屬性不會誤觸映射型別豁免。
  */
-function classifyOpenBrace(tokens, enclosingBraceKind, activeTypeAlias, isTernaryColon) {
+function classifyOpenBrace(tokens, enclosingBraceKind, activeTypeAlias) {
   const prevIdx = tokens.length - 1;
   const prev = tokens[prevIdx];
   if (!prev) return "statement_block";
@@ -569,7 +569,8 @@ function classifyOpenBrace(tokens, enclosingBraceKind, activeTypeAlias, isTernar
   }
 
   if (prev.type === "punct" && prev.value === ":") {
-    if (enclosingBraceKind === "object_literal" || isTernaryColon) {
+    // 直接讀取掛載於 `:` token 上的 isTernaryColon，避免在 `:` 與 `{` 隔著空白／註解的下一輪迴圈被區域變數重置。
+    if (enclosingBraceKind === "object_literal" || prev.isTernaryColon === true) {
       return "object_literal";
     }
     // `case x: { ... }`、`default: { ... }` 與語句標籤 `label: { ... }` 為語句區塊，其餘 `:`（變數、參數、回傳型別註記）為型別字面值。
@@ -984,7 +985,7 @@ export function tokenizeTypeScript(source) {
 
     const prevTok = tokens[tokens.length - 1];
     const prevPrevTok = tokens[tokens.length - 2];
-    let lastColonWasTernary = false;
+    let colonIsTernary = false;
     if (ch === "?") {
       let look = i + 1;
       while (look < n && (source[look] === " " || source[look] === "\t")) look += 1;
@@ -992,7 +993,7 @@ export function tokenizeTypeScript(source) {
         incTernary();
       }
     } else if (ch === ":") {
-      lastColonWasTernary = consumeTernary();
+      colonIsTernary = consumeTernary();
     }
 
     if (typeAliasHeaderState === 2) {
@@ -1099,8 +1100,7 @@ export function tokenizeTypeScript(source) {
       const braceKind = classifyOpenBrace(
         tokens,
         enclosingKind,
-        typeAliasHeaderState === 3,
-        lastColonWasTernary
+        typeAliasHeaderState === 3
       );
       braceDepth += 1;
       groupSeq += 1;
@@ -1138,6 +1138,7 @@ export function tokenizeTypeScript(source) {
     tokens.push({
       type: "punct",
       value: ch,
+      ...(colonIsTernary ? { isTernaryColon: true } : {}),
       line: startLine,
       column: startCol,
       endLine: line,
