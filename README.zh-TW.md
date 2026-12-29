@@ -46,59 +46,26 @@ python3 -m unittest discover -s tests -v
 
 `bun run check` 為維護者選用捷徑，執行相同指令。檢查項目驗證打包完整性與代表性失敗案例，但不衡量 Agent 品質或替任何 skill 做安全認證。
 
-## 相關生態系（三層 Agent 可靠性套件）
+## 相關生態系（宿主外掛式三層治理套件）
 
-| 層級 | 儲存庫 | 定位 |
+本三層套件定位為**宿主外掛式、跨廠商、中低吞吐高防禦治理層**，仰賴既有宿主 CLI、IDE 或 CI 執行器處理 OS 沙盒、推論迴圈與原生壓縮；**不是**另一套 Runtime 宿主，也不追求高吞吐全自動軟體工廠。
+
+| 層級 | 儲存庫 | 實際範圍與邊界 |
 | --- | --- | --- |
-| 1. 行為方法論 | [`sunpochin/agent-verification-skills`](https://github.com/sunpochin/agent-verification-skills) | 五套可攜驗證手冊（`awm-*`），涵蓋接手、除錯、審查證據、前端檢查與 skill 安全（本儲存庫） |
-| 2. 對話連續性 | [`sunpochin/antigravity-session-radar`](https://github.com/sunpochin/antigravity-session-radar) | 亞秒級對話探索、安全閘門平行續跑與 `O(1)` 自動封存 |
-| 3. 交付門禁 | [`sunpochin/reviewlatch`](https://github.com/sunpochin/reviewlatch) | Fail-closed GitHub PR 門禁、唯讀 `audit-history`、merge-head 鎖定與跨模型審查單一真相來源 |
+| 1. 行為手冊 | [`sunpochin/agent-verification-skills`](https://github.com/sunpochin/agent-verification-skills) | 五套可攜純文字驗證手冊（`awm-*`）與套件完整性檢查器 `scripts/check.py`（本儲存庫）；不取代專案原生編譯器、Lint 或執行期測試 |
+| 2. 對話連續性 | [`sunpochin/antigravity-session-radar`](https://github.com/sunpochin/antigravity-session-radar) | 外部工作階段探索、安全閘門平行續跑與 `O(1)` 自動封存；與解決單一長任務的上下文退化（context anxiety）屬不同問題 |
+| 3. 交付流程門禁 | [`sunpochin/reviewlatch`](https://github.com/sunpochin/reviewlatch) | Fail-closed GitHub PR **交付流程門禁**、唯讀 `audit-history`、merge-head 鎖定與跨模型審查單一真相來源；不等於產品程式碼反 Slop 評估 |
 
-## 離線基準測試套件（三層可靠性套件）
+> **尚未填補的缺口（內圈執行期驗證）**：外圈的對話接回與 fail-closed PR 門禁並不能證明產品程式碼沒有 Slop 或核心流程可用。真正的內圈驗證（執行真實 App、隱藏驗收測試、不自評的獨立 Evaluator）屬於靜態 `.md` 手冊之外的互補工作。
 
-本儲存庫在 `benchmarks/` 維護兩套**彼此獨立**的離線、決定論、零金鑰純 Python 標準函式庫基準測試，評估三層自建套件（**Agent Verification Skills** × **Antigravity Session Radar** × **ReviewLatch**）的純 Python 複本；第三方 [Compaction Guard](https://github.com/Riho-He/antigravity-compaction-guard) 明確區隔為**選用外部互通層**。
+## 已凍結的決定論流程門禁基準（Process-Gate Suites）
 
-### 1. `synthetic-harness` — 36 題單次驗證基準測試
+以下兩套離線、零金鑰純 Python 標準函式庫基準已**凍結**，目前僅為維持 [`reviewlatch`](https://github.com/sunpochin/reviewlatch) 與 [`antigravity-session-radar`](https://github.com/sunpochin/antigravity-session-radar) 跨儲存庫 README 連結而保留。兩者僅驗證**決定論流程門禁與套件邊界複本**，**不代表**產品程式碼反 Slop 品質、真實 LLM 推論、token 成本、GitHub 實際合併或 IDE hook 執行；不再新增合成複本基準，退場條件見 [AGENTS.md](AGENTS.md) 與 [技術架構（TECHNICAL.md）](TECHNICAL.md)。
 
-比較單次啟發式 Bare Agent 與 3-Piece 驗證不變量（`23` 個地雷＋`13` 個良性對照組；ReviewLatch + Session Radar + 選用 Compaction Guard 互通）：
-
-| 系統 | 地雷攔截率 | 良性誤殺率 | F1 | 中位數整組延遲 |
-| --- | ---: | ---: | ---: | ---: |
-| Bare Agent（啟發式基線） | 2/23 (8.7%) | 4/13 (30.8%) | 13.8% | 0.0356 ms |
-| **3-Piece Harness** | **23/23 (100.0%)** | **0/13 (0.0%)** | **100.0%** | **0.4995 ms** |
-
-詳見[說明文件](benchmarks/synthetic-harness/README.md)與[可重現報告](benchmarks/synthetic-harness/REPORT.md)。
-
-### 2. `lifecycle-mutation-arena` — 50 軌跡／195 變異體競技場
-
-評估多回合生命週期軌跡（`34` 混沌＋`16` 良性對照）與 5 種運算子的 AST 變異體（涵蓋三層自建套件＋選用外部 Compaction Guard 互通）：
-
-| 系統 | 混沌攔截率 | 對照誤殺率 | 行為不一致率 | 結構不一致率 | 重播漂移 |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Naive Baseline | 0/34 (0.0%) | 3/16 (18.75%) | 2/16 (12.5%) | 0/16 (0.0%) | — |
-| **Hardened 3-Layer Stack** | **34/34 (100.0%)** | **0/16 (0.0%)** | **0/16 (0.0%)** | **0/16 (0.0%)** | **0** |
-
-- **AST 變異擊殺分數**：**195/195 (100.0%)** 語意變異體（`chaos_only=90`、`killed_by_both=62`、`control_only=43`；含共同擊殺總計：`killed_by_chaos=152`、`killed_by_control=105`；`0` 僅例外崩潰、`0` 存活）。
-- **AST 分層歸因**：Layer 1 AVS `25/25`、選用外部互通（Compaction Guard）`34/34`、Layer 2 Session Radar `43/43`、Layer 3 ReviewLatch `93/93`。
-
-詳見[競技場說明](benchmarks/lifecycle-mutation-arena/README.md)與[可重現報告](benchmarks/lifecycle-mutation-arena/REPORT.md)。
-
-以上數據僅量測純本地決定論驗證邏輯，不含真實 LLM 推論、token 成本、GitHub 實際合併或 IDE hook 執行。
-
-### 3. `token-tax` — 唯讀 Token 稅分析器與層級化基準測試
-
-`scripts/token_tax_audit.py` 提供純標準函式庫、唯讀且零路徑外洩的 `AGENTS.md` 與 `SKILL.md` 分析工具，可檢查 YAML 多行純量、UTF-8 CJK 位元組差異、符號連結略過與宿主單次讀取上限截斷風險；`benchmarks/token-tax/` 則以 100% 合成資料比較單體載入與三種分層策略（含義務導向路由）：
-
-| 指標 | 單體載入 | 義務導向分層路由 |
-| --- | ---: | ---: |
-| 1 回合（`1` 次按需載入） | 26,283 B（`6,080` 估算 tok） | 5,308 B（`-79.8%`） |
-| 10 回合保守重送（`3` 次載入） | 262,830 B（`60,798` 估算 tok） | 79,119 B（`-69.9%`） |
-| 30 回合保守重送（`6` 次載入） | 788,490 B（`182,393` 估算 tok） | 411,618 B（`-47.8%`；單次注入 `-92.0%`） |
-| 核心與對抗紅線保留 | — | **12/12**（`0` 靜默遺漏） |
-| 跨切面語意義務路由 | — | **4/4**（對照純表面路由 `0/4`） |
-| 單點故障注入攔截 | — | **6/6**（`100.0%`） |
-
-詳見[說明文件](benchmarks/token-tax/README.md)與[基準報告](benchmarks/token-tax/REPORT.md)。以上 token 與視窗占比為模型估算值（`chars/4`、`bytes/4` 與 CJK 加權），非真實 BPE tokenizer 或線上 LLM 實測。
+| 已凍結基準 | 範圍 | 基準對照 vs. 強化複本 | 詳情 |
+| --- | --- | --- | --- |
+| [`synthetic-harness`](benchmarks/synthetic-harness/README.md) | 36 題單次驗證（`23` 地雷＋`13` 良性對照；ReviewLatch + Session Radar + 選用 Compaction Guard 互通） | `2/23 (8.7%)` 攔截、`4/13 (30.8%)` 誤殺、F1 `13.8%` vs. **`23/23 (100.0%)` 攔截、`0/13 (0.0%)` 誤殺、F1 `100.0%`**（本地中位數 `0.4995 ms`） | [報告](benchmarks/synthetic-harness/REPORT.md) |
+| [`lifecycle-mutation-arena`](benchmarks/lifecycle-mutation-arena/README.md) | 50 軌跡（`34` 混沌＋`16` 對照）與 `195` 個 AST 單點變異體（歸因：`AVS 25`、選用 `Compaction Guard 互通 34`、`Session Radar 43`、`ReviewLatch 93`） | `0/34 (0.0%)` 攔截、`3/16 (18.75%)` 誤殺、`2/16` 行為不一致 vs. **`34/34 (100.0%)` 攔截、`0/16 (0.0%)` 誤殺、`0` 重播漂移**（變異擊殺 `195/195`：`chaos_only=90`、`both=62`、`control_only=43`） | [報告](benchmarks/lifecycle-mutation-arena/REPORT.md) |
 
 ## 參與貢獻與授權
 

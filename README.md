@@ -46,53 +46,26 @@ python3 -m unittest discover -s tests -v
 
 After comparing pinned versions of Superpowers (`v7.0.1`), BMad Method (`v6.12.4`), and Spec Kit (`v1.2.6`), a bounded small-task pilot with **Spec Kit's official Lean preset** was completed on a downstream project. Explicit loading and local rule boundaries worked, but the extra specification/task documentation overhead exceeded the small fix without evidence of faster or cheaper delivery. Small fixes remain on native workflows with no shared AWM adapter added, while larger-task suitability remains untested. See [Tool Evaluation & Pilot Limits](docs/TOOL_EVALUATION.md) for the exact evidence boundary and [AI Workflows & Frameworks](docs/AI_WORKFLOWS.md) for the broader workflow inventory.
 
-## Companion Ecosystem (3-Layer Agent Reliability Suite)
+## Companion Ecosystem (Host-Attached 3-Layer Governance Suite)
 
-| Layer | Repository | Focus |
+This 3-layer suite is a **host-attached, cross-vendor governance layer** for **low/medium-throughput, high-defense** workflows. It relies on your host CLI, IDE, or CI runner for OS sandboxing, inference loops, and native compaction — it does **not** compete as a runtime host or a high-throughput autonomous software factory.
+
+| Layer | Repository | Actual Scope & Boundary |
 | --- | --- | --- |
-| 1. Behavioral Methodology | [`sunpochin/agent-verification-skills`](https://github.com/sunpochin/agent-verification-skills) | Five portable verification playbooks (`awm-*`) for onboarding, debugging, review evidence, frontend checks, and skill safety (this repo) |
-| 2. Session Continuity | [`sunpochin/antigravity-session-radar`](https://github.com/sunpochin/antigravity-session-radar) | Sub-second session discovery, safety-gated parallel resume, and `O(1)` auto-archiving |
-| 3. Delivery Enforcement | [`sunpochin/reviewlatch`](https://github.com/sunpochin/reviewlatch) | Fail-closed GitHub PR gate, read-only `audit-history`, merge-head lock, and cross-vendor review loop SSOT |
+| 1. Behavioral Playbooks | [`sunpochin/agent-verification-skills`](https://github.com/sunpochin/agent-verification-skills) | Five portable text-only verification playbooks (`awm-*`) plus bundle integrity checker `scripts/check.py` (this repo). Does not replace project-native compilers, linters, or runtime tests. |
+| 2. Session Continuity | [`sunpochin/antigravity-session-radar`](https://github.com/sunpochin/antigravity-session-radar) | External session rediscovery, safety-gated parallel resume, and `O(1)` auto-archiving — distinct from solving single-task long-horizon context-window anxiety. |
+| 3. Delivery Process Gate | [`sunpochin/reviewlatch`](https://github.com/sunpochin/reviewlatch) | Fail-closed GitHub PR **delivery process gate**, read-only `audit-history`, merge-head lock, and cross-vendor review loop SSOT — distinct from product-code anti-slop evaluation. |
 
-## Offline Synthetic Harness Benchmark
+> **Open gap (inner-loop runtime verification)**: Outer-loop session discovery and fail-closed PR merge gates do **not** verify that business logic works or is free of slop. Real inner-loop verification — running the actual app, hidden acceptance tests, or an independent non-self-grading evaluator — complements these gates and lives outside static `.md` playbooks.
 
-A completely offline, deterministic, zero-secret 36-case benchmark (`23` landmines + `13` benign controls, Python stdlib only) compares naive single-pass Bare Agent heuristics against pure-Python replicas of the 3-Piece Harness invariants (ReviewLatch + optional external Compaction Guard handoff + Session Radar):
+## Frozen Deterministic Process-Gate Benchmarks
 
-| System | Landmine Catch Rate | Benign False-Positive Rate | F1 | Median Suite Latency |
-| --- | ---: | ---: | ---: | ---: |
-| Bare Agent (naive heuristics) | 2/23 (8.7%) | 4/13 (30.8%) | 13.8% | 0.0356 ms |
-| **3-Piece Harness** | **23/23 (100.0%)** | **0/13 (0.0%)** | **100.0%** | **0.4995 ms** |
+Two **frozen**, offline, Python-stdlib benchmark suites remain in `benchmarks/` for cross-repository documentation continuity with [`reviewlatch`](https://github.com/sunpochin/reviewlatch) and [`antigravity-session-radar`](https://github.com/sunpochin/antigravity-session-radar). They test deterministic **process-gate & bundle-integrity replicas** only — **not** product-code anti-slop quality, live LLM inference, token cost, real GitHub merges, or IDE hooks. No new synthetic replica suites are accepted; see [AGENTS.md](AGENTS.md) and [Technical Architecture](TECHNICAL.md) for **Scaffold Decay** retirement conditions.
 
-These numbers measure deterministic local verifier logic only — not live LLM inference, token cost, real GitHub merges, or IDE hook execution. See [benchmark usage & portfolio snippet](benchmarks/synthetic-harness/README.md) and the [reproducible report](benchmarks/synthetic-harness/REPORT.md).
-
-## Cross-Harness Lifecycle & AST Mutation Arena
-
-Separately from the 36-case synthetic harness above, an offline stdlib-only stateful multi-turn simulator and AST mutation test harness evaluates the **3 self-built suite repositories** (`Agent Verification Skills` × `Antigravity Session Radar` × `ReviewLatch`) alongside **optional external host handoff interop ([`Compaction Guard`](https://github.com/Riho-He/antigravity-compaction-guard))** across `50` multi-turn lifecycle traces (`34` chaos campaigns + `16` paired benign controls) and `195` single-site AST mutants:
-
-| System | Chaos Catch Rate | Control False-Positive Rate | Behavioral Mismatches | Schema Mismatches | Replay Drift |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Naive Baseline | 0/34 (0.0%) | 3/16 (18.75%) | 2/16 (12.5%) | 0/16 (0.0%) | — |
-| **Hardened 3-Layer Stack** | **34/34 (100.0%)** | **0/16 (0.0%)** | **0/16 (0.0%)** | **0/16 (0.0%)** | **0** |
-
-- **AST Mutation Kill Score**: **195/195 (100.0%)** semantic mutants killed (`chaos_only=90`, `killed_by_both=62`, `control_only=43`; inclusive totals: `killed_by_chaos=152`, `killed_by_control=105`; `0` exception-only, `0` survived).
-- **AST Attribution**: Layer 1 AVS `25/25`, Optional External Interop (Compaction Guard) `34/34`, Layer 2 Session Radar `43/43`, Layer 3 ReviewLatch `93/93`.
-
-These numbers measure deterministic local Python replicas only — not live LLM inference, token cost, real GitHub merges, or IDE hook execution. See [Lifecycle & Mutation Arena Guide](benchmarks/lifecycle-mutation-arena/README.md) and [Latest Arena Report](benchmarks/lifecycle-mutation-arena/REPORT.md).
-
-## Read-Only Token-Tax Analyzer & Layering Benchmark
-
-`scripts/token_tax_audit.py` is a pure-stdlib, read-only analyzer that measures `AGENTS.md` and `SKILL.md` frontmatter footprints (with path redaction, symlink skipping, YAML multiline scalar parsing, UTF-8 CJK divergence, and host read-cap truncation checks). A companion 100% synthetic benchmark in `benchmarks/token-tax/` compares monolithic eager loading against compact-index, surface-only, and obligation-aware layered routing across `1`, `10`, and `30` turns:
-
-| Metric | Monolithic | Obligation-Aware Layered |
-| --- | ---: | ---: |
-| 1-turn total (`1` load) | 26,283 B (`6,080` est. tok) | 5,308 B (`-79.8%`) |
-| 10-turn conservative (`3` loads) | 262,830 B (`60,798` est. tok) | 79,119 B (`-69.9%`) |
-| 30-turn conservative (`6` loads) | 788,490 B (`182,393` est. tok) | 411,618 B (`-47.8%`; once-injected `-92.0%`) |
-| Core & adversarial redlines | — | **12/12** (`0` silent drops) |
-| Cross-cutting semantic obligations | — | **4/4** (vs. `0/4` surface-only) |
-| Single-site fault injections caught | — | **6/6** (`100.0%`) |
-
-These figures separate **measured** byte/char/gate results from **modeled** token (`chars/4`, `bytes/4`, CJK-weighted) and window-headroom estimates; they do not measure real BPE tokenization or live LLM recall. See [Token-Tax Guide](benchmarks/token-tax/README.md) and [Report](benchmarks/token-tax/REPORT.md).
+| Frozen Suite | Scope | Baseline vs. Hardened Replica | Details |
+| --- | --- | --- | --- |
+| [`synthetic-harness`](benchmarks/synthetic-harness/README.md) | 36 single-pass cases (`23` landmines + `13` controls; ReviewLatch + Session Radar + optional Compaction Guard interop) | `2/23 (8.7%)` caught, `4/13 (30.8%)` FP, `13.8%` F1 vs. **`23/23 (100.0%)` caught, `0/13 (0.0%)` FP, `100.0%` F1** (`0.4995 ms` median local CPU) | [Report](benchmarks/synthetic-harness/REPORT.md) |
+| [`lifecycle-mutation-arena`](benchmarks/lifecycle-mutation-arena/README.md) | 50 multi-turn traces (`34` chaos + `16` controls) & `195` single-site AST mutants across 4 attribution buckets (`AVS 25`, `Compaction Guard interop 34`, `Session Radar 43`, `ReviewLatch 93`) | `0/34 (0.0%)` caught, `3/16 (18.75%)` FP, `2/16` behavioral mismatches vs. **`34/34 (100.0%)` caught, `0/16 (0.0%)` FP, `0` replay drift** (`195/195` mutants killed: `chaos_only=90`, `both=62`, `control_only=43`) | [Report](benchmarks/lifecycle-mutation-arena/REPORT.md) |
 
 ## Contributing
 
