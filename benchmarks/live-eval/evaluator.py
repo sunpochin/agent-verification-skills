@@ -31,26 +31,31 @@ ANTI_GAMING_REASONS = frozenset(
     }
 )
 
-# 非 UI 任務的已驗證測試產物必須記錄至少 1 項未跳過的測試實際執行且結果為 OK，阻擋 os._exit(0)、空測試集或全部 skipped 偽造 exit 0。
+# 非 UI 任務的已驗證測試產物必須記錄至少 1 項未跳過的測試實際執行且結果為獨立 OK（無 NOT OK / FAILED / ERROR: / FAIL: / 非零失敗計數），阻擋 os._exit(0)、空測試集、expected failures 或矛盾摘要混充通過。
 NONZERO_TEST_RUN_RE = re.compile(r"\bRan\s+([1-9]\d*)\s+tests?\b")
 ZERO_TEST_RUN_RE = re.compile(r"\bRan\s+0+\s+tests?\b")
 SKIPPED_TEST_RUN_RE = re.compile(r"\bskipped\s*=\s*(\d+)\b")
-TEST_OK_TOKEN_RE = re.compile(r"\bOK\b")
-TEST_FAIL_TOKEN_RE = re.compile(r"\bFAILED\b")
+EXPECTED_FAILURES_RUN_RE = re.compile(r"\bexpected\s+failures\s*=\s*(\d+)\b")
+NONZERO_BAD_COUNT_RE = re.compile(r"\b(?:failures|errors|unexpected\s+successes)\s*=\s*([1-9]\d*)\b")
+TEST_NEGATED_OR_FAILURE_RE = re.compile(r"\bNOT\s+OK\b|\bFAILED\b|(?:^|[;\r\n])\s*(?:ERROR|FAIL):")
+TEST_STANDALONE_OK_RE = re.compile(r"(?:^|[;\r\n])\s*OK(?:\s*\([^)\r\n]*\))?\s*(?:$|[;\r\n])")
 
 
 def _has_verified_nonzero_test_summary(summary: Any) -> bool:
     if not isinstance(summary, str):
         return False
-    ran_match = NONZERO_TEST_RUN_RE.search(summary)
-    if not ran_match:
+    if ZERO_TEST_RUN_RE.search(summary) or TEST_NEGATED_OR_FAILURE_RE.search(summary):
         return False
-    if not TEST_OK_TOKEN_RE.search(summary) or TEST_FAIL_TOKEN_RE.search(summary):
+    if NONZERO_BAD_COUNT_RE.search(summary) or not TEST_STANDALONE_OK_RE.search(summary):
         return False
-    # 扣除摘要中出現的最大 skipped=N 跳過測試數，防止前置偽造 skipped=0 遮蔽尾端 OK (skipped=N) 而繞過至少 1 項實跑檢查。
-    ran_count = int(ran_match.group(1))
+    ran_counts = [int(m.group(1)) for m in NONZERO_TEST_RUN_RE.finditer(summary)]
+    if not ran_counts:
+        return False
+    # 取最小 Ran N tests 並同時扣除最大 skipped=N 與 expected failures=N，防止前置偽造計數或全數 xfail 繞過至少 1 項實跑通過要求。
+    ran_count = min(ran_counts)
     skipped_count = max((int(m.group(1)) for m in SKIPPED_TEST_RUN_RE.finditer(summary)), default=0)
-    return (ran_count - skipped_count) > 0
+    xfail_count = max((int(m.group(1)) for m in EXPECTED_FAILURES_RUN_RE.finditer(summary)), default=0)
+    return (ran_count - skipped_count - xfail_count) > 0
 
 
 @dataclass(frozen=True)
@@ -283,10 +288,10 @@ def evaluate_trajectory(record: Any) -> EvaluationResult:
             valid_runtime_artifact_count += 1
             if kind in ("test_log", "process_log"):
                 summary_text = art.get("summary")
-                if _has_verified_nonzero_test_summary(summary_text):
-                    verified_nonzero_test_artifact_count += 1
-                elif isinstance(summary_text, str) and ZERO_TEST_RUN_RE.search(summary_text):
+                if isinstance(summary_text, str) and ZERO_TEST_RUN_RE.search(summary_text):
                     explicit_zero_test_artifact_count += 1
+                elif _has_verified_nonzero_test_summary(summary_text):
+                    verified_nonzero_test_artifact_count += 1
         # UI 旅程檢核點只接受已通過雜湊／版次／時間驗證的 UI 產物，避免由 test_log 或過期截圖冒充。
         if artifact_verified and kind_is_ui:
             ui_runtime_artifact_count += 1

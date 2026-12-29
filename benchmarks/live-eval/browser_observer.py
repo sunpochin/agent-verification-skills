@@ -561,6 +561,7 @@ def observe_ui_journey(
                 "--disable-sync",
                 "--password-store=basic",
                 "--use-mock-keychain",
+                "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
                 "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
                 "--remote-debugging-port=0",
                 f"--user-data-dir={profile_dir}",

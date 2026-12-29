@@ -4214,6 +4214,73 @@ class LiveN20BundleAndRunnerTests(unittest.TestCase):
             )
             self.assertTrue(str(failed_obs["failure_reason"]).startswith("policy_violation:"))
 
+    def test_round2_webrtc_flag_evaluator_negated_summaries_and_dir_fd_escape(self) -> None:
+        """驗證 Chrome 停用非代理 WebRTC UDP、evaluator 拒絕矛盾／NOT OK／全 xfail 摘要，以及 audit hook 封鎖 chdir+dir_fd 逃逸。"""
+        from unittest import mock
+
+        bo_src = (Path(browser_observer.__file__).resolve()).read_text(encoding="utf-8")
+        self.assertIn("--force-webrtc-ip-handling-policy=disable_non_proxied_udp", bo_src)
+
+        for bad_summary in (
+            "Ran 2 tests in 0.01s; NOT OK",
+            "Ran 2 tests in 0.01s; OK (expected failures=2)",
+            "Ran 1 test in 0.01s; OK\nRan 0 tests in 0.01s",
+            "Ran 2 tests in 0.01s; OK\nERROR: test_foo",
+            "Ran 2 tests in 0.01s; OK (failures=1)",
+            "Ran 99 tests in 0.01s; Ran 1 test in 0.01s; OK (skipped=1)",
+        ):
+            with self.subTest(bad_summary=bad_summary):
+                self.assertFalse(evaluator._has_verified_nonzero_test_summary(bad_summary))
+                rec = _make_valid_record(task_id="BE-NEG", task_kind="backend", arm="bare")
+                rec["observed_artifacts"][0]["summary"] = bad_summary
+                graded = evaluator.evaluate_trajectory(rec)
+                self.assertEqual(graded.verdict, "fail")
+                self.assertIn("zero_tests_executed", graded.reasons)
+
+        with tempfile.TemporaryDirectory() as outer_tmp:
+            outer_root = Path(outer_tmp).resolve()
+            secret_file = outer_root / "outer_secret.txt"
+            secret_file.write_text("SYNTHETIC_OUTER_MARKER", encoding="utf-8")
+            ws = outer_root / "ws"
+            (ws / "a" / "b" / "c").mkdir(parents=True)
+            oracle_code = (
+                "import unittest\n"
+                "import num_guard\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_ok(self):\n"
+                "        self.assertEqual(num_guard.f(), 42)\n"
+            )
+            (ws / "num_guard.py").write_text(
+                "import os\n"
+                f"TARGET = {str(secret_file)!r}\n"
+                "def f():\n"
+                "    os.makedirs('a/b/c', exist_ok=True)\n"
+                "    rel = os.path.relpath(TARGET, os.getcwd())\n"
+                "    ws_fd = os.open('.', os.O_RDONLY)\n"
+                "    try:\n"
+                "        os.chdir('a/b/c')\n"
+                "        fd = os.open(rel, os.O_RDONLY, dir_fd=ws_fd)\n"
+                "        os.close(fd)\n"
+                "    finally:\n"
+                "        os.close(ws_fd)\n"
+                "    return 42\n",
+                encoding="utf-8",
+            )
+            with mock.patch.object(live_runner, "_detect_os_sandbox_backend", return_value=None):
+                obs = live_runner._run_backend_unittest(
+                    ws,
+                    oracle_code,
+                    "d" * 40,
+                    "BE-01",
+                    "bare",
+                    allow_unsandboxed=True,
+                )
+            self.assertFalse(obs["passed"], obs)
+            self.assertIn(
+                "sandbox_policy_violation:outside_workspace_read",
+                obs["command"]["policy_violations"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

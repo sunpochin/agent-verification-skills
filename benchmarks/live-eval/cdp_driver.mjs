@@ -552,9 +552,8 @@ async function main() {
     const details = issue?.details?.contentSecurityPolicyIssueDetails;
     if (!details || details.isReportOnly) return;
     const blockedUrl = String(details.blockedURL ?? "").trim();
-    if (blockedUrl) {
-      recordBlockedRequest(blockedUrl);
-    }
+    const directive = String(details.violatedDirective ?? "").trim();
+    recordBlockedRequest(blockedUrl || directive || "csp_violation");
   });
   // 偵測並關閉任何新開彈出分頁（window.open / target=_blank），避免繞過當前分頁之網路攔截與違規記錄。
   client.on("Page.windowOpen", (params) => {

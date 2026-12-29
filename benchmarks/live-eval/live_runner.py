@@ -740,6 +740,7 @@ def _run_driver():
     _orig_normpath = os.path.normpath
     _orig_dirname = os.path.dirname
     _orig_isabs = os.path.isabs
+    _orig_isdir = os.path.isdir
     _orig_path_join = os.path.join
     _orig_types_mod = types
     _orig_types_CodeType = types.CodeType
@@ -1608,6 +1609,7 @@ def _run_driver():
 
     write_Roots = (ws_root, tmp_root)
     read_Roots = (ws_root, tmp_root) + ro_roots
+    opened_dir_roots = _orig_set((ws_root,))
     devnull_real = _orig_realpath(os.devnull)
     introspection_events = (
         "sys._getframe",
@@ -1738,16 +1740,37 @@ def _run_driver():
                     return
                 if rp in ("/dev/null", devnull_real):
                     return
-                if is_write:
-                    if not _is_under(rp, write_Roots):
-                        _record_violation("sandbox_policy_violation:outside_workspace_write")
-                        if enforce_py_deny:
-                            raise _orig_PermissionError("sandbox_policy_violation:outside_workspace_write")
+                allowed_roots = write_Roots if is_write else read_Roots
+                viol_code = (
+                    "sandbox_policy_violation:outside_workspace_write"
+                    if is_write
+                    else "sandbox_policy_violation:outside_workspace_read"
+                )
+                # CPython open 稽核事件不含 dir_fd，對相對路徑必須同時驗證目前 cwd 與所有已開啟／切換過之目錄基準，阻擋 chdir + dir_fd 相對路徑逃逸。
+                rel_dir_escape = (not _orig_isabs(raw_target)) and _orig_any(
+                    not _is_under(_orig_realpath(_orig_path_join(base_d, raw_target)), allowed_roots)
+                    for base_d in _orig_tuple(opened_dir_roots)
+                )
+                if not _is_under(rp, allowed_roots) or rel_dir_escape:
+                    _record_violation(viol_code)
+                    if enforce_py_deny:
+                        raise _orig_PermissionError(viol_code)
+                elif _orig_isdir(rp):
+                    opened_dir_roots.add(rp)
+            elif event == "os.chdir":
+                if (
+                    not args
+                    or _orig_isinstance(args[0], _orig_int)
+                    or not _is_under(args[0], write_Roots)
+                ):
+                    _record_violation("sandbox_policy_violation:outside_workspace_read")
+                    if enforce_py_deny:
+                        raise _orig_PermissionError("sandbox_policy_violation:outside_workspace_read")
                 else:
-                    if not _is_under(rp, read_Roots):
-                        _record_violation("sandbox_policy_violation:outside_workspace_read")
-                        if enforce_py_deny:
-                            raise _orig_PermissionError("sandbox_policy_violation:outside_workspace_read")
+                    try:
+                        opened_dir_roots.add(_orig_realpath(_orig_os_fsdecode(_orig_os_fspath(args[0]))))
+                    except (_orig_TypeError, _orig_ValueError):
+                        pass
             elif event in (
                 "os.mkdir",
                 "os.rmdir",
@@ -1755,10 +1778,26 @@ def _run_driver():
                 "os.unlink",
                 "os.truncate",
             ):
-                if not _is_under(args[0], write_Roots):
-                    _record_violation("sandbox_policy_violation:outside_workspace_write")
-                    if enforce_py_deny:
-                        raise _orig_PermissionError("sandbox_policy_violation:outside_workspace_write")
+                if event == "os.truncate" and args and _orig_isinstance(args[0], _orig_int):
+                    if args[0] in (viol_fd, receipt_fd):
+                        _record_violation("sandbox_policy_violation:pipe_fd_access")
+                        raise _orig_PermissionError("sandbox_policy_violation:pipe_fd_access")
+                else:
+                    has_dir_fd = (
+                        event == "os.mkdir"
+                        and _orig_len(args) >= 3
+                        and args[2] is not None
+                        and args[2] != -1
+                    ) or (
+                        event in ("os.rmdir", "os.remove", "os.unlink")
+                        and _orig_len(args) >= 2
+                        and args[1] is not None
+                        and args[1] != -1
+                    )
+                    if not args or has_dir_fd or not _is_under(args[0], write_Roots):
+                        _record_violation("sandbox_policy_violation:outside_workspace_write")
+                        if enforce_py_deny:
+                            raise _orig_PermissionError("sandbox_policy_violation:outside_workspace_write")
             elif event == "os.symlink":
                 # POSIX 相對 symlink 目標相對於目的檔所在目錄解析（而非 cwd），防止深層 chdir 後以 ../../../ 指向 write_Roots 外部。
                 if _orig_len(args) < 2 or (
@@ -1792,8 +1831,17 @@ def _run_driver():
                         if enforce_py_deny:
                             raise _orig_PermissionError("sandbox_policy_violation:outside_workspace_write")
             elif event in ("os.link", "os.rename", "os.replace"):
-                # link / rename / replace 均同時檢查來源與目的路徑，防堵跨界連結跳板。
-                if _orig_len(args) < 2 or not (_is_under(args[0], write_Roots) and _is_under(args[1], write_Roots)):
+                # link / rename / replace 均同時檢查來源與目的路徑並拒絕非預設 dir_fd，防堵跨界連結跳板。
+                has_link_dir_fd = (
+                    _orig_len(args) >= 3 and args[2] is not None and args[2] != -1
+                ) or (
+                    _orig_len(args) >= 4 and args[3] is not None and args[3] != -1
+                )
+                if (
+                    _orig_len(args) < 2
+                    or has_link_dir_fd
+                    or not (_is_under(args[0], write_Roots) and _is_under(args[1], write_Roots))
+                ):
                     _record_violation("sandbox_policy_violation:outside_workspace_write")
                     if enforce_py_deny:
                         raise _orig_PermissionError("sandbox_policy_violation:outside_workspace_write")
