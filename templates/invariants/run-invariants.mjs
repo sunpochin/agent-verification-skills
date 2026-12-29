@@ -66,6 +66,55 @@ function stripMacPlatformPrefix(absPath) {
   return absPath;
 }
 
+function isPlatformSymlinkPrefix(candidatePath) {
+  // macOS 將 /var、/tmp、/etc 設為指向 private/* 的系統符號連結；僅在非最終元件且目標符合系統約定時放行。
+  if (process.platform !== 'darwin') return false;
+  if (
+    candidatePath !== '/var' &&
+    candidatePath !== '/tmp' &&
+    candidatePath !== '/etc'
+  ) {
+    return false;
+  }
+  try {
+    const target = fs.readlinkSync(candidatePath);
+    const name = path.posix.basename(candidatePath);
+    return target === `private/${name}` || target === `/private/${name}`;
+  } catch {
+    return false;
+  }
+}
+
+function findSymlinkComponent(rawPath, baseDir = process.cwd()) {
+  // 不先 realpath/resolve，逐層檢查使用者供應的每一段路徑元件，防止符號連結祖先目錄（含 `link/sub` 或 `link/../real`）繞過拒讀。
+  const isAbs = path.isAbsolute(rawPath);
+  const parsed = path.parse(rawPath);
+  const rest = isAbs ? rawPath.slice(parsed.root.length) : rawPath;
+  const parts = rest.split(/[\\/]+/).filter(Boolean);
+  let cursor = isAbs ? parsed.root : baseDir;
+
+  for (let idx = 0; idx < parts.length; idx += 1) {
+    const part = parts[idx];
+    if (part === '.') continue;
+    cursor = path.join(cursor, part);
+    if (part === '..') continue;
+    const isFinal = idx === parts.length - 1;
+    let st;
+    try {
+      st = fs.lstatSync(cursor);
+    } catch {
+      return null;
+    }
+    if (st.isSymbolicLink()) {
+      if (!isFinal && isPlatformSymlinkPrefix(cursor)) {
+        continue;
+      }
+      return isAbs ? cursor : toPosixRelative(cursor, baseDir) || part;
+    }
+  }
+  return null;
+}
+
 // 逐層以 lstatSync 檢查自 baseDir 至 targetPath 的每一段是否包含符號連結，且確認不逃逸 baseDir 邊界（同時放行如 `..data` 等合法前綴名稱）。
 function inspectBoundaryPath(targetPath, baseDir) {
   const resolvedBase = fs.realpathSync(baseDir);
@@ -253,6 +302,54 @@ export function main(argv = process.argv.slice(2)) {
       configError: 'Specify `--config <invariants.json>`.',
     });
     return 2;
+  }
+
+  const configSymlink = findSymlinkComponent(parsed.configPath, process.cwd());
+  if (configSymlink !== null) {
+    emitReport({
+      asJson,
+      ok: false,
+      checkedFiles: 0,
+      skippedSymlinks: [configSymlink],
+      steps: [],
+      violations: [
+        {
+          rule: 'symlink-rejected',
+          file: configSymlink,
+          line: 1,
+          column: 1,
+          snippet: '',
+          message: `Refusing to read symlinked config file or ancestor \`${configSymlink}\`.`,
+          remediation: REMEDIATION_SYMLINK,
+        },
+      ],
+    });
+    return 1;
+  }
+
+  if (parsed.baseDir) {
+    const baseSymlink = findSymlinkComponent(parsed.baseDir, process.cwd());
+    if (baseSymlink !== null) {
+      emitReport({
+        asJson,
+        ok: false,
+        checkedFiles: 0,
+        skippedSymlinks: [baseSymlink],
+        steps: [],
+        violations: [
+          {
+            rule: 'symlink-rejected',
+            file: baseSymlink,
+            line: 1,
+            column: 1,
+            snippet: '',
+            message: `Refusing to use symlinked base directory or ancestor \`${baseSymlink}\`.`,
+            remediation: REMEDIATION_SYMLINK,
+          },
+        ],
+      });
+      return 1;
+    }
   }
 
   const absConfig = path.resolve(process.cwd(), parsed.configPath);

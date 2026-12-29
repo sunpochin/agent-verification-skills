@@ -629,9 +629,11 @@ function findClassHeaderStart(tokens, prevIdx) {
       else if (t.value === "[") {
         if (depthBracket === 0) return -1;
         depthBracket -= 1;
-      } else if (t.value === ">") depthAngle += 1;
-      else if (t.value === "<") {
-        if (depthAngle > 0) depthAngle -= 1;
+      } else if (t.value === ">") {
+        // 僅在頂層泛型參數外調整 depthAngle，避免 `extends Base(1 > 0)` 內的比較運算子破壞 `<...>` 配對。
+        if (depthParen === 0 && depthBracket === 0) depthAngle += 1;
+      } else if (t.value === "<") {
+        if (depthParen === 0 && depthBracket === 0 && depthAngle > 0) depthAngle -= 1;
       } else if (
         depthParen === 0 &&
         depthBracket === 0 &&
@@ -661,11 +663,9 @@ function findClassHeaderStart(tokens, prevIdx) {
         tokens[k - 1]?.value !== "?."
       ) {
         const nextTok = tokens[k + 1];
-        // 合法類別標頭（`class {`、`class Foo ...`、`class extends ...`）後不會緊接 `(`、`<`、`:` 等物件方法或屬性語法。
-        if (
-          nextTok !== undefined &&
-          (nextTok.type !== "ident" || nextTok.escaped)
-        ) {
+        // 合法類別標頭（`class {`、`class Foo ...`、`class \u0046oo ...`、`class extends ...`）後不會緊接 `(`、`<`、`:`；
+        // 類別名稱允許 Unicode escape，僅 `class` 關鍵字本身必須未跳脫。
+        if (nextTok !== undefined && nextTok.type !== "ident") {
           return -1;
         }
         return k;
@@ -977,6 +977,118 @@ function isTypeAliasEqualsBeforeBrace(tokens, prevIdx) {
   );
 }
 
+function classifyArrowBodyBrace(tokens, arrowIdx, enclosingBraceKind) {
+  const beforeArrow = tokens[arrowIdx - 1];
+  if (!beforeArrow || beforeArrow.type !== "punct" || beforeArrow.value !== ")") {
+    // 單參數無括號箭頭函式（`x => { ... }`）或含回傳型別註記的箭頭函式（`(): T => { ... }`）必為執行期運算式主體。
+    return { kind: "statement_block", isExprBody: true };
+  }
+  let parenDepth = 0;
+  let openParenIdx = -1;
+  for (let k = arrowIdx - 1; k >= 0; k -= 1) {
+    const t = tokens[k];
+    if (t.type === "punct") {
+      if (t.value === ")") parenDepth += 1;
+      else if (t.value === "(") {
+        parenDepth -= 1;
+        if (parenDepth === 0) {
+          openParenIdx = k;
+          break;
+        }
+      }
+    }
+  }
+  if (openParenIdx === -1) {
+    return { kind: "statement_block", isExprBody: true };
+  }
+  let headIdx = openParenIdx - 1;
+  if (headIdx >= 0 && tokens[headIdx].type === "punct" && tokens[headIdx].value === ">") {
+    let angleDepth = 0;
+    for (let k = headIdx; k >= 0; k -= 1) {
+      const t = tokens[k];
+      if (t.type === "punct") {
+        if (t.value === ">") angleDepth += 1;
+        else if (t.value === "<") {
+          angleDepth -= 1;
+          if (angleDepth === 0) {
+            headIdx = k - 1;
+            break;
+          }
+        }
+      }
+    }
+  }
+  while (headIdx >= 0) {
+    const t = tokens[headIdx];
+    const beforeT = tokens[headIdx - 1];
+    if (
+      t.type === "ident" &&
+      !t.escaped &&
+      beforeT?.value !== "." &&
+      beforeT?.value !== "?." &&
+      (t.value === "new" || t.value === "abstract")
+    ) {
+      headIdx -= 1;
+      continue;
+    }
+    break;
+  }
+  const headTok = tokens[headIdx];
+  const beforeHead = tokens[headIdx - 1];
+  const headIsKeyword =
+    headTok !== undefined &&
+    headTok.type === "ident" &&
+    !headTok.escaped &&
+    beforeHead?.value !== "." &&
+    beforeHead?.value !== "?.";
+  if (headIsKeyword && (headTok.value === "as" || headTok.value === "satisfies")) {
+    return { kind: "type_body", isExprBody: true };
+  }
+  if (headIsKeyword && headTok.value === "extends") {
+    return { kind: "type_body", isExprBody: false };
+  }
+  if (
+    headTok?.type === "punct" &&
+    headTok.value === ":" &&
+    headTok.isTernaryColon !== true &&
+    !(enclosingBraceKind === "object_literal" && beforeHead?.value !== ")")
+  ) {
+    return { kind: "type_body", isExprBody: false };
+  }
+  if (headTok?.type === "punct" && headTok.value === "=") {
+    let aliasIdx = headIdx - 1;
+    if (aliasIdx >= 0 && tokens[aliasIdx].type === "punct" && tokens[aliasIdx].value === ">") {
+      let angleDepth = 0;
+      for (let k = aliasIdx; k >= 0; k -= 1) {
+        const t = tokens[k];
+        if (t.type === "punct") {
+          if (t.value === ">") angleDepth += 1;
+          else if (t.value === "<") {
+            angleDepth -= 1;
+            if (angleDepth === 0) {
+              aliasIdx = k - 1;
+              break;
+            }
+          }
+        }
+      }
+    }
+    const aliasName = tokens[aliasIdx];
+    const typeKw = tokens[aliasIdx - 1];
+    if (
+      aliasName?.type === "ident" &&
+      typeKw?.type === "ident" &&
+      !typeKw.escaped &&
+      typeKw.value === "type" &&
+      tokens[aliasIdx - 2]?.value !== "." &&
+      tokens[aliasIdx - 2]?.value !== "?."
+    ) {
+      return { kind: "type_body", isExprBody: false };
+    }
+  }
+  return { kind: "statement_block", isExprBody: true };
+}
+
 function classifyOpenBrace(
   tokens,
   enclosingBraceKind,
@@ -1022,6 +1134,38 @@ function classifyOpenBrace(
   }
   if (prevIsKeyword && prev.value === "extends") {
     return { kind: "type_body", isExprBody: false };
+  }
+  if (prevIsKeyword && prev.value === "keyof") {
+    // 跳過連續 `keyof` / `readonly` 前綴鏈，使 `as keyof { ... }` 與 `satisfies keyof { ... }` 閉合 `}` 維持運算式語境。
+    let k = prevIdx - 1;
+    while (k >= 0) {
+      const cur = tokens[k];
+      const beforeCur = tokens[k - 1];
+      if (
+        cur.type === "ident" &&
+        !cur.escaped &&
+        beforeCur?.value !== "." &&
+        beforeCur?.value !== "?." &&
+        (cur.value === "keyof" || cur.value === "readonly")
+      ) {
+        k -= 1;
+        continue;
+      }
+      break;
+    }
+    const prefixTok = tokens[k];
+    const beforePrefix = tokens[k - 1];
+    const isAsOrSatisfies =
+      prefixTok !== undefined &&
+      prefixTok.type === "ident" &&
+      !prefixTok.escaped &&
+      beforePrefix?.value !== "." &&
+      beforePrefix?.value !== "?." &&
+      (prefixTok.value === "as" || prefixTok.value === "satisfies");
+    return { kind: "type_body", isExprBody: isAsOrSatisfies };
+  }
+  if (prev.type === "punct" && prev.value === "=>") {
+    return classifyArrowBodyBrace(tokens, prevIdx, enclosingBraceKind);
   }
 
   if (

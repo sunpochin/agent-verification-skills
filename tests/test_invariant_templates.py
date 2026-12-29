@@ -977,6 +977,35 @@ class TsNoTypeAssertionsTemplateTests(unittest.TestCase):
         )
         self.assertEqual([v["line"] for v in diff_violations], [3])
 
+    def test_escaped_class_name_heritage_comparison_arrow_and_keyof_type_exprs(self) -> None:
+        # 驗證 Unicode 跳脫類別名、extends 內比較運算子、箭頭函式主體與 `keyof`/函式型別字面值皆維持正確語境。
+        src = (
+            "class \\u0046oo { async as(x: number): Promise<number> { return x; } }\n"
+            "const c1 = class \\u0046oo {} as unknown;\n"
+            "const c2 = class extends getBase(1 > 0) {} as unknown;\n"
+            "const c3 = class extends Bases[1 > 0 ? 0 : 1] {} as unknown;\n"
+            "const fn1 = () => { return 1; } as unknown;\n"
+            "const fn2 = (): { a: number } => { return { a: 1 }; } as unknown;\n"
+            'const k1 = "a" satisfies keyof { a: number } as string;\n'
+            "const fn3 = (() => ({ a: 1 })) satisfies () => { a: number } as unknown;\n"
+            "type F<T> = () => { a: T };\n"
+            "export { c1, c2, c3, fn1, fn2, k1, fn3 };\n"
+            "export type { F };\n"
+        )
+        target = self.workdir / "round1_ts_as_edges.ts"
+        target.write_text(src, encoding="utf-8")
+        proc = subprocess.run(
+            [NODE_BIN, str(self.copied_script), "--json", str(target)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        violations = assert_valid_json_report(
+            self, json.loads(proc.stdout), expected_invariant="ts-no-type-assertions", expected_ok=False
+        )
+        self.assertEqual(sorted(v["line"] for v in violations), [2, 3, 4, 5, 6, 7, 8])
+
 
 @unittest.skipUnless(NODE_BIN is not None, "Node.js >= 18 is required to execute .mjs invariant templates")
 class TsPureCoreBoundaryTemplateTests(unittest.TestCase):
@@ -2164,6 +2193,35 @@ class TsPureCoreBoundaryTemplateTests(unittest.TestCase):
                 (2, "forbidden-import"),
                 (3, "forbidden-global"),
                 (4, "forbidden-global"),
+            ],
+        )
+
+    def test_escaped_class_name_heritage_comparison_arrow_and_keyof_regex_division(self) -> None:
+        # 驗證跳脫類別名、extends 內 `>`、箭頭函式主體與 `satisfies keyof` / `satisfies () => { ... }` 後的 `/` 正確判定為除法。
+        case_dir = self.workdir / "round1_ts_pure_edges"
+        case_dir.mkdir()
+        (case_dir / "entry.ts").write_text(
+            'const c1 = class \\u0046oo {} / fetch("https://evil") / 1;\n'
+            'const c2 = class extends Base(1 > 0) {} / fetch("https://evil") / 1;\n'
+            'const fn1 = () => { return 1; } / fetch("https://evil") / 1;\n'
+            'const k1 = 1 satisfies keyof { [n: number]: unknown } / fetch("https://evil") / 1;\n'
+            'const fn2 = (() => ({ a: 1 })) satisfies () => { a: number } / fetch("https://evil") / 1;\n'
+            "export { c1, c2, fn1, k1, fn2 };\n",
+            encoding="utf-8",
+        )
+        proc, payload = self.run_checker("--pure-dir", str(case_dir))
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        violations = assert_valid_json_report(
+            self, payload, expected_invariant="ts-pure-core-boundary", expected_ok=False
+        )
+        self.assertEqual(
+            sorted((v["line"], v["rule"]) for v in violations),
+            [
+                (1, "forbidden-global"),
+                (2, "forbidden-global"),
+                (3, "forbidden-global"),
+                (4, "forbidden-global"),
+                (5, "forbidden-global"),
             ],
         )
 
@@ -4970,6 +5028,37 @@ class RunInvariantsRunnerTemplateTests(unittest.TestCase):
         self.assertEqual(captured_args, ["alpha", "--json", "--", "positional-tail"])
         self.assertEqual(payload["checkedFiles"], 0)
         self.assertEqual(payload["steps"][0]["checkedFiles"], 0)
+
+    def test_rejects_symlinked_ancestor_in_config_and_base_dir(self) -> None:
+        # 驗證 `--config symlink_dir/sub/invariants.json` 與 `--base-dir symlink_dir/sub` 皆會在 resolve 前被逐層拒讀。
+        outside_root = self.workdir / "outside_ancestor_root"
+        outside_sub = outside_root / "sub"
+        outside_sub.mkdir(parents=True)
+        outside_cfg = outside_sub / "invariants.json"
+        outside_cfg.write_text(json.dumps({"steps": []}), encoding="utf-8")
+
+        link_dir = self.repo_dir / "symlink_dir"
+        link_dir.symlink_to(outside_root)
+
+        cfg_proc, cfg_payload = self.run_runner(
+            "--config", str(link_dir / "sub" / "invariants.json")
+        )
+        self.assertEqual(cfg_proc.returncode, 1, cfg_proc.stderr + cfg_proc.stdout)
+        cfg_violations = assert_valid_json_report(
+            self, cfg_payload, expected_invariant="run-invariants", expected_ok=False
+        )
+        self.assertEqual(cfg_violations[0]["rule"], "symlink-rejected")
+
+        real_cfg = self.repo_dir / "valid_cfg.json"
+        real_cfg.write_text(json.dumps({"steps": []}), encoding="utf-8")
+        base_proc, base_payload = self.run_runner(
+            "--config", str(real_cfg), "--base-dir", str(link_dir / "sub")
+        )
+        self.assertEqual(base_proc.returncode, 1, base_proc.stderr + base_proc.stdout)
+        base_violations = assert_valid_json_report(
+            self, base_payload, expected_invariant="run-invariants", expected_ok=False
+        )
+        self.assertEqual(base_violations[0]["rule"], "symlink-rejected")
 
 
 if __name__ == "__main__":
