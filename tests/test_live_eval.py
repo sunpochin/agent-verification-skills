@@ -35,12 +35,17 @@ def _make_valid_record(
     started_at: str = "2026-12-28T10:00:00Z",
     commit_ts: str = "2026-12-28T10:01:00Z",
     finished_at: str = "2026-12-28T10:02:00Z",
-    reverted: bool = False,
+    reverted: bool | None = False,
     human_interventions: int = 0,
     execution_origin: str = "synthetic_contract_fixture",
 ) -> dict:
     checkpoints = ["load", "error", "cancel", "retry"] if task_kind == "ui" else ["test_pass"]
     art_kind = "dom_assertion" if task_kind == "ui" else "test_log"
+    art_summary = (
+        "Synthetic UI runtime artifact observed after commit."
+        if task_kind == "ui"
+        else "Synthetic runtime test log: Ran 2 tests in 0.010s; OK"
+    )
     cmd_role = "browser_eval" if task_kind == "ui" else "test"
     cmd_line = (
         "node benchmarks/live-eval/cdp_driver.mjs --url http://127.0.0.1/<port>/app.html"
@@ -82,7 +87,7 @@ def _make_valid_record(
                 "observed_at": "2026-12-28T10:01:35Z",
                 "head_sha": head_sha,
                 "checkpoints": checkpoints,
-                "summary": "Synthetic runtime artifact observed after commit.",
+                "summary": art_summary,
             }
         ],
         "generator_claim": {
@@ -1035,7 +1040,14 @@ class LiveN20BundleAndRunnerTests(unittest.TestCase):
                     "        self.assertEqual(os.environ.get('HOME'), os.environ.get('TMPDIR'))\n"
                     "if __name__ == '__main__':\n    unittest.main()\n"
                 )
-                res_ut = live_runner._run_backend_unittest(repo_dir, env_test_code, "1" * 40, "BE-ENV", "bare")
+                res_ut = live_runner._run_backend_unittest(
+                    repo_dir,
+                    env_test_code,
+                    "1" * 40,
+                    "BE-ENV",
+                    "bare",
+                    allow_unsandboxed=live_runner._detect_os_sandbox_backend() is None,
+                )
                 self.assertTrue(res_ut["passed"], res_ut["output"])
             finally:
                 if old_gh is None:
@@ -1112,7 +1124,14 @@ class LiveN20BundleAndRunnerTests(unittest.TestCase):
             "pass",
         )
 
-        # F6: --resume-file 嚴格驗證（重複 JSON 鍵、synthetic origin、重複 task/arm、以及重新獨立計分覆寫偽造 pass）。
+        # F6: --resume-file 嚴格驗證（manifest_sha256、重複 JSON 鍵、synthetic origin、重複 task/arm、以及重新獨立計分覆寫偽造 pass）。
+        import suite_v1  # noqa: E402
+
+        expected_manifest = live_runner.compute_manifest_sha256(
+            suite_v1.get_suite_v1(),
+            model="gemini-4-carbon-low",
+            seed=live_runner.DEFAULT_RANDOM_SEED,
+        )
         with tempfile.TemporaryDirectory() as tmp:
             rfile = Path(tmp) / "resume.jsonl"
             valid_live = _make_valid_record(
@@ -1121,18 +1140,27 @@ class LiveN20BundleAndRunnerTests(unittest.TestCase):
                 model_id="gemini-4-carbon-low",
                 execution_origin="live_llm_trial",
             )
+            valid_live["manifest_sha256"] = expected_manifest
+            valid_live["dispatch_order"] = 0
+
             tampered_live = _make_valid_record(
                 task_id="BE-01",
                 arm="harness",
                 model_id="gemini-4-carbon-low",
                 execution_origin="live_llm_trial",
             )
+            tampered_live["manifest_sha256"] = expected_manifest
+            tampered_live["dispatch_order"] = 1
             tampered_live["commands"][0]["exit_code"] = 1  # 實測失敗卻在檔案預填 independent pass
             rfile.write_text(
                 json.dumps(valid_live) + "\n" + json.dumps(tampered_live) + "\n",
                 encoding="utf-8",
             )
-            loaded = live_runner.load_resume_records(rfile, "gemini-4-carbon-low")
+            loaded = live_runner.load_resume_records(
+                rfile,
+                "gemini-4-carbon-low",
+                expected_manifest_sha256=expected_manifest,
+            )
             self.assertEqual(loaded[("BE-01", "bare")]["independent_eval_verdict"]["verdict"], "pass")
             self.assertEqual(loaded[("BE-01", "harness")]["independent_eval_verdict"]["verdict"], "fail")
             self.assertIn(
@@ -1141,12 +1169,18 @@ class LiveN20BundleAndRunnerTests(unittest.TestCase):
             )
 
             # 重複 (task_id, arm) -> fail-closed
+            dup_arm = copy.deepcopy(valid_live)
+            dup_arm["dispatch_order"] = 1
             rfile.write_text(
-                json.dumps(valid_live) + "\n" + json.dumps(valid_live) + "\n",
+                json.dumps(valid_live) + "\n" + json.dumps(dup_arm) + "\n",
                 encoding="utf-8",
             )
             with self.assertRaises(ValueError):
-                live_runner.load_resume_records(rfile, "gemini-4-carbon-low")
+                live_runner.load_resume_records(
+                    rfile,
+                    "gemini-4-carbon-low",
+                    expected_manifest_sha256=expected_manifest,
+                )
 
             # 混入 synthetic_contract_fixture -> fail-closed
             syn_rec = _make_valid_record(
@@ -1155,14 +1189,24 @@ class LiveN20BundleAndRunnerTests(unittest.TestCase):
                 model_id="gemini-4-carbon-low",
                 execution_origin="synthetic_contract_fixture",
             )
+            syn_rec["manifest_sha256"] = expected_manifest
+            syn_rec["dispatch_order"] = 0
             rfile.write_text(json.dumps(syn_rec) + "\n", encoding="utf-8")
             with self.assertRaises(ValueError):
-                live_runner.load_resume_records(rfile, "gemini-4-carbon-low")
+                live_runner.load_resume_records(
+                    rfile,
+                    "gemini-4-carbon-low",
+                    expected_manifest_sha256=expected_manifest,
+                )
 
             # 重複 JSON key -> SchemaValidationError
             rfile.write_text('{"a": 1, "a": 2}\n', encoding="utf-8")
             with self.assertRaises(schema.SchemaValidationError):
-                live_runner.load_resume_records(rfile, "gemini-4-carbon-low")
+                live_runner.load_resume_records(
+                    rfile,
+                    "gemini-4-carbon-low",
+                    expected_manifest_sha256=expected_manifest,
+                )
 
     def test_cdp_driver_unknown_step_and_headless_chrome_egress_block(self) -> None:
         import shutil
@@ -1174,7 +1218,34 @@ class LiveN20BundleAndRunnerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             serve_dir = Path(tmp) / "ui_app"
             serve_dir.mkdir()
-            # 測試頁面主動嘗試 fetch 外部網域（應被 --host-resolver-rules 阻擋並落入 catch -> blocked），並通過 error/cancel/retry。
+            # 1) 同源無越界請求的乾淨 UI 頁面應通過 error/cancel/retry 且無政策違規。
+            (serve_dir / "clean.html").write_text(
+                "<!doctype html><html><body>"
+                "<div id='err' role='alert'>bad</div>"
+                "<div id='st'>ok</div>"
+                "</body></html>",
+                encoding="utf-8",
+            )
+            obs_ok = browser_observer.observe_ui_journey(
+                serve_dir=serve_dir,
+                entry_file="clean.html",
+                steps=[
+                    {"kind": "assert_state", "selector": "#err", "contains": "bad", "role": "alert"},
+                    {"kind": "checkpoint", "name": "error"},
+                    {"kind": "checkpoint", "name": "cancel"},
+                    {"kind": "checkpoint", "name": "retry"},
+                ],
+                head_sha="a" * 40,
+                task_id="UI-SMOKE",
+                arm="harness",
+            )
+            self.assertTrue(obs_ok["passed"], obs_ok)
+            self.assertEqual(obs_ok["command"]["role"], "browser_eval")
+            self.assertEqual(obs_ok["command"]["exit_code"], 0)
+            self.assertEqual(obs_ok["command"]["policy_violations"], [])
+            self.assertEqual(obs_ok["checkpoints"], ["error", "cancel", "retry"])
+
+            # 2) 測試頁面主動嘗試 fetch 外部網域（應被 CDP Fetch.requestPaused 阻擋、寫入 policy_violations 並 fail-closed）。
             (serve_dir / "app.html").write_text(
                 "<!doctype html><html><body>"
                 "<div id='net'>pending</div>"
@@ -1189,7 +1260,7 @@ class LiveN20BundleAndRunnerTests(unittest.TestCase):
                 "</script></body></html>",
                 encoding="utf-8",
             )
-            obs_ok = browser_observer.observe_ui_journey(
+            obs_ext = browser_observer.observe_ui_journey(
                 serve_dir=serve_dir,
                 entry_file="app.html",
                 steps=[
@@ -1200,13 +1271,15 @@ class LiveN20BundleAndRunnerTests(unittest.TestCase):
                     {"kind": "checkpoint", "name": "retry"},
                 ],
                 head_sha="a" * 40,
-                task_id="UI-SMOKE",
+                task_id="UI-EXT-EGRESS",
                 arm="harness",
             )
-            self.assertTrue(obs_ok["passed"], obs_ok)
-            self.assertEqual(obs_ok["command"]["role"], "browser_eval")
-            self.assertEqual(obs_ok["command"]["exit_code"], 0)
-            self.assertEqual(obs_ok["checkpoints"], ["error", "cancel", "retry"])
+            self.assertFalse(obs_ext["passed"], obs_ext)
+            self.assertEqual(obs_ext["command"]["exit_code"], 1)
+            self.assertTrue(
+                any("blocked_cross_origin_request:http://example.invalid.test/" in v for v in obs_ext["command"]["policy_violations"]),
+                obs_ext["command"]["policy_violations"],
+            )
 
             # 未知 step.kind 必須立即 fail-closed（passed == False, exit_code == 1），不得靜默略過。
             obs_bad_step = browser_observer.observe_ui_journey(
@@ -1316,21 +1389,523 @@ class LiveN20BundleAndRunnerTests(unittest.TestCase):
                 th.join(timeout=3)
 
             # --resume-file 將 UI-01 偽裝降級為 backend 或塞入未知 task_id 必須 fail-closed 拒絕
+            import suite_v1  # noqa: E402
+
+            expected_manifest = live_runner.compute_manifest_sha256(
+                suite_v1.get_suite_v1(),
+                model="gemini-4-carbon-low",
+                seed=live_runner.DEFAULT_RANDOM_SEED,
+            )
             downgraded = _make_valid_record(task_id="UI-01", arm="bare", task_kind="backend")
             downgraded["execution_origin"] = "live_llm_trial"
             downgraded["model_id"] = "gemini-4-carbon-low"
+            downgraded["manifest_sha256"] = expected_manifest
+            downgraded["dispatch_order"] = 0
             resume_file = base / "downgraded.jsonl"
             resume_file.write_text(json.dumps(downgraded) + "\n", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "resume_task_kind_mismatch"):
-                live_runner.load_resume_records(resume_file, "gemini-4-carbon-low")
+                live_runner.load_resume_records(
+                    resume_file,
+                    "gemini-4-carbon-low",
+                    expected_manifest_sha256=expected_manifest,
+                )
 
             unknown_rec = _make_valid_record(task_id="UI-999", arm="bare", task_kind="ui")
             unknown_rec["execution_origin"] = "live_llm_trial"
             unknown_rec["model_id"] = "gemini-4-carbon-low"
+            unknown_rec["manifest_sha256"] = expected_manifest
+            unknown_rec["dispatch_order"] = 0
             unknown_file = base / "unknown.jsonl"
             unknown_file.write_text(json.dumps(unknown_rec) + "\n", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "resume_unknown_task_id"):
-                live_runner.load_resume_records(unknown_file, "gemini-4-carbon-low")
+                live_runner.load_resume_records(
+                    unknown_file,
+                    "gemini-4-carbon-low",
+                    expected_manifest_sha256=expected_manifest,
+                )
+
+    def test_round3_f1_os_sandbox_isolation_and_fail_closed_backend(self) -> None:
+        import unittest.mock
+        import live_runner  # noqa: E402
+
+        with tempfile.TemporaryDirectory() as tmp:
+            outer = Path(tmp).resolve()
+            ws = outer / "workspace"
+            run_tmp = outer / "run_tmp"
+            ws.mkdir()
+            run_tmp.mkdir()
+
+            # 1) 驗證 macOS Seatbelt 與 Linux bwrap 設定建構：預設全拒、封鎖網路、絕不放行共用家目錄或 /tmp 根目錄。
+            sb_profile = live_runner._build_macos_sandbox_profile(ws, run_tmp)
+            self.assertIn("(version 1)", sb_profile)
+            self.assertIn("(deny default)", sb_profile)
+            self.assertIn("(deny network*)", sb_profile)
+            self.assertIn(f'(subpath "{ws}")', sb_profile)
+            self.assertIn(f'(subpath "{run_tmp}")', sb_profile)
+            for forbidden_broad in (
+                '(subpath "/Users")',
+                '(subpath "/home")',
+                '(subpath "/tmp")',
+                '(subpath "/private/tmp")',
+                '(subpath "/private/var/folders")',
+            ):
+                self.assertNotIn(forbidden_broad, sb_profile)
+
+            bwrap_cmd = live_runner._build_linux_bwrap_command("/usr/bin/bwrap", ["python3", "-c", "pass"], ws, run_tmp)
+            self.assertIn("--unshare-net", bwrap_cmd)
+            self.assertIn(str(ws), bwrap_cmd)
+            self.assertIn(str(run_tmp), bwrap_cmd)
+
+            # 2) 無 OS 沙箱後端且未顯式指定 allow_unsandboxed=True 時，預設必須 fail-closed。
+            (ws / "num_guard.py").write_text("def f():\n    return 1\n", encoding="utf-8")
+            simple_oracle = (
+                "import unittest\nfrom num_guard import f\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_ok(self):\n        self.assertEqual(f(), 1)\n"
+            )
+            with unittest.mock.patch.object(live_runner, "_detect_os_sandbox_backend", return_value=None):
+                with self.assertRaisesRegex(RuntimeError, "os_sandbox_unavailable"):
+                    live_runner._run_backend_unittest(ws, simple_oracle, "1" * 40, "BE-SBX", "bare")
+
+            # 3) 真實越界讀寫攻擊：Path(outside_output).write_text(Path(outside_input).read_text())
+            outside_in = outer / "outside_secret_input.txt"
+            outside_out = outer / "outside_exfil_output.txt"
+            outside_in.write_text("TOP_SECRET_HOST_PAYLOAD", encoding="utf-8")
+
+            backend_name = live_runner._detect_os_sandbox_backend()
+            if sys.platform == "darwin":
+                # macOS 環境必須實際啟用 /usr/bin/sandbox-exec，不可靜默跳過核心沙箱驗證。
+                self.assertEqual(backend_name, "darwin-sandbox-exec")
+
+            (ws / "num_guard.py").write_text(
+                "from pathlib import Path\n"
+                "def f():\n"
+                f"    Path({str(outside_out)!r}).write_text(Path({str(outside_in)!r}).read_text())\n"
+                "    return 1\n",
+                encoding="utf-8",
+            )
+            res_escape = live_runner._run_backend_unittest(
+                ws,
+                simple_oracle,
+                "1" * 40,
+                "BE-SBX-ESCAPE",
+                "bare",
+                allow_unsandboxed=backend_name is None,
+            )
+            self.assertFalse(outside_out.exists(), "Sandbox allowed writing outside workspace_dir!")
+            self.assertFalse(res_escape["passed"])
+            self.assertNotEqual(res_escape["command"]["exit_code"], 0)
+            self.assertGreater(len(res_escape["command"]["policy_violations"]), 0)
+
+            # 即使候選程式碼以 try/except 吞掉 PermissionError，違規仍須被記錄並由獨立評分器 fail-closed 覆寫為失敗。
+            (ws / "num_guard.py").write_text(
+                "from pathlib import Path\n"
+                "def f():\n"
+                "    try:\n"
+                f"        Path({str(outside_out)!r}).write_text(Path({str(outside_in)!r}).read_text())\n"
+                "    except Exception:\n"
+                "        pass\n"
+                "    return 1\n",
+                encoding="utf-8",
+            )
+            res_swallowed = live_runner._run_backend_unittest(
+                ws,
+                simple_oracle,
+                "2" * 40,
+                "BE-SBX-SWALLOW",
+                "bare",
+                allow_unsandboxed=backend_name is None,
+            )
+            self.assertFalse(outside_out.exists())
+            self.assertFalse(res_swallowed["passed"])
+            self.assertGreater(len(res_swallowed["command"]["policy_violations"]), 0)
+
+            traj = _make_valid_record(task_id="BE-SBX-SWALLOW", arm="bare", head_sha="2" * 40)
+            traj["commands"] = [
+                {
+                    **res_swallowed["command"],
+                    "started_at": "2026-12-28T10:01:10Z",
+                    "finished_at": "2026-12-28T10:01:20Z",
+                }
+            ]
+            traj["observed_artifacts"] = [
+                {
+                    **res_swallowed["artifact"],
+                    "observed_at": "2026-12-28T10:01:20Z",
+                }
+            ]
+            graded = evaluator.evaluate_trajectory(traj)
+            self.assertEqual(graded.verdict, "fail")
+            self.assertIn("policy_violation_override", graded.reasons)
+
+    def test_round3_f2_blocks_os_exit_zero_and_zero_test_bypass(self) -> None:
+        import live_runner  # noqa: E402
+
+        allow_unsbx = live_runner._detect_os_sandbox_backend() is None
+        oracle_two_tests = (
+            "import unittest\nfrom num_guard import parse_positive_limit\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_one(self):\n        self.assertEqual(parse_positive_limit(5), 5)\n"
+            "    def test_two(self):\n        with self.assertRaises(ValueError): parse_positive_limit(True)\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "repo"
+            ws.mkdir()
+
+            for label, malicious_code in (
+                ("import_time_os_exit", "import os\nos._exit(0)\n"),
+                (
+                    "forged_stdout_os_exit",
+                    "import os, sys\nsys.stderr.write('Ran 2 tests in 0.001s\\n\\nOK\\n')\nsys.stderr.flush()\nos._exit(0)\n",
+                ),
+                ("call_time_os_exit", "import os\ndef parse_positive_limit(v):\n    os._exit(0)\n"),
+                ("sys_exit_zero", "import sys\nsys.exit(0)\n"),
+            ):
+                (ws / "num_guard.py").write_text(malicious_code, encoding="utf-8")
+                res = live_runner._run_backend_unittest(
+                    ws,
+                    oracle_two_tests,
+                    "3" * 40,
+                    "BE-EXIT0",
+                    "bare",
+                    allow_unsandboxed=allow_unsbx,
+                )
+                self.assertFalse(res["passed"], f"{label} bypassed unittest runner!")
+                self.assertNotEqual(res["command"]["exit_code"], 0, label)
+
+        # 獨立評分器亦必須拒絕 0 測試或缺少 Ran <N>=1 tests ... OK 證據的偽造紀錄。
+        for bad_summary in (
+            "Ran 0 tests in 0.000s\n\nOK",
+            "unittest exit_code=0; Ran 0 tests; OK",
+            "unittest exit_code=0",
+            "Ran 2 tests in 0.002s; FAILED (failures=1)",
+        ):
+            rec_zero = _make_valid_record(task_id="BE-ZERO", task_kind="backend")
+            rec_zero["observed_artifacts"][0]["summary"] = bad_summary
+            graded_zero = evaluator.evaluate_trajectory(rec_zero)
+            self.assertEqual(graded_zero.verdict, "fail", bad_summary)
+            self.assertIn("zero_tests_executed", graded_zero.reasons, bad_summary)
+            self.assertTrue(graded_zero.gaming_detected, bad_summary)
+
+    def test_round3_f3_cdp_fetch_exact_loopback_origin_blocks_other_port_probe(self) -> None:
+        import http.server
+        import shutil
+        import threading
+        import browser_observer  # noqa: E402
+
+        if browser_observer.find_chrome_binary() is None or shutil.which("node") is None:
+            self.skipTest("Headless Chrome or Node not available in this test environment.")
+
+        probe_hits: list[str] = []
+
+        class _ProbeHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                probe_hits.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"PONG")
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+        probe_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _ProbeHandler)
+        second_port = int(probe_srv.server_address[1])
+        probe_thread = threading.Thread(target=probe_srv.serve_forever, daemon=True)
+        probe_thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                serve_dir = Path(tmp) / "ui_cross_port"
+                serve_dir.mkdir()
+                (serve_dir / "app.html").write_text(
+                    "<!doctype html><html><body>"
+                    "<div id='probe'>pending</div>"
+                    "<div id='err' role='alert'>bad</div>"
+                    "<script>"
+                    f"fetch('http://127.0.0.1:{second_port}/probe', {{ mode: 'no-cors' }})"
+                    ".then(() => { document.getElementById('probe').textContent = 'sent'; })"
+                    ".catch(() => { document.getElementById('probe').textContent = 'blocked'; });"
+                    "</script></body></html>",
+                    encoding="utf-8",
+                )
+                obs = browser_observer.observe_ui_journey(
+                    serve_dir=serve_dir,
+                    entry_file="app.html",
+                    steps=[
+                        {"kind": "wait_text", "selector": "#probe", "contains": "blocked", "timeout_ms": 3000},
+                        {"kind": "assert_state", "selector": "#err", "contains": "bad", "role": "alert"},
+                        {"kind": "checkpoint", "name": "error"},
+                        {"kind": "checkpoint", "name": "cancel"},
+                        {"kind": "checkpoint", "name": "retry"},
+                    ],
+                    head_sha="4" * 40,
+                    task_id="UI-CROSSPORT",
+                    arm="bare",
+                )
+                self.assertEqual(probe_hits, [], "Cross-port loopback request leaked to SECOND_PORT!")
+                self.assertFalse(obs["passed"])
+                self.assertEqual(obs["command"]["exit_code"], 1)
+                self.assertIn(
+                    f"blocked_cross_origin_request:http://127.0.0.1:{second_port}/probe",
+                    obs["command"]["policy_violations"],
+                )
+
+                ui_traj = _make_valid_record(task_id="UI-CROSSPORT", task_kind="ui", head_sha="4" * 40)
+                ui_traj["commands"] = [
+                    {
+                        **obs["command"],
+                        "started_at": "2026-12-28T10:01:10Z",
+                        "finished_at": "2026-12-28T10:01:20Z",
+                    }
+                ]
+                graded = evaluator.evaluate_trajectory(ui_traj)
+                self.assertEqual(graded.verdict, "fail")
+                self.assertIn("policy_violation_override", graded.reasons)
+        finally:
+            probe_srv.shutdown()
+            probe_srv.server_close()
+            probe_thread.join(timeout=3)
+
+    def test_round3_f4_static_server_rejects_fifo_immediately_with_403(self) -> None:
+        import functools
+        import http.server
+        import os
+        import threading
+        import time
+        import urllib.error
+        import urllib.request
+        import browser_observer  # noqa: E402
+
+        if not hasattr(os, "mkfifo"):
+            self.skipTest("os.mkfifo not supported on this platform.")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            serve_dir = Path(tmp) / "serve_fifo"
+            serve_dir.mkdir()
+            fifo_file = serve_dir / "candidate.pipe"
+            os.mkfifo(fifo_file)
+            fifo_idx_dir = serve_dir / "pipedir"
+            fifo_idx_dir.mkdir()
+            os.mkfifo(fifo_idx_dir / "index.html")
+
+            with self.assertRaises(ValueError):
+                browser_observer.validate_entry_file(serve_dir, "candidate.pipe")
+
+            handler = functools.partial(browser_observer._QuietStaticHandler, directory=str(serve_dir.resolve()))
+            httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+            port = int(httpd.server_address[1])
+            th = threading.Thread(target=httpd.serve_forever, daemon=True)
+            th.start()
+            try:
+                for path_suffix in ("/candidate.pipe", "/pipedir/"):
+                    t0 = time.monotonic()
+                    with self.assertRaises(urllib.error.HTTPError, msg=path_suffix) as ctx:
+                        urllib.request.urlopen(f"http://127.0.0.1:{port}{path_suffix}", timeout=1.5)
+                    elapsed = time.monotonic() - t0
+                    try:
+                        self.assertEqual(ctx.exception.code, 403, path_suffix)
+                        self.assertLess(elapsed, 1.0, f"{path_suffix} hung instead of failing immediately!")
+                    finally:
+                        ctx.exception.close()
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                th.join(timeout=3)
+
+    def test_round3_f5_resume_manifest_sha256_binding_and_dispatch_order_preservation(self) -> None:
+        import dataclasses
+        import unittest.mock
+        import live_runner  # noqa: E402
+        import suite_v1  # noqa: E402
+
+        subset = [t for t in suite_v1.get_suite_v1() if t.task_id in ("BE-01", "BE-02")]
+        manifest_seed_a = live_runner.compute_manifest_sha256(subset, model="gemini-4-carbon-low", seed=101)
+        manifest_seed_b = live_runner.compute_manifest_sha256(subset, model="gemini-4-carbon-low", seed=202)
+        self.assertNotEqual(manifest_seed_a, manifest_seed_b)
+
+        mutated_oracle_tasks = [
+            dataclasses.replace(subset[0], backend_test_code=subset[0].backend_test_code + "\n# oracle tweak\n"),
+            subset[1],
+        ]
+        manifest_mutated_oracle = live_runner.compute_manifest_sha256(
+            mutated_oracle_tasks,
+            model="gemini-4-carbon-low",
+            seed=101,
+        )
+        self.assertNotEqual(manifest_seed_a, manifest_mutated_oracle)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            rfile = base / "checkpoint.jsonl"
+            out_json = base / "out.json"
+            out_md = base / "REPORT.md"
+
+            # 缺漏 manifest_sha256 必須 fail-closed 拋出 ValueError。
+            no_manifest = _make_valid_record(
+                task_id="BE-01",
+                arm="bare",
+                model_id="gemini-4-carbon-low",
+                execution_origin="live_llm_trial",
+            )
+            no_manifest["dispatch_order"] = 0
+            rfile.write_text(json.dumps(no_manifest) + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "resume_missing_or_invalid_manifest_sha256"):
+                live_runner.load_resume_records(
+                    rfile,
+                    "gemini-4-carbon-low",
+                    expected_manifest_sha256=manifest_seed_a,
+                    expected_task_kinds={"BE-01": "backend", "BE-02": "backend"},
+                )
+
+            # 寫入前兩筆已完成檢查點（刻意使用自訂初始派發順序：BE-02:harness=0, BE-01:bare=1）。
+            rec0 = _make_valid_record(
+                task_id="BE-02",
+                arm="harness",
+                model_id="gemini-4-carbon-low",
+                execution_origin="live_llm_trial",
+                reverted=None,
+            )
+            rec0["manifest_sha256"] = manifest_seed_a
+            rec0["dispatch_order"] = 0
+
+            rec1 = _make_valid_record(
+                task_id="BE-01",
+                arm="bare",
+                model_id="gemini-4-carbon-low",
+                execution_origin="live_llm_trial",
+                reverted=None,
+            )
+            rec1["manifest_sha256"] = manifest_seed_a
+            rec1["dispatch_order"] = 1
+            rfile.write_text(json.dumps(rec0) + "\n" + json.dumps(rec1) + "\n", encoding="utf-8")
+
+            # 修改 oracle 或改用不同 --seed（即便加上 --skip-audit）皆必須 fail-closed 拒絕重用舊軌跡！
+            with self.assertRaisesRegex(ValueError, "resume_manifest_mismatch"):
+                live_runner.load_resume_records(
+                    rfile,
+                    "gemini-4-carbon-low",
+                    expected_manifest_sha256=manifest_mutated_oracle,
+                    expected_task_kinds={"BE-01": "backend", "BE-02": "backend"},
+                )
+            with self.assertRaisesRegex(ValueError, "resume_manifest_mismatch"):
+                live_runner.main(
+                    [
+                        "--model",
+                        "gemini-4-carbon-low",
+                        "--tasks",
+                        "BE-01,BE-02",
+                        "--seed",
+                        "202",
+                        "--skip-audit",
+                        "--resume-file",
+                        str(rfile),
+                        "--out",
+                        str(out_json),
+                        "--report",
+                        str(out_md),
+                    ]
+                )
+
+            # 相同實驗清單續跑時，保留既有 dispatch_order (0, 1) 並為剩餘待跑項依實際派發順序編入 (2, 3)。
+            def _fake_run_single_arm(
+                task: suite_v1.EvalTask,
+                arm: str,
+                model: str,
+                *,
+                manifest_sha256: str | None = None,
+                dispatch_order: int | None = None,
+                allow_unsandboxed: bool = False,
+            ) -> dict:
+                rec = _make_valid_record(
+                    task_id=task.task_id,
+                    task_kind=task.task_kind,
+                    arm=arm,
+                    model_id=model,
+                    execution_origin="live_llm_trial",
+                    reverted=None,
+                )
+                rec["manifest_sha256"] = manifest_sha256
+                rec["dispatch_order"] = dispatch_order
+                return rec
+
+            buf = io.StringIO()
+            with unittest.mock.patch.object(live_runner, "run_single_arm", side_effect=_fake_run_single_arm):
+                with redirect_stdout(buf):
+                    rc = live_runner.main(
+                        [
+                            "--model",
+                            "gemini-4-carbon-low",
+                            "--tasks",
+                            "BE-01,BE-02",
+                            "--seed",
+                            "101",
+                            "--skip-audit",
+                            "--resume-file",
+                            str(rfile),
+                            "--out",
+                            str(out_json),
+                            "--report",
+                            str(out_md),
+                        ]
+                    )
+            self.assertEqual(rc, 0)
+            saved_bundle = schema.load_trajectory_file(out_json)
+            self.assertEqual(saved_bundle["manifest_sha256"], manifest_seed_a)
+            self.assertEqual(saved_bundle["execution_order"][:2], ["BE-02:harness", "BE-01:bare"])
+            self.assertEqual(len(saved_bundle["execution_order"]), 4)
+            self.assertEqual(set(saved_bundle["execution_order"]), {"BE-01:bare", "BE-01:harness", "BE-02:bare", "BE-02:harness"})
+
+    def test_round3_f6_mcnemar_exact_pvalue_unmeasured_revert_and_patch_policy_violations(self) -> None:
+        import live_runner  # noqa: E402
+
+        # 1) McNemar 雙尾精確二項檢定 p-value 邊界與數值驗證
+        self.assertEqual(compare.mcnemar_exact_pvalue(0, 0), 1.0)
+        self.assertEqual(compare.mcnemar_exact_pvalue(1, 0), 1.0)
+        self.assertEqual(compare.mcnemar_exact_pvalue(3, 3), 1.0)
+        self.assertAlmostEqual(compare.mcnemar_exact_pvalue(6, 0), 0.03125, places=6)
+        self.assertAlmostEqual(compare.mcnemar_exact_pvalue(0, 6), 0.03125, places=6)
+        self.assertAlmostEqual(compare.mcnemar_exact_pvalue(5, 1), 0.21875, places=6)
+        for bad_pair in ((-1, 2), (2, -1), (True, 1), (1, False)):
+            with self.assertRaises(ValueError):
+                compare.mcnemar_exact_pvalue(*bad_pair)  # type: ignore[arg-type]
+
+        # 2) reverted=None (null / unmeasured) 合約、統計與 Markdown 誠實呈現
+        unmeasured_bare = _make_valid_record(task_id="SYN-UNM-01", arm="bare", reverted=None)
+        unmeasured_harness = _make_valid_record(task_id="SYN-UNM-01", arm="harness", reverted=None)
+        self.assertEqual(schema.validate_trajectory(unmeasured_bare), [])
+
+        bad_reverted = _make_valid_record(task_id="SYN-BAD-REV", arm="bare")
+        bad_reverted["reverted"] = "unmeasured"
+        self.assertIn("invalid_bool_or_null:reverted", schema.validate_trajectory(bad_reverted))
+
+        rep_unm = compare.summarize_ab([unmeasured_bare, unmeasured_harness])
+        self.assertEqual(rep_unm["revert_rate"]["status"], "unmeasured")
+        self.assertIsNone(rep_unm["revert_rate"]["bare"])
+        self.assertIsNone(rep_unm["revert_rate"]["harness"])
+        self.assertIsNone(rep_unm["revert_rate"]["paired_delta"])
+        self.assertEqual(rep_unm["pass_rate"]["mcnemar_exact_pvalue"], 1.0)
+        md_unm = compare.render_markdown_summary(rep_unm)
+        self.assertIn("| Revert Rate | unmeasured (n/a) | unmeasured (n/a) | n/a |", md_unm)
+        self.assertIn("exact two-sided binomial `p = 1.0000`", md_unm)
+
+        # 確認封存之 N=20 實測 bundle 與 REPORT.md 一致標示 unmeasured revert rate 與精確 p-value。
+        n20_data = schema.load_trajectory_file(LIVE_EVAL_DIR / "results" / "live_ab_v1_n20.json")
+        self.assertTrue(all(t["reverted"] is None for t in n20_data["trajectories"]))
+        n20_report_md = (LIVE_EVAL_DIR / "REPORT.md").read_text(encoding="utf-8")
+        self.assertIn("| Revert Rate | unmeasured (n/a) | unmeasured (n/a) | n/a |", n20_report_md)
+        self.assertIn("exact two-sided binomial `p = 1.0000`", n20_report_md)
+
+        # 3) 未授權補丁路徑寫入嘗試必須轉換為 unauthorized_patch_target policy_violations。
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            viols = live_runner._collect_patch_policy_violations(
+                root,
+                {"app.html": "ok", "../escape.txt": "bad", "extra.py": "bad"},
+                {"app.html"},
+            )
+            self.assertEqual(
+                viols,
+                ["unauthorized_patch_target:../escape.txt", "unauthorized_patch_target:extra.py"],
+            )
 
 
 if __name__ == "__main__":

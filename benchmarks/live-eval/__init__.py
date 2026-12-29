@@ -4,6 +4,7 @@ from __future__ import annotations
 try:
     from .compare import (
         DEFAULT_MIN_SAMPLE_SIZE,
+        mcnemar_exact_pvalue,
         paired_bootstrap_ci,
         percentile,
         render_markdown_summary,
@@ -23,6 +24,7 @@ try:
 except ImportError:
     from compare import (  # type: ignore[no-redef]
         DEFAULT_MIN_SAMPLE_SIZE,
+        mcnemar_exact_pvalue,
         paired_bootstrap_ci,
         percentile,
         render_markdown_summary,
@@ -49,6 +51,7 @@ __all__ = [
     "evaluate_trajectory",
     "load_trajectory_file",
     "loads_strict_json",
+    "mcnemar_exact_pvalue",
     "paired_bootstrap_ci",
     "parse_utc_timestamp",
     "percentile",

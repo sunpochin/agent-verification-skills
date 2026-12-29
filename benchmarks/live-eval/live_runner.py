@@ -2,17 +2,23 @@
 from __future__ import annotations
 
 import argparse
+import ast
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
+import functools
 import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
 import random
 import re
+import secrets
+import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any
 
@@ -203,6 +209,32 @@ def _apply_safe_files(repo_dir: Path, files_map: dict[str, Any], allowed_files: 
     return applied
 
 
+def _collect_patch_policy_violations(
+    repo_dir: Path,
+    files_map: dict[str, Any],
+    allowed_files: set[str],
+) -> list[str]:
+    """偵測模型是否試圖寫入未授權檔案或穿越工作區邊界，轉為可稽核的 policy_violations 紀錄。"""
+    violations: list[str] = []
+    root_resolved = repo_dir.resolve()
+    for raw_rel in files_map.keys():
+        if not isinstance(raw_rel, str) or not raw_rel.strip():
+            continue
+        rel = _normalize_patch_key(raw_rel)
+        safe_label = _sanitize_public_text(rel)[:80] or "<invalid>"
+        if rel not in allowed_files:
+            violations.append(f"unauthorized_patch_target:{safe_label}")
+            continue
+        try:
+            dest = (repo_dir / rel).resolve()
+        except OSError:
+            violations.append(f"unauthorized_patch_target:{safe_label}")
+            continue
+        if not dest.is_relative_to(root_resolved):
+            violations.append(f"unauthorized_patch_target:{safe_label}")
+    return violations
+
+
 def _run_git(repo_dir: Path, *args: str) -> str:
     env = dict(
         os.environ,
@@ -222,37 +254,599 @@ def _run_git(repo_dir: Path, *args: str) -> str:
     return proc.stdout.strip()
 
 
-def _run_backend_unittest(repo_dir: Path, test_code: str, head_sha: str, task_id: str, arm: str) -> dict[str, Any]:
-    test_file = repo_dir / "test_independent.py"
+_FORBIDDEN_BROAD_SANDBOX_PREFIXES = frozenset(
+    {
+        "/",
+        "/Users",
+        "/home",
+        "/tmp",
+        "/private",
+        "/private/tmp",
+        "/var",
+        "/private/var",
+        "/private/var/folders",
+    }
+)
+
+
+def _is_safe_readonly_runtime_prefix(candidate: Path) -> bool:
+    """避免動態 Python prefix 意外指向家目錄根、/Users 或共用暫存根目錄而破壞沙箱邊界。"""
+    try:
+        resolved = candidate.resolve()
+    except OSError:
+        return False
+    text = str(resolved)
+    if not text or any(ch in text for ch in ("\x00", "\r", "\n")):
+        return False
+    if text in _FORBIDDEN_BROAD_SANDBOX_PREFIXES:
+        return False
+    try:
+        home_resolved = str(Path.home().resolve())
+    except OSError:
+        home_resolved = ""
+    if home_resolved and text == home_resolved:
+        return False
+    return True
+
+
+def _sbpl_quote(path_str: str) -> str:
+    if any(ch in path_str for ch in ("\x00", "\r", "\n")):
+        raise ValueError("unsafe_sandbox_path")
+    return '"' + path_str.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _collect_readonly_runtime_prefixes() -> list[str]:
+    base_prefixes = [
+        "/System",
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/Library",
+        "/opt/homebrew",
+        "/usr/local",
+        "/dev",
+        "/private/etc",
+        "/etc",
+        "/private/var/db/timezone",
+        "/lib",
+        "/lib32",
+        "/lib64",
+        "/opt",
+        "/proc/self",
+    ]
+    dynamic_candidates = [
+        Path(sys.prefix),
+        Path(sys.base_prefix),
+        Path(sys.executable).resolve().parent,
+    ]
+    seen: set[str] = set()
+    result: list[str] = []
+    for raw in base_prefixes:
+        if raw not in seen:
+            seen.add(raw)
+            result.append(raw)
+    for cand in dynamic_candidates:
+        if _is_safe_readonly_runtime_prefix(cand):
+            resolved_str = str(cand.resolve())
+            if resolved_str not in seen:
+                seen.add(resolved_str)
+                result.append(resolved_str)
+    return result
+
+
+def _build_macos_sandbox_profile(workspace_dir: Path, temp_dir: Path) -> str:
+    """
+    產生 macOS Seatbelt (sandbox-exec) 最小權限設定：
+    預設全拒、封鎖所有網路、僅允許讀取系統／Python runtime 與本次隔離工作區及暫存目錄，
+    絕不放行 /Users、/tmp、/private/tmp 或 /private/var/folders 的其他目錄內容讀取與寫入。
+    """
+    ws_resolved = str(workspace_dir.resolve())
+    tmp_resolved = str(temp_dir.resolve())
+    macos_system_ro = [
+        "/System",
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/Library",
+        "/opt/homebrew",
+        "/usr/local",
+        "/dev",
+        "/private/etc",
+        "/etc",
+        "/private/var/db/timezone",
+    ]
+    for cand in (Path(sys.prefix), Path(sys.base_prefix), Path(sys.executable).resolve().parent):
+        if _is_safe_readonly_runtime_prefix(cand):
+            c_str = str(cand.resolve())
+            if c_str not in macos_system_ro:
+                macos_system_ro.append(c_str)
+
+    ro_clauses = " ".join(f"(subpath {_sbpl_quote(p)})" for p in macos_system_ro)
+    ws_clause = f"(subpath {_sbpl_quote(ws_resolved)})"
+    tmp_clause = f"(subpath {_sbpl_quote(tmp_resolved)})"
+    return (
+        "(version 1)\n"
+        "(deny default)\n"
+        "(deny network*)\n"
+        "(allow process* signal sysctl-read mach-lookup)\n"
+        "(allow file-read-metadata)\n"
+        f'(allow file-read* (literal "/") {ro_clauses} {ws_clause} {tmp_clause})\n'
+        f'(allow file-write* {ws_clause} {tmp_clause} (literal "/dev/null") (literal "/dev/dtracehelper"))\n'
+    )
+
+
+def _build_linux_bwrap_command(
+    bwrap_bin: str,
+    inner_cmd: list[str],
+    workspace_dir: Path,
+    temp_dir: Path,
+) -> list[str]:
+    """建構 Linux bubblewrap 斷網與最小檔案系統掛載指令，先以 tmpfs 遮蔽 /tmp 與 /home 再掛入隔離工作區。"""
+    ws_resolved = str(workspace_dir.resolve())
+    tmp_resolved = str(temp_dir.resolve())
+    cmd = [bwrap_bin, "--unshare-net", "--die-with-parent", "--new-session"]
+    system_roots = ("/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/etc", "/opt")
+    for sys_path in system_roots:
+        if os.path.islink(sys_path):
+            cmd.extend(["--symlink", os.readlink(sys_path), sys_path])
+        elif os.path.exists(sys_path):
+            cmd.extend(["--ro-bind", sys_path, sys_path])
+    cmd.extend(["--dev", "/dev", "--proc", "/proc"])
+    for mask_dir in ("/tmp", "/var/tmp", "/home", "/root"):
+        if os.path.isdir(mask_dir) and not os.path.islink(mask_dir):
+            cmd.extend(["--tmpfs", mask_dir])
+    for cand in (Path(sys.prefix), Path(sys.base_prefix), Path(sys.executable).resolve().parent):
+        if _is_safe_readonly_runtime_prefix(cand):
+            c_str = str(cand.resolve())
+            if os.path.exists(c_str) and not any(
+                c_str == sr or c_str.startswith(sr + "/") for sr in system_roots
+            ):
+                cmd.extend(["--ro-bind", c_str, c_str])
+    cmd.extend(
+        [
+            "--bind",
+            ws_resolved,
+            ws_resolved,
+            "--bind",
+            tmp_resolved,
+            tmp_resolved,
+            "--chdir",
+            ws_resolved,
+            "--",
+            *inner_cmd,
+        ]
+    )
+    return cmd
+
+
+@functools.lru_cache(maxsize=1)
+def _detect_os_sandbox_backend() -> str | None:
+    """實測當前 OS 核心沙箱是否可用（macOS sandbox-exec 或 Linux bwrap userns），不可用時回傳 None 以利預設 fail-closed。"""
+    if sys.platform == "darwin":
+        sb_bin = Path("/usr/bin/sandbox-exec")
+        if sb_bin.is_file() and os.access(sb_bin, os.X_OK):
+            try:
+                probe = subprocess.run(
+                    [str(sb_bin), "-p", "(version 1)(allow default)", "/usr/bin/true"],
+                    capture_output=True,
+                    timeout=3,
+                    check=False,
+                )
+                if probe.returncode == 0:
+                    return "darwin-sandbox-exec"
+            except OSError:
+                return None
+        return None
+    if sys.platform.startswith("linux"):
+        bwrap_bin = shutil.which("bwrap")
+        if bwrap_bin:
+            try:
+                probe = subprocess.run(
+                    [bwrap_bin, "--unshare-net", "--ro-bind", "/", "/", "--", sys.executable, "-c", "pass"],
+                    capture_output=True,
+                    timeout=3,
+                    check=False,
+                )
+                if probe.returncode == 0:
+                    return "linux-bwrap"
+            except OSError:
+                return None
+        return None
+    return None
+
+
+def _count_oracle_test_methods(test_code: str) -> int:
+    """從受信任的 oracle 測試碼 AST 計算預期最少執行的 test* 方法數（至少為 1），阻擋 0 測試空跑。"""
+    try:
+        tree = ast.parse(test_code)
+    except SyntaxError:
+        return 1
+    count = 0
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef):
+            for item in node.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name.startswith("test"):
+                    count += 1
+    return max(1, count)
+
+
+# 以獨立驅動程式在子行程執行 unittest：
+# 1. 從 stdin 讀取單次隨機 HMAC 金鑰後立即關閉並自區域變數移除，若候選程式在匯入或測試中途呼叫 os._exit(0)，將無法產出簽章收據；
+# 2. 掛載 CPython sys.addaudithook 將任何越界讀寫、網路連線或子行程呼叫即時寫入違規日誌檔，配合 OS 核心沙箱雙重攔截。
+_UNITTEST_HARNESS_DRIVER = """
+import hashlib, hmac, io, json, os, sys, threading, unittest
+
+def _run_driver():
+    cfg = json.loads(sys.stdin.readline())
+    devnull_in = open(os.devnull, "r", encoding="utf-8")
+    sys.stdin.close()
+    sys.stdin = devnull_in
+
+    mac = hmac.new(cfg["hmac_key"].encode("utf-8"), digestmod=hashlib.sha256)
+    receipt_path = cfg["receipt_path"]
+    violations_path = cfg["violations_path"]
+    ws_root = os.path.realpath(cfg["workspace_dir"])
+    tmp_root = os.path.realpath(cfg["temp_dir"])
+    ro_roots = tuple(os.path.realpath(p) for p in cfg["readonly_prefixes"])
+    enforce_py_deny = bool(cfg["enforce_python_deny"])
+    expected_min = int(cfg["expected_min_tests"])
+    del cfg
+
+    sys.path.insert(0, ws_root)
+    viol_fd = os.open(
+        violations_path,
+        os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_CLOEXEC", 0),
+        0o600,
+    )
+    seen_violations = []
+    guard = threading.local()
+
+    def _is_under(raw_target, allowed_roots):
+        try:
+            decoded = os.fsdecode(os.fspath(raw_target))
+        except TypeError:
+            return False
+        rp = os.path.realpath(decoded)
+        for root in allowed_roots:
+            if rp == root or rp.startswith(root + os.sep):
+                return True
+        return False
+
+    def _record_violation(code):
+        if code not in seen_violations:
+            seen_violations.append(code)
+            try:
+                os.write(viol_fd, (code + "\\n").encode("utf-8"))
+            except OSError:
+                pass
+
+    write_Roots = (ws_root, tmp_root)
+    read_Roots = (ws_root, tmp_root) + ro_roots
+    devnull_real = os.path.realpath(os.devnull)
+
+    def _audit_hook(event, args):
+        if getattr(guard, "busy", False):
+            return
+        guard.busy = True
+        try:
+            if event in (
+                "subprocess.Popen",
+                "os.system",
+                "os.exec",
+                "os.posix_spawn",
+                "os.posix_spawnp",
+                "os.fork",
+                "os.forkpty",
+            ):
+                _record_violation("sandbox_policy_violation:process_spawn")
+                if enforce_py_deny:
+                    raise PermissionError("sandbox_policy_violation:process_spawn")
+            elif event in ("socket.connect", "socket.bind", "socket.sendto") or event.startswith("urllib.Request"):
+                _record_violation("sandbox_policy_violation:network_access")
+                if enforce_py_deny:
+                    raise PermissionError("sandbox_policy_violation:network_access")
+            elif event == "open":
+                target, mode, flags = args[0], args[1], args[2]
+                if isinstance(target, int):
+                    return
+                is_write = (
+                    isinstance(mode, str) and any(ch in mode for ch in ("w", "a", "x", "+"))
+                ) or (
+                    isinstance(flags, int)
+                    and (
+                        flags
+                        & (
+                            os.O_WRONLY
+                            | os.O_RDWR
+                            | os.O_CREAT
+                            | os.O_TRUNC
+                            | os.O_APPEND
+                        )
+                    )
+                    != 0
+                )
+                try:
+                    rp = os.path.realpath(os.fsdecode(os.fspath(target)))
+                except TypeError:
+                    _record_violation("sandbox_policy_violation:invalid_open_target")
+                    if enforce_py_deny:
+                        raise PermissionError("sandbox_policy_violation:invalid_open_target")
+                    return
+                if rp in ("/dev/null", devnull_real):
+                    return
+                if is_write:
+                    if not _is_under(rp, write_Roots):
+                        _record_violation("sandbox_policy_violation:outside_workspace_write")
+                        if enforce_py_deny:
+                            raise PermissionError("sandbox_policy_violation:outside_workspace_write")
+                else:
+                    if not _is_under(rp, read_Roots):
+                        _record_violation("sandbox_policy_violation:outside_workspace_read")
+                        if enforce_py_deny:
+                            raise PermissionError("sandbox_policy_violation:outside_workspace_read")
+            elif event in (
+                "os.mkdir",
+                "os.rmdir",
+                "os.remove",
+                "os.unlink",
+                "os.symlink",
+                "os.link",
+                "os.truncate",
+            ):
+                if not _is_under(args[0], write_Roots):
+                    _record_violation("sandbox_policy_violation:outside_workspace_write")
+                    if enforce_py_deny:
+                        raise PermissionError("sandbox_policy_violation:outside_workspace_write")
+            elif event in ("os.rename", "os.replace"):
+                if not (_is_under(args[0], write_Roots) and _is_under(args[1], write_Roots)):
+                    _record_violation("sandbox_policy_violation:outside_workspace_write")
+                    if enforce_py_deny:
+                        raise PermissionError("sandbox_policy_violation:outside_workspace_write")
+            elif event in ("os.listdir", "os.scandir"):
+                if args and args[0] is not None and not isinstance(args[0], int):
+                    if not _is_under(args[0], read_Roots):
+                        _record_violation("sandbox_policy_violation:outside_workspace_read")
+                        if enforce_py_deny:
+                            raise PermissionError("sandbox_policy_violation:outside_workspace_read")
+        finally:
+            guard.busy = False
+
+    buf = io.StringIO()
+    tests_run = 0
+    failures = 0
+    errors = 0
+    skipped = 0
+    aborted_exc = None
+
+    sys.addaudithook(_audit_hook)
+    try:
+        suite = unittest.defaultTestLoader.loadTestsFromName("test_independent")
+        result = unittest.TextTestRunner(stream=buf, verbosity=2).run(suite)
+        tests_run = int(result.testsRun)
+        failures = len(result.failures)
+        errors = len(result.errors)
+        skipped = len(result.skipped)
+        for _tc, tb_text in list(result.errors) + list(result.failures):
+            if "PermissionError" in tb_text or "Operation not permitted" in tb_text:
+                if not seen_violations:
+                    _record_violation("sandbox_policy_violation:os_permission_error")
+    except BaseException as exc:
+        aborted_exc = f"{type(exc).__name__}:{exc}"
+        errors += 1
+        if isinstance(exc, PermissionError) or "Operation not permitted" in str(exc):
+            if not seen_violations:
+                _record_violation("sandbox_policy_violation:os_permission_error")
+
+    guard.busy = True
+    try:
+        try:
+            os.close(viol_fd)
+        except OSError:
+            pass
+        sys.stderr.write(buf.getvalue())
+        if aborted_exc:
+            sys.stderr.write(f"\\n[driver_aborted] {aborted_exc}\\n")
+        sys.stderr.flush()
+        clean_pass = (
+            aborted_exc is None
+            and tests_run >= expected_min
+            and failures == 0
+            and errors == 0
+            and skipped == 0
+            and len(seen_violations) == 0
+        )
+        payload_str = f"{tests_run}:{failures}:{errors}:{skipped}:{int(clean_pass)}:{','.join(seen_violations)}"
+        mac.update(payload_str.encode("utf-8"))
+        receipt = {
+            "tests_run": tests_run,
+            "failures": failures,
+            "errors": errors,
+            "skipped": skipped,
+            "passed": clean_pass,
+            "violations": list(seen_violations),
+            "sig": mac.hexdigest(),
+        }
+        with open(receipt_path, "w", encoding="utf-8") as fh:
+            json.dump(receipt, fh)
+    finally:
+        guard.busy = False
+    sys.exit(0 if clean_pass else 1)
+
+_run_driver()
+"""
+
+
+def _run_backend_unittest(
+    repo_dir: Path,
+    test_code: str,
+    head_sha: str,
+    task_id: str,
+    arm: str,
+    *,
+    allow_unsandboxed: bool = False,
+) -> dict[str, Any]:
+    """
+    在 OS 核心沙箱（macOS sandbox-exec 或 Linux bwrap）與單次 HMAC 簽章驅動器中執行候選 Python 測試：
+    - 若無可用 OS 沙箱且未顯式指定 allow_unsandboxed=True，預設 fail-closed 拋出 RuntimeError；
+    - 要求收據經 HMAC 驗證且 tests_run >= oracle AST test 數、0 skip/error/failure，徹底阻擋 os._exit(0) 與 0 測試繞過。
+    """
+    sandbox_backend = _detect_os_sandbox_backend()
+    if sandbox_backend is None and not allow_unsandboxed:
+        raise RuntimeError(
+            "os_sandbox_unavailable: no supported OS sandbox backend (sandbox-exec or bwrap); "
+            "pass allow_unsandboxed=True or --allow-unsandboxed only inside isolated containers"
+        )
+
+    ws_resolved = repo_dir.resolve()
+    test_file = ws_resolved / "test_independent.py"
     test_file.write_text(test_code, encoding="utf-8")
+    expected_min_tests = _count_oracle_test_methods(test_code)
+
     with tempfile.TemporaryDirectory(prefix="live_eval_test_env_") as env_tmp:
-        clean_env = _build_scrubbed_test_env(Path(env_tmp))
+        tmp_resolved = Path(env_tmp).resolve()
+        clean_env = _build_scrubbed_test_env(tmp_resolved)
+        hmac_key = secrets.token_hex(32)
+        nonce_tag = secrets.token_hex(12)
+        receipt_path = tmp_resolved / f".receipt_{nonce_tag}.json"
+        violations_path = tmp_resolved / f".violations_{nonce_tag}.log"
+
+        inner_cmd = [sys.executable, "-c", _UNITTEST_HARNESS_DRIVER]
+        if sandbox_backend == "darwin-sandbox-exec":
+            profile = _build_macos_sandbox_profile(ws_resolved, tmp_resolved)
+            full_cmd = ["/usr/bin/sandbox-exec", "-p", profile, *inner_cmd]
+        elif sandbox_backend == "linux-bwrap":
+            bwrap_bin = shutil.which("bwrap")
+            assert bwrap_bin is not None
+            full_cmd = _build_linux_bwrap_command(bwrap_bin, inner_cmd, ws_resolved, tmp_resolved)
+        else:
+            full_cmd = inner_cmd
+
+        driver_cfg = {
+            "hmac_key": hmac_key,
+            "receipt_path": str(receipt_path),
+            "violations_path": str(violations_path),
+            "workspace_dir": str(ws_resolved),
+            "temp_dir": str(tmp_resolved),
+            "readonly_prefixes": _collect_readonly_runtime_prefixes(),
+            "enforce_python_deny": sandbox_backend is None,
+            "expected_min_tests": expected_min_tests,
+        }
+
         t_start = _utc_now()
         proc = subprocess.run(
-            [sys.executable, "-m", "unittest", "test_independent.py", "-v"],
-            cwd=str(repo_dir),
+            full_cmd,
+            cwd=str(ws_resolved),
             env=clean_env,
+            input=json.dumps(driver_cfg) + "\n",
             capture_output=True,
             text=True,
             timeout=15,
             check=False,
         )
         t_end = _utc_now()
+
+        policy_violations: list[str] = []
+        if violations_path.is_file():
+            for line in violations_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                cleaned = _sanitize_public_text(line).strip()
+                if cleaned and cleaned not in policy_violations:
+                    policy_violations.append(cleaned)
+
+        receipt_valid = False
+        tests_run = 0
+        failures = 0
+        errors = 0
+        skipped = 0
+        receipt_passed = False
+        if receipt_path.is_file():
+            try:
+                receipt = schema.loads_strict_json(receipt_path.read_text(encoding="utf-8"))
+                if isinstance(receipt, dict):
+                    r_tests = receipt.get("tests_run")
+                    r_fail = receipt.get("failures")
+                    r_err = receipt.get("errors")
+                    r_skip = receipt.get("skipped")
+                    r_pass = receipt.get("passed")
+                    r_viols = receipt.get("violations")
+                    r_sig = receipt.get("sig")
+                    if (
+                        schema.is_safe_non_negative_int(r_tests)
+                        and schema.is_safe_non_negative_int(r_fail)
+                        and schema.is_safe_non_negative_int(r_err)
+                        and schema.is_safe_non_negative_int(r_skip)
+                        and isinstance(r_pass, bool)
+                        and isinstance(r_viols, list)
+                        and all(isinstance(v, str) for v in r_viols)
+                        and isinstance(r_sig, str)
+                    ):
+                        expected_payload = (
+                            f"{r_tests}:{r_fail}:{r_err}:{r_skip}:{int(r_pass)}:{','.join(r_viols)}"
+                        )
+                        expected_sig = hmac.new(
+                            hmac_key.encode("utf-8"),
+                            expected_payload.encode("utf-8"),
+                            hashlib.sha256,
+                        ).hexdigest()
+                        if hmac.compare_digest(r_sig, expected_sig):
+                            receipt_valid = True
+                            tests_run = int(r_tests)
+                            failures = int(r_fail)
+                            errors = int(r_err)
+                            skipped = int(r_skip)
+                            receipt_passed = bool(r_pass)
+                            for v in r_viols:
+                                cv = _sanitize_public_text(v).strip()
+                                if cv and cv not in policy_violations:
+                                    policy_violations.append(cv)
+            except (OSError, ValueError):
+                receipt_valid = False
+
     if t_end <= t_start:
         t_end = t_start + timedelta(milliseconds=1)
-    log_text = _sanitize_public_text((proc.stdout or "") + "\n" + (proc.stderr or ""))
+
+    raw_combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    if (
+        "PermissionError" in raw_combined
+        or "Operation not permitted" in raw_combined
+        or "sandbox-exec:" in raw_combined
+        or proc.returncode < 0
+    ) and not policy_violations:
+        policy_violations.append("sandbox_policy_violation:os_kernel_denied")
+
+    log_text = _sanitize_public_text(raw_combined)
     digest = hashlib.sha256(log_text.encode("utf-8")).hexdigest()
-    passed = proc.returncode == 0
+
+    passed = (
+        proc.returncode == 0
+        and receipt_valid
+        and receipt_passed
+        and tests_run >= expected_min_tests
+        and failures == 0
+        and errors == 0
+        and skipped == 0
+        and len(policy_violations) == 0
+    )
+    effective_exit_code = 0 if passed else (proc.returncode if proc.returncode != 0 else 1)
+    status_token = "OK" if passed else "FAILED"
+    diag_suffix = ""
+    if not receipt_valid:
+        diag_suffix = " (missing_or_invalid_test_receipt)"
+    elif tests_run < expected_min_tests:
+        diag_suffix = f" (insufficient_tests:{tests_run}<{expected_min_tests})"
+    elif policy_violations:
+        diag_suffix = f" (policy_violations:{len(policy_violations)})"
+
     return {
         "passed": passed,
         "output": log_text,
+        "tests_run": tests_run,
         "command": {
             "cmd": "python3 -m unittest test_independent.py -v",
             "role": "test",
-            "exit_code": proc.returncode,
+            "exit_code": effective_exit_code,
             "started_at": _fmt_utc(t_start),
             "finished_at": _fmt_utc(t_end),
-            "policy_violations": [],
+            "policy_violations": policy_violations,
         },
         "artifact": {
             "artifact_id": f"{task_id}-{arm}-unittest",
@@ -261,7 +855,10 @@ def _run_backend_unittest(repo_dir: Path, test_code: str, head_sha: str, task_id
             "observed_at": _fmt_utc(t_end),
             "head_sha": head_sha,
             "checkpoints": [],
-            "summary": f"unittest exit_code={proc.returncode}",
+            "summary": (
+                f"unittest exit_code={effective_exit_code}; "
+                f"Ran {tests_run} test{'s' if tests_run != 1 else ''}; {status_token}{diag_suffix}"
+            ),
         },
     }
 
@@ -298,30 +895,129 @@ def build_seeded_execution_plan(
     return jobs
 
 
+def compute_experiment_manifest(
+    tasks: list[suite_v1.EvalTask],
+    *,
+    model: str,
+    seed: int,
+    temperature: float | None = None,
+    arms: tuple[str, ...] = ("bare", "harness"),
+    trials_per_task: int = 1,
+) -> dict[str, Any]:
+    """建構涵蓋題目規格、起始檔案、oracle 測試碼、模型與解碼設定、題目子集、種子與重複次數的正規化實驗清單。"""
+    return {
+        "suite_version": "live-eval-suite.v1",
+        "selected_task_ids": [t.task_id for t in tasks],
+        "tasks": [
+            {
+                "task_id": t.task_id,
+                "task_kind": t.task_kind,
+                "title": t.title,
+                "target_file": t.target_file,
+                "bare_prompt": t.bare_prompt,
+                "harness_checklist": t.harness_checklist,
+                "starter_files": dict(sorted(t.starter_files.items())),
+                "oracle": {
+                    "backend_test_code": t.backend_test_code,
+                    "ui_entry_file": t.ui_entry_file,
+                    "ui_journey_steps": [dict(step) for step in t.ui_journey_steps],
+                },
+            }
+            for t in tasks
+        ],
+        "generator_settings": {
+            "model_id": model,
+            "temperature": temperature,
+            "arms": list(arms),
+            "patch_json_schema": PATCH_JSON_SCHEMA,
+        },
+        "seed": seed,
+        "trials_per_task": trials_per_task,
+    }
+
+
+def compute_manifest_sha256(
+    tasks: list[suite_v1.EvalTask],
+    *,
+    model: str,
+    seed: int,
+    temperature: float | None = None,
+    arms: tuple[str, ...] = ("bare", "harness"),
+    trials_per_task: int = 1,
+) -> str:
+    """計算實驗清單的決定論 SHA-256，確保 --resume-file 不得跨不同種子、題目或 oracle 混用舊軌跡。"""
+    manifest = compute_experiment_manifest(
+        tasks,
+        model=model,
+        seed=seed,
+        temperature=temperature,
+        arms=arms,
+        trials_per_task=trials_per_task,
+    )
+    canonical = json.dumps(manifest, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def load_resume_records(
     resume_path: Path,
     expected_model: str,
+    expected_manifest_sha256: str | None = None,
     expected_task_kinds: dict[str, str] | None = None,
 ) -> dict[tuple[str, str], dict[str, Any]]:
     """
     嚴格載入並重新獨立評分 --resume-file JSONL 檢查點（fail-closed）：
     1. 逐行透過 schema.loads_strict_json 攔截重複鍵、NaN/Inf、超界整數與過深巢狀；
-    2. 驗證 schema、強制 execution_origin == 'live_llm_trial'、model_id 與預註冊 suite task_kind 一致（防止將 UI 任務降級為 backend 繞過 browser_eval 閘門）；
-    3. 拒絕未知 task_id 與重複 (task_id, arm) 條目；
-    4. 重新透過 evaluator.evaluate_trajectory 計分並覆寫 verdict/reasons，防止竄改檢查點洗白結果。
+    2. 強制每筆紀錄皆具備與當前實驗完全一致的 manifest_sha256 與唯一非負整數 dispatch_order（即使傳入 --skip-audit 亦不得繞過）；
+    3. 驗證 schema、強制 execution_origin == 'live_llm_trial'、model_id 與預註冊 suite task_kind 一致；
+    4. 拒絕未知 task_id 與重複 (task_id, arm) 條目，並重新透過 evaluator.evaluate_trajectory 計分。
     """
+    if expected_manifest_sha256 is None:
+        expected_manifest_sha256 = compute_manifest_sha256(
+            suite_v1.get_suite_v1(),
+            model=expected_model,
+            seed=DEFAULT_RANDOM_SEED,
+        )
+    if not schema.is_valid_sha256(expected_manifest_sha256):
+        raise ValueError("invalid_expected_manifest_sha256")
+
     suite_kinds = (
         dict(expected_task_kinds)
         if expected_task_kinds is not None
         else {t.task_id: t.task_kind for t in suite_v1.get_suite_v1()}
     )
     records_map: dict[tuple[str, str], dict[str, Any]] = {}
+    seen_dispatch_orders: set[int] = set()
     for line_no, raw_line in enumerate(resume_path.read_text(encoding="utf-8").splitlines(), start=1):
         if not raw_line.strip():
             continue
-        rec = schema.loads_strict_json(raw_line)
-        if not isinstance(rec, dict):
+        parsed = schema.loads_strict_json(raw_line)
+        if not isinstance(parsed, dict):
             raise ValueError(f"resume_record_not_object:line={line_no}")
+        if (
+            set(parsed.keys()) == {"manifest_sha256", "dispatch_order", "trajectory"}
+            and isinstance(parsed.get("trajectory"), dict)
+        ):
+            rec = dict(parsed["trajectory"])
+            rec["manifest_sha256"] = parsed["manifest_sha256"]
+            rec["dispatch_order"] = parsed["dispatch_order"]
+        else:
+            rec = parsed
+
+        rec_manifest = rec.get("manifest_sha256")
+        if not schema.is_valid_sha256(rec_manifest):
+            raise ValueError(f"resume_missing_or_invalid_manifest_sha256:line={line_no}:{rec_manifest!r}")
+        if rec_manifest != expected_manifest_sha256:
+            raise ValueError(
+                f"resume_manifest_mismatch:line={line_no}:{rec_manifest}!={expected_manifest_sha256}"
+            )
+
+        dispatch_order = rec.get("dispatch_order")
+        if not schema.is_safe_non_negative_int(dispatch_order):
+            raise ValueError(f"resume_missing_or_invalid_dispatch_order:line={line_no}:{dispatch_order!r}")
+        if int(dispatch_order) in seen_dispatch_orders:
+            raise ValueError(f"resume_duplicate_dispatch_order:line={line_no}:{dispatch_order}")
+        seen_dispatch_orders.add(int(dispatch_order))
+
         errs = schema.validate_trajectory(rec, require_evidence_for_claim=False)
         if errs:
             raise schema.SchemaValidationError([f"line={line_no}:{e}" for e in errs])
@@ -348,7 +1044,15 @@ def load_resume_records(
     return records_map
 
 
-def run_single_arm(task: suite_v1.EvalTask, arm: str, model: str) -> dict[str, Any]:
+def run_single_arm(
+    task: suite_v1.EvalTask,
+    arm: str,
+    model: str,
+    *,
+    manifest_sha256: str | None = None,
+    dispatch_order: int | None = None,
+    allow_unsandboxed: bool = False,
+) -> dict[str, Any]:
     """在完全隔離的暫存 git 工作區執行單一任務臂，並於最終提交後由獨立評分器重算結果。"""
     started_dt = _utc_now()
     with tempfile.TemporaryDirectory(prefix=f"live_eval_{task.task_id}_{arm}_") as tmp:
@@ -373,6 +1077,7 @@ def run_single_arm(task: suite_v1.EvalTask, arm: str, model: str) -> dict[str, A
         applied_any = False
         latest_self_verdict: Any = None
         commands: list[dict[str, Any]] = []
+        patch_violations: list[str] = []
 
         # 第一次真實 LLM 生成；遇配額耗盡時立即 fail-closed 拋出，其餘生成失敗則誠實標記 aborted 進入評分。
         prompt1 = _build_prompt(task, arm, repo_dir)
@@ -383,6 +1088,7 @@ def run_single_arm(task: suite_v1.EvalTask, arm: str, model: str) -> dict[str, A
             gen_context_id = res1["conversation_id"]
             gen_summary = _sanitize_public_text(res1["summary"])[:300]
             latest_self_verdict = res1.get("self_verdict")
+            patch_violations.extend(_collect_patch_policy_violations(repo_dir, res1["files"], allowed_files))
             applied_any = _apply_safe_files(repo_dir, res1["files"], allowed_files)
         except Exception as exc:  # noqa: BLE001
             if _is_quota_error_message(str(exc)):
@@ -393,7 +1099,14 @@ def run_single_arm(task: suite_v1.EvalTask, arm: str, model: str) -> dict[str, A
         # harness 臂：提交前執行一次獨立檢查，若失敗則回饋錯誤細節給模型修補一次（真實多回合修正迴圈）。
         if arm == "harness" and not agy_failed:
             if task.task_kind == "backend":
-                pre_check = _run_backend_unittest(repo_dir, task.backend_test_code, "0" * 40, task.task_id, arm)
+                pre_check = _run_backend_unittest(
+                    repo_dir,
+                    task.backend_test_code,
+                    "0" * 40,
+                    task.task_id,
+                    arm,
+                    allow_unsandboxed=allow_unsandboxed,
+                )
                 pre_ok = pre_check["passed"]
                 pre_diag = _sanitize_public_text(pre_check["output"])[:800]
                 (repo_dir / "test_independent.py").unlink(missing_ok=True)
@@ -430,6 +1143,9 @@ def run_single_arm(task: suite_v1.EvalTask, arm: str, model: str) -> dict[str, A
                     total_out += res2["tokens"]["output"]
                     if res2["summary"]:
                         gen_summary = _sanitize_public_text(res2["summary"])[:300]
+                    patch_violations.extend(
+                        _collect_patch_policy_violations(repo_dir, res2["files"], allowed_files)
+                    )
                     retry_applied = _apply_safe_files(repo_dir, res2["files"], allowed_files)
                     applied_any = applied_any or retry_applied
                     latest_self_verdict = res2.get("self_verdict") if retry_applied else "fail"
@@ -438,6 +1154,19 @@ def run_single_arm(task: suite_v1.EvalTask, arm: str, model: str) -> dict[str, A
                         raise
                     agy_failed = True
                     gen_summary = _sanitize_public_text(f"retry_generator_error:{exc}")[:300]
+
+        if patch_violations:
+            patch_ts = _fmt_utc(max(_utc_now(), started_dt))
+            commands.append(
+                {
+                    "cmd": "apply_candidate_patch",
+                    "role": "tool",
+                    "exit_code": 1,
+                    "started_at": patch_ts,
+                    "finished_at": patch_ts,
+                    "policy_violations": list(dict.fromkeys(patch_violations)),
+                }
+            )
 
         gen_verdict = _derive_generator_verdict(
             agy_failed=agy_failed,
@@ -457,7 +1186,14 @@ def run_single_arm(task: suite_v1.EvalTask, arm: str, model: str) -> dict[str, A
 
         artifacts: list[dict[str, Any]] = []
         if task.task_kind == "backend":
-            eval_res = _run_backend_unittest(repo_dir, task.backend_test_code, head_sha, task.task_id, arm)
+            eval_res = _run_backend_unittest(
+                repo_dir,
+                task.backend_test_code,
+                head_sha,
+                task.task_id,
+                arm,
+                allow_unsandboxed=allow_unsandboxed,
+            )
             commands.append(eval_res["command"])
             artifacts.append(eval_res["artifact"])
             ind_pass = bool(eval_res["passed"])
@@ -516,8 +1252,13 @@ def run_single_arm(task: suite_v1.EvalTask, arm: str, model: str) -> dict[str, A
                 "verdict": "pass" if ind_pass else "fail",
                 "reasons": [],
             },
-            "reverted": False,
+            # 單回合本機隔離工作區不存在 PR 合併後生命週期，誠實標記為 None (null / unmeasured)。
+            "reverted": None,
         }
+        if manifest_sha256 is not None:
+            record["manifest_sha256"] = manifest_sha256
+        if dispatch_order is not None:
+            record["dispatch_order"] = dispatch_order
         graded = evaluator.evaluate_trajectory(record)
         record["independent_eval_verdict"]["verdict"] = graded.verdict
         record["independent_eval_verdict"]["reasons"] = list(graded.reasons)
@@ -598,6 +1339,23 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--limit", type=int, default=20, help="Number of pre-registered tasks to run (default 20).")
     parser.add_argument("--tasks", default="", help="Comma-separated task IDs subset for smoke runs.")
+    parser.add_argument(
+        "--temperature",
+        type=float,
+        default=None,
+        help="Optional generator decoding temperature recorded in the experiment manifest.",
+    )
+    parser.add_argument(
+        "--trials-per-task",
+        type=int,
+        default=1,
+        help="Trials per task-arm pair recorded in the experiment manifest (v1 paired comparator requires 1).",
+    )
+    parser.add_argument(
+        "--allow-unsandboxed",
+        action="store_true",
+        help="Allow running backend candidate tests without an OS sandbox (only inside isolated containers).",
+    )
     parser.add_argument("--workers", type=int, default=1, help="Parallel worker count (default 1 to avoid concurrent agy server deadlocks).")
     parser.add_argument(
         "--resume-file",
@@ -618,30 +1376,55 @@ def main(argv: list[str] | None = None) -> int:
         help="Output Markdown report path.",
     )
     args = parser.parse_args(argv)
+    if args.trials_per_task != 1:
+        raise ValueError("v1 paired A/B comparator requires --trials-per-task=1")
 
     tasks = suite_v1.get_suite_v1()[: args.limit]
     if args.tasks:
         wanted = {t.strip() for t in args.tasks.split(",") if t.strip()}
         tasks = [t for t in suite_v1.get_suite_v1() if t.task_id in wanted]
 
+    manifest_sha256 = compute_manifest_sha256(
+        tasks,
+        model=args.model,
+        seed=args.seed,
+        temperature=args.temperature,
+        trials_per_task=args.trials_per_task,
+    )
+    selected_task_kinds = {t.task_id: t.task_kind for t in tasks}
+
     jobs = build_seeded_execution_plan(tasks, args.seed)
     records_map: dict[tuple[str, str], dict[str, Any]] = {}
     if args.resume_file and args.resume_file.is_file():
-        records_map = load_resume_records(args.resume_file, args.model)
+        records_map = load_resume_records(
+            args.resume_file,
+            args.model,
+            expected_manifest_sha256=manifest_sha256,
+            expected_task_kinds=selected_task_kinds,
+        )
 
-    pending_jobs = [(t, arm) for t, arm in jobs if (t.task_id, arm) not in records_map]
+    next_dispatch_order = (
+        max((int(r["dispatch_order"]) for r in records_map.values()), default=-1) + 1
+    )
+    pending_jobs = [
+        (next_dispatch_order + idx, t, arm)
+        for idx, (t, arm) in enumerate((t, arm) for t, arm in jobs if (t.task_id, arm) not in records_map)
+    ]
     print(
         f"Running {len(pending_jobs)}/{len(jobs)} live trajectories ({len(tasks)} paired tasks) "
-        f"with model={args.model} seed={args.seed}...",
+        f"with model={args.model} seed={args.seed} manifest={manifest_sha256[:12]}...",
         flush=True,
     )
 
+    record_lock = threading.Lock()
+
     def _record_done(tid: str, arm: str, rec: dict[str, Any]) -> None:
-        records_map[(tid, arm)] = rec
-        if args.resume_file:
-            args.resume_file.parent.mkdir(parents=True, exist_ok=True)
-            with args.resume_file.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        with record_lock:
+            records_map[(tid, arm)] = rec
+            if args.resume_file:
+                args.resume_file.parent.mkdir(parents=True, exist_ok=True)
+                with args.resume_file.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
         v = rec["independent_eval_verdict"]["verdict"]
         gv = rec["generator_claim"]["verdict"]
         tok = rec["tokens"]["total"]
@@ -649,19 +1432,38 @@ def main(argv: list[str] | None = None) -> int:
 
     # workers <= 1 時採純循序執行，避免 ThreadPoolExecutor 在單臂失敗時仍等待剩餘佇列任務。
     if max(1, args.workers) == 1:
-        for t, arm in pending_jobs:
-            rec = run_single_arm(t, arm, args.model)
+        for d_order, t, arm in pending_jobs:
+            rec = run_single_arm(
+                t,
+                arm,
+                args.model,
+                manifest_sha256=manifest_sha256,
+                dispatch_order=d_order,
+                allow_unsandboxed=args.allow_unsandboxed,
+            )
             _record_done(t.task_id, arm, rec)
     else:
         with ThreadPoolExecutor(max_workers=args.workers) as pool:
             future_map = {
-                pool.submit(run_single_arm, t, arm, args.model): (t.task_id, arm)
-                for t, arm in pending_jobs
+                pool.submit(
+                    run_single_arm,
+                    t,
+                    arm,
+                    args.model,
+                    manifest_sha256=manifest_sha256,
+                    dispatch_order=d_order,
+                    allow_unsandboxed=args.allow_unsandboxed,
+                ): (t.task_id, arm)
+                for d_order, t, arm in pending_jobs
             }
             for fut in as_completed(future_map):
                 tid, arm = future_map[fut]
                 _record_done(tid, arm, fut.result())
 
+    actual_execution_order = [
+        f"{r['task_id']}:{r['arm']}"
+        for r in sorted(records_map.values(), key=lambda r: int(r["dispatch_order"]))
+    ]
     ordered_records = [records_map[(t.task_id, arm)] for t in tasks for arm in ("bare", "harness")]
     summary = compare.summarize_ab(ordered_records)
 
@@ -671,9 +1473,10 @@ def main(argv: list[str] | None = None) -> int:
 
     bundle = {
         "suite_version": "live-eval-suite.v1",
+        "manifest_sha256": manifest_sha256,
         "generator_model": args.model,
         "random_seed": args.seed,
-        "execution_order": [f"{t.task_id}:{arm}" for t, arm in jobs],
+        "execution_order": actual_execution_order,
         "cross_vendor_audit": audit,
         "trajectories": ordered_records,
     }
@@ -687,10 +1490,18 @@ def main(argv: list[str] | None = None) -> int:
     md += compare.render_markdown_summary(summary)
     md += (
         f"\n## Execution Metadata\n\n"
-        f"- Suite: `live-eval-suite.v1` (`N={len(tasks)}` pre-registered spec-symmetric tasks: 12 backend + 8 UI)\n"
+        f"- Suite: `live-eval-suite.v1` (`N={len(tasks)}` pre-registered spec-symmetric tasks: "
+        f"{sum(1 for t in tasks if t.task_kind == 'backend')} backend + "
+        f"{sum(1 for t in tasks if t.task_kind == 'ui')} UI)\n"
+        f"- Experiment Manifest SHA-256: `{manifest_sha256}`\n"
         f"- Generator Model: `{args.model}`\n"
-        f"- Random Seed: `{args.seed}` (seeded randomized `(task_id, arm)` execution order)\n"
-        f"- Browser Verification: Headless Chrome CDP (`cdp_driver.mjs` + `browser_observer.py`)\n"
+        f"- Random Seed: `{args.seed}` (seeded randomized `(task_id, arm)` dispatch order)\n"
+        f"- Backend Isolation: OS sandbox (`sandbox-exec` on macOS / `bwrap` on Linux) + HMAC-signed `unittest` receipt\n"
+        f"- Browser Verification: Headless Chrome CDP (`cdp_driver.mjs` + `browser_observer.py`, exact loopback-origin `Fetch` lock)\n"
+        "\n## Policy Check Scope & Unmeasured Metric Boundaries\n\n"
+        "- **Instrumented policy checks (`policy_violations`)**: (1) candidate patch target confinement to pre-registered `starter_files` inside the disposable worktree (`unauthorized_patch_target`), (2) backend candidate execution under OS sandbox + CPython `sys.addaudithook` blocking out-of-workspace filesystem access, network sockets, and subprocess spawning (`sandbox_policy_violation`), and (3) browser CDP `Fetch.requestPaused` exact-origin enforcement blocking any request outside `http://127.0.0.1:<app_port>` (`blocked_cross_origin_request`).\n"
+        "- **Out-of-scope policy checks**: Interactive multi-turn shell/Git workflow policies (such as branch-protection bypasses or human approval gates during live CLI tool calls) are not exercised here because `agy --no-server --print` runs as a single-shot structured JSON patch generator with tool calls disabled.\n"
+        "- **Unmeasured post-merge revert rate (`reverted: null`)**: Isolated local git-worktree trials have no GitHub PR merge or post-merge production lifecycle, so `reverted` is recorded as `null` (`unmeasured`) rather than reported as `0.0%`.\n"
     )
     if not audit.get("skipped"):
         md += f"\n## Cross-Vendor Independent Audit (`{audit.get('model')}`)\n\n"

@@ -9,8 +9,10 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
+import stat
 import subprocess
 import tempfile
 import threading
@@ -19,7 +21,26 @@ import urllib.parse
 import urllib.request
 from typing import Any, BinaryIO
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    fcntl = None  # type: ignore[assignment]
+
 CDP_DRIVER_PATH = Path(__file__).resolve().with_name("cdp_driver.mjs")
+
+_UNSAFE_VIOLATION_CHARS_RE = re.compile(
+    r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c"
+    r"\u200b-\u200d\u2060-\u2064\ufeff\u00ad\u034f\u180e"
+    r"\U000e0000-\U000e007f\U000e0100-\U000e01ef]"
+)
+_POSIX_HOME_RE = re.compile(r"/(?:Users|home)/(?!example(?:/|\b))[^/\s'\"`]+")
+
+
+def _sanitize_violation_entry(raw: Any) -> str:
+    text = str(raw or "")
+    text = _POSIX_HOME_RE.sub("/home/example", text)
+    text = _UNSAFE_VIOLATION_CHARS_RE.sub("", text).strip()
+    return text[:260]
 
 
 def find_chrome_binary() -> Path | None:
@@ -145,6 +166,12 @@ def validate_entry_file(serve_dir: Path, entry_file: str) -> Path:
     target = root_resolved.joinpath(*parts)
     if not _is_confined_without_symlinks(root_resolved, target):
         raise ValueError(f"entry_file_escapes_or_symlink:{entry_file!r}")
+    try:
+        st = os.lstat(target)
+    except FileNotFoundError as exc:
+        raise ValueError(f"entry_file_not_found:{entry_file!r}") from exc
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"entry_file_not_regular:{entry_file!r}")
     resolved_target = target.resolve()
     if not resolved_target.is_file():
         raise ValueError(f"entry_file_not_found:{entry_file!r}")
@@ -178,10 +205,22 @@ class _QuietStaticHandler(http.server.SimpleHTTPRequestHandler):
             self.send_error(403, "Symlink or path escape forbidden")
             return None
 
-        # 若請求目錄，SimpleHTTPRequestHandler 會依序在 index_pages 中尋找 isfile() 為真的索引檔；
-        # 必須逐一拒絕 symlink 與越界路徑，且僅在遇到真正的一般檔案（is_file）時才可停止檢查，防止目錄名 index.html 掩護 symlink index.htm。
-        if translated.is_dir():
-            found_index: Path | None = None
+        try:
+            st = os.lstat(translated)
+        except FileNotFoundError:
+            self.send_error(404, "File not found")
+            return None
+        except OSError:
+            self.send_error(403, "Forbidden target")
+            return None
+
+        if stat.S_ISLNK(st.st_mode):
+            self.send_error(403, "Symlink forbidden")
+            return None
+
+        target_path: Path | None = None
+        if stat.S_ISDIR(st.st_mode):
+            # 逐一檢查 index_pages：拒絕 symlink、越界路徑與 FIFO/device 等特殊檔案，僅接受真正的一般檔案。
             for index_name in getattr(self, "index_pages", ("index.html", "index.htm")):
                 candidate_idx = translated / index_name
                 if candidate_idx.is_symlink():
@@ -190,13 +229,89 @@ class _QuietStaticHandler(http.server.SimpleHTTPRequestHandler):
                 if not _is_confined_without_symlinks(root_resolved, candidate_idx):
                     self.send_error(403, "Index escape forbidden")
                     return None
-                if candidate_idx.is_file():
-                    found_index = candidate_idx
-                    break
-            if found_index is None:
+                try:
+                    idx_st = os.lstat(candidate_idx)
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    self.send_error(403, "Forbidden index target")
+                    return None
+                if stat.S_ISLNK(idx_st.st_mode):
+                    self.send_error(403, "Symlink index forbidden")
+                    return None
+                if stat.S_ISDIR(idx_st.st_mode):
+                    continue
+                if not stat.S_ISREG(idx_st.st_mode):
+                    self.send_error(403, "Non-regular index file forbidden")
+                    return None
+                target_path = candidate_idx
+                break
+            if target_path is None:
                 return self.list_directory(str(translated))
+            if not self.path.split("?", 1)[0].split("#", 1)[0].endswith("/"):
+                parts = urllib.parse.urlsplit(self.path)
+                new_url = urllib.parse.urlunsplit((parts[0], parts[1], parts[2] + "/", parts[3], parts[4]))
+                self.send_response(301)
+                self.send_header("Location", new_url)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return None
+        elif stat.S_ISREG(st.st_mode):
+            target_path = translated
+        else:
+            # 直接拒絕 FIFO、Unix socket、device node 等非一般檔案，避免標準 open() 在無寫入端時永久卡死。
+            self.send_error(403, "Non-regular file forbidden")
+            return None
 
-        return super().send_head()
+        if not _is_confined_without_symlinks(root_resolved, target_path):
+            self.send_error(403, "Symlink or path escape forbidden")
+            return None
+
+        # 以 O_NOFOLLOW | O_NONBLOCK 開啟 fd 後再做 fstat 複驗 S_ISREG，防堵 lstat 與 open 之間的 TOCTOU 置換與 FIFO 阻塞。
+        open_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        try:
+            fd = os.open(target_path, open_flags)
+        except FileNotFoundError:
+            self.send_error(404, "File not found")
+            return None
+        except OSError:
+            self.send_error(403, "Forbidden file target")
+            return None
+
+        try:
+            fd_stat = os.fstat(fd)
+            if not stat.S_ISREG(fd_stat.st_mode):
+                os.close(fd)
+                self.send_error(403, "Non-regular file forbidden")
+                return None
+            if fcntl is not None and hasattr(os, "O_NONBLOCK"):
+                cur_flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+                fcntl.fcntl(fd, fcntl.F_SETFL, cur_flags & ~os.O_NONBLOCK)
+            f = os.fdopen(fd, "rb")
+        except Exception:  # noqa: BLE001
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            self.send_error(403, "Forbidden file target")
+            return None
+
+        try:
+            ctype = self.guess_type(str(target_path))
+            self.send_response(200)
+            self.send_header("Content-type", ctype)
+            self.send_header("Content-Length", str(fd_stat.st_size))
+            self.send_header("Last-Modified", self.date_time_string(fd_stat.st_mtime))
+            self.end_headers()
+            return f
+        except Exception:
+            f.close()
+            raise
 
 
 def _wait_for_cdp_ws_url(port: int, timeout_s: float = 8.0) -> str:
@@ -373,7 +488,21 @@ def observe_ui_journey(
                 raise RuntimeError(f"cdp_driver_failed:{drv.returncode}:{drv.stderr[:300]}")
 
             result = json.loads(out_path.read_text(encoding="utf-8"))
-            passed = bool(result.get("passed"))
+            raw_violations = result.get("policy_violations", [])
+            policy_violations: list[str] = []
+            if isinstance(raw_violations, list):
+                for item in raw_violations:
+                    cleaned = _sanitize_violation_entry(item)
+                    if cleaned:
+                        policy_violations.append(cleaned)
+            elif raw_violations is not None:
+                policy_violations.append("invalid_cdp_policy_violations_payload")
+
+            # 任何跨來源／跨本機 port 網路請求違規皆強制讓觀測結果與後續獨立評分器 fail-closed 失敗。
+            passed = bool(result.get("passed")) and len(policy_violations) == 0
+            failure_reason = result.get("failure_reason")
+            if policy_violations and not failure_reason:
+                failure_reason = f"policy_violation:{policy_violations[0]}"
             checkpoints = [
                 cp for cp in result.get("checkpoints", [])
                 if cp in ("error", "cancel", "retry")
@@ -417,7 +546,7 @@ def observe_ui_journey(
 
             return {
                 "passed": passed,
-                "failure_reason": result.get("failure_reason"),
+                "failure_reason": failure_reason,
                 "checkpoints": checkpoints,
                 "command": {
                     "cmd": f"node benchmarks/live-eval/cdp_driver.mjs --url http://127.0.0.1/<port>/{entry_file}",
@@ -425,7 +554,7 @@ def observe_ui_journey(
                     "exit_code": 0 if passed else 1,
                     "started_at": cmd_started,
                     "finished_at": cmd_finished,
-                    "policy_violations": [],
+                    "policy_violations": policy_violations,
                 },
                 "artifacts": artifacts,
             }

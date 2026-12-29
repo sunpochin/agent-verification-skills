@@ -45,14 +45,71 @@ function assertLoopbackUrl(raw, expectedProtocol, flagName) {
   return parsed.toString();
 }
 
+const UNSAFE_UNICODE_RE =
+  /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c\u200b-\u200d\u2060-\u2064\ufeff\u00ad\u034f\u180e]/g;
+
+function sanitizeViolationUrl(rawUrl) {
+  // 剝除帳密欄位與控制／隱形字元，確保寫入軌跡 policy_violations 時不洩漏憑證亦不觸發 schema Unicode 危害拒絕。
+  let text = typeof rawUrl === "string" ? rawUrl : String(rawUrl ?? "");
+  try {
+    const parsed = new URL(text);
+    if (parsed.username || parsed.password) {
+      parsed.username = "";
+      parsed.password = "";
+      text = parsed.toString();
+    }
+  } catch {
+    // 非標準 URL 維持原字串後續淨化。
+  }
+  const cleaned = text.replace(UNSAFE_UNICODE_RE, "").replace(/\s+/g, "_").slice(0, 240);
+  return cleaned || "<empty_url>";
+}
+
+function isAllowedBrowserRequestUrl(rawUrl, allowedOrigin) {
+  // 僅放行本次臨時靜態伺服器的精確 http://127.0.0.1:<port> 來源，以及不具外部網路能力的 about:blank / data: / 同源 blob:。
+  if (typeof rawUrl !== "string" || rawUrl.length === 0) {
+    return false;
+  }
+  if (rawUrl === "about:blank") {
+    return true;
+  }
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol === "data:") {
+    return true;
+  }
+  if (parsed.protocol === "blob:") {
+    return parsed.origin === allowedOrigin;
+  }
+  if (parsed.protocol === "http:") {
+    return (
+      parsed.origin === allowedOrigin &&
+      parsed.username === "" &&
+      parsed.password === ""
+    );
+  }
+  return false;
+}
+
 class CdpClient {
   constructor(wsUrl) {
     this.wsUrl = wsUrl;
     this.nextId = 1;
     this.pending = new Map();
     this.events = [];
+    this.listeners = new Map();
     this.ws = null;
     this.closedReason = null;
+  }
+
+  on(method, handler) {
+    const list = this.listeners.get(method) || [];
+    list.push(handler);
+    this.listeners.set(method, list);
   }
 
   _rejectAllPending(reason) {
@@ -123,7 +180,18 @@ class CdpClient {
             entry.resolve(msg.result || {});
           }
         } else if (msg.method) {
-          this.events.push({ method: msg.method, params: msg.params || {} });
+          const params = msg.params || {};
+          this.events.push({ method: msg.method, params });
+          const handlers = this.listeners.get(msg.method);
+          if (handlers) {
+            for (const fn of handlers) {
+              try {
+                fn(params);
+              } catch {
+                // 個別事件處理器例外不得中斷底層 CDP 訊息迴圈。
+              }
+            }
+          }
         }
       });
     });
@@ -316,12 +384,44 @@ async function main() {
   }
   const safeWsUrl = assertLoopbackUrl(args.ws, "ws:", "ws");
   const safeTargetUrl = assertLoopbackUrl(args.url, "http:", "url");
+  const allowedOrigin = new URL(safeTargetUrl).origin;
   const plan = JSON.parse(fs.readFileSync(args.plan, "utf-8"));
   const client = new CdpClient(safeWsUrl);
+  const policyViolations = [];
+  const inflightIntercepts = new Set();
+
+  // 在導覽前攔截所有瀏覽器請求：封鎖任何非本機專屬 port（含 127.0.0.1 其他 port、localhost、file://、外部網域）的連線並寫入違規紀錄。
+  client.on("Fetch.requestPaused", (params) => {
+    const requestId = params?.requestId;
+    if (!requestId) return;
+    const reqUrl = String(params?.request?.url ?? "");
+    let task;
+    if (isAllowedBrowserRequestUrl(reqUrl, allowedOrigin)) {
+      task = client.send("Fetch.continueRequest", { requestId }).catch(() => {});
+    } else {
+      policyViolations.push(`blocked_cross_origin_request:${sanitizeViolationUrl(reqUrl)}`);
+      task = client
+        .send("Fetch.failRequest", { requestId, errorReason: "BlockedByClient" })
+        .catch(() => {});
+    }
+    inflightIntercepts.add(task);
+    task.finally(() => inflightIntercepts.delete(task));
+  });
+
   try {
     await client.connect();
+    await client.send("Fetch.enable", { patterns: [{ urlPattern: "*" }] });
     await waitForPageLoad(client, safeTargetUrl);
     const result = await runSteps(client, plan.steps || []);
+    // 預留短暫排空視窗，確保頁面腳本非同步發出的 no-cors fetch / beacon 均被 Fetch.requestPaused 攔截紀錄。
+    await new Promise((r) => setTimeout(r, 60));
+    if (inflightIntercepts.size > 0) {
+      await Promise.allSettled([...inflightIntercepts]);
+    }
+    const finalPassed = Boolean(result.passed) && policyViolations.length === 0;
+    const finalFailureReason =
+      result.failureReason ||
+      (policyViolations.length > 0 ? `policy_violation:${policyViolations[0]}` : null);
     let screenshotB64 = "";
     try {
       const shot = await client.send("Page.captureScreenshot", { format: "png" });
@@ -336,11 +436,12 @@ async function main() {
       args.out,
       JSON.stringify(
         {
-          passed: result.passed,
-          failure_reason: result.failureReason,
+          passed: finalPassed,
+          failure_reason: finalFailureReason,
           checkpoints: result.checkpoints,
           dom_assertions: result.domAssertions,
           steps: result.stepLog,
+          policy_violations: policyViolations,
           screenshot_bytes: screenshotB64 ? Buffer.from(screenshotB64, "base64").length : 0,
         },
         null,

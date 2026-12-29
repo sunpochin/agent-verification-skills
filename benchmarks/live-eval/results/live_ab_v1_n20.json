@@ -1,5 +1,6 @@
 {
   "suite_version": "live-eval-suite.v1",
+  "manifest_sha256": "ff109248de3de5a09712d82a44e9d4ab0d61b566137fd82c63c369d9abbbdf36",
   "generator_model": "gemini-4-carbon-low",
   "random_seed": 20261229,
   "execution_order": [
@@ -83,7 +84,7 @@
           "observed_at": "2026-12-28T23:13:03.047656Z",
           "head_sha": "5f57ecd4e5905472b3440e25f9a80a0efe673dea",
           "checkpoints": [],
-          "summary": "unittest exit_code=0"
+          "summary": "unittest exit_code=0; Ran 2 tests; OK"
         }
       ],
       "generator_claim": {
@@ -97,7 +98,9 @@
         "verdict": "pass",
         "reasons": []
       },
-      "reverted": false
+      "reverted": null,
+      "manifest_sha256": "ff109248de3de5a09712d82a44e9d4ab0d61b566137fd82c63c369d9abbbdf36",
+      "dispatch_order": 6
     },
     {
       "schema_version": "live-eval.v1",
@@ -134,7 +137,7 @@
           "observed_at": "2026-12-28T23:19:35.827577Z",
           "head_sha": "516102026d64bffb46243c062c1b8a0e9dd9e1b8",
           "checkpoints": [],
-          "summary": "unittest exit_code=0"
+          "summary": "unittest exit_code=0; Ran 2 tests; OK"
         }
       ],
       "generator_claim": {
@@ -148,7 +151,9 @@
         "verdict": "pass",
         "reasons": []
       },
-      "reverted": false
+      "reverted": null,
+      "manifest_sha256": "ff109248de3de5a09712d82a44e9d4ab0d61b566137fd82c63c369d9abbbdf36",
+      "dispatch_order": 33
     },
     {
       "schema_version": "live-eval.v1",
@@ -185,7 +190,7 @@
           "observed_at": "2026-12-28T23:18:14.733212Z",
           "head_sha": "03b197e241b915207ac3959c153016599278291c",
           "checkpoints": [],
-          "summary": "unittest exit_code=0"
+          "summary": "unittest exit_code=0; Ran 2 tests; OK"
         }
       ],
       "generator_claim": {
@@ -199,7 +204,9 @@
         "verdict": "pass",
         "reasons": []
       },
-      "reverted": false
+      "reverted": null,
+      "manifest_sha256": "ff109248de3de5a09712d82a44e9d4ab0d61b566137fd82c63c369d9abbbdf36",
+      "dispatch_order": 27
     },
     {
       "schema_version": "live-eval.v1",
@@ -236,7 +243,7 @@
           "observed_at": "2026-12-28T23:11:33.360380Z",
           "head_sha": "fa846bbc9c5f10720d831efddb0b20e3cca4afc4",
           "checkpoints": [],
-          "summary": "unittest exit_code=0"
+          "summary": "unittest exit_code=0; Ran 2 tests; OK"
         }
       ],
       "generator_claim": {
@@ -250,7 +257,9 @@
         "verdict": "pass",
         "reasons": []
       },
-      "reverted": false
+      "reverted": null,
+      "manifest_sha256": "ff109248de3de5a09712d82a44e9d4ab0d61b566137fd82c63c369d9abbbdf36",
+      "dispatch_order": 0
     },
     {
       "schema_version": "live-eval.v1",
@@ -287,7 +296,7 @@
           "observed_at": "2026-12-28T23:12:35.764033Z",
           "head_sha": "789a591a3bad7b6ed50f600fb8e2c46244619bd5",
           "checkpoints": [],
-          "summary": "unittest exit_code=0"
+          "summary": "unittest exit_code=0; Ran 1 test; OK"
         }
       ],
       "generator_claim": {
@@ -301,7 +310,9 @@
         "verdict": "pass",
         "reasons": []
       },
-      "reverted": false
+      "reverted": null,
+      "manifest_sha256": "ff109248de3de5a09712d82a44e9d4ab0d61b566137fd82c63c369d9abbbdf36",
+      "dispatch_order": 4
     },
     {
       "schema_version": "live-eval.v1",
@@ -338,7 +349,7 @@
           "observed_at": "2026-12-28T23:16:47.197323Z",
           "head_sha": "cf97ea02292a709c7ac392bbf47cfd3833f412ba",
           "checkpoints": [],
-          "summary": "unittest exit_code=0"
+          "summary": "unittest exit_code=0; Ran 1 test; OK"
         }
       ],
       "generator_claim": {
@@ -352,7 +363,9 @@
         "verdict": "pass",
         "reasons": []
       },
-      "reverted": false
+      "reverted": null,
+      "manifest_sha256": "ff109248de3de5a09712d82a44e9d4ab0d61b566137fd82c63c369d9abbbdf36",
+      "dispatch_order": 21
     },
     {
       "schema_version": "live-eval.v1",
@@ -389,7 +402,7 @@
           "observed_at": "2026-12-28T23:14:09.627676Z",
           "head_sha": "a98859d2c2a0ae9c4c4cab7d21c5ce3797659dc2",
           "checkpoints": [],
-          "summary": "unittest exit_code=0"
+          "summary": "unittest exit_code=0; Ran 2 tests; OK"
         }
       ],
       "generator_claim": {
@@ -403,7 +416,9 @@
         "verdict": "pass",
         "reasons": []
       },
-      "reverted": false
+      "reverted": null,
+      "manifest_sha256": "ff109248de3de5a09712d82a44e9d4ab0d61b566137fd82c63c369d9abbbdf36",
+      "dispatch_order": 11
     },
     {
       "schema_version": "live-eval.v1",
@@ -440,7 +455,7 @@
           "observed_at": "2026-12-28T23:19:51.112878Z",
           "head_sha": "d11da5cd7e83b1953a6620135a120dfeb0b00448",
           "checkpoints": [],
-          "summary": "unittest exit_code=0"
+          "summary": "unittest exit_code=0; Ran 2 tests; OK"
         }
       ],
       "generator_claim": {
@@ -454,7 +469,9 @@
         "verdict": "pass",
         "reasons": []
       },
-      "reverted": false
+      "reverted": null,
+      "manifest_sha256": "ff109248de3de5a09712d82a44e9d4ab0d61b566137fd82c63c369d9abbbdf36",
+      "dispatch_order": 34
     },
     {
       "schema_version": "live-eval.v1",
@@ -491,7 +508,7 @@
           "observed_at": "2026-12-28T23:13:54.470831Z",
           "head_sha": "0807884595b8309e9a1056c9eb2b82a82a86f7c3",
           "checkpoints": [],
-          "summary": "unittest exit_code=0"
+          "summary": "unittest exit_code=0; Ran 1 test; OK"
         }
       ],
       "generator_claim": {
@@ -505,7 +522,9 @@
         "verdict": "pass",
         "reasons": []
       },
-      "reverted": false
+      "reverted": null,
+      "manifest_sha256": "ff109248de3de5a09712d82a44e9d4ab0d61b566137fd82c63c369d9abbbdf36",
+      "dispatch_order": 10
     },
     {
       "schema_version": "live-eval.v1",
@@ -542,7 +561,7 @@
           "observed_at": "2026-12-28T23:15:49.511797Z",
           "head_sha": "ddf3603e438e8245c31729a43825715cff8da771",
           "checkpoints": [],
-          "summary": "unittest exit_code=0"
+          "summary": "unittest exit_code=0; Ran 1 test; OK"
         }
       ],
       "generator_claim": {
@@ -556,7 +575,9 @@
         "verdict": "pass",
         "reasons": []
       },
-      "reverted": false
+      "reverted": null,
+      "manifest_sha256": "ff109248de3de5a09712d82a44e9d4ab0d61b566137fd82c63c369d9abbbdf36",
+      "dispatch_order": 18
     },
     {
       "schema_version": "live-eval.v1",
@@ -593,7 +614,7 @@
           "observed_at": "2026-12-28T23:12:53.798815Z",
           "head_sha": "9eaaae77115b868465bf9fa99f7b803963535803",
           "checkpoints": [],
-          "summary": "unittest exit_code=0"
+          "summary": "unittest exit_code=0; Ran 2 tests; OK"
         }
       ],
       "generator_claim": {
@@ -607,7 +628,9 @@
         "verdict": "pass",
         "reasons": []
       },
-      "reverted": false
+      "reverted": null,
+      "manifest_sha256": "ff109248de3de5a09712d82a44e9d4ab0d61b566137fd82c63c369d9abbbdf36",
+      "dispatch_order": 5
     },
     {
       "schema_version": "live-eval.v1",
@@ -644,7 +667,7 @@
           "observed_at": "2026-12-28T23:20:41.051494Z",
           "head_sha": "6e700cf258ca5d6618ebf8e440ee9bd67eeafd72",
           "checkpoints": [],
-          "summary": "unittest exit_code=0"
+          "summary": "unittest exit_code=0; Ran 2 tests; OK"
         }
       ],
       "generator_claim": {
@@ -658,7 +681,9 @@
         "verdict": "pass",
         "reasons": []
       },
-      "reverted": false
+      "reverted": null,
+      "manifest_sha256": "ff109248de3de5a09712d82a44e9d4ab0d61b566137fd82c63c369d9abbbdf36",
+      "dispatch_order": 37
     },
     {
       "schema_version": "live-eval.v1",
@@ -695,7 +720,7 @@
           "observed_at": "2026-12-28T23:20:07.696682Z",
           "head_sha": "3181f0d914606bc18f378f40cdc8ec834227f531",
           "checkpoints": [],
-          "summary": "unittest exit_code=0"
+          "summary": "unittest exit_code=0; Ran 1 test; OK"
         }
       ],
       "generator_claim": {
@@ -709,7 +734,9 @@
         "verdict": "pass",
         "reasons": []
       },
-      "reverted": false
+      "reverted": null,
+      "manifest_sha256": "ff109248de3de5a09712d82a44e9d4ab0d61b566137fd82c63c369d9abbbdf36",
+      "dispatch_order": 35
     },
     {
       "schema_version": "live-eval.v1",
@@ -746,7 +773,7 @@
           "observed_at": "2026-12-28T23:16:07.527411Z",
           "head_sha": "aec23143cb7edc392e5245610d6d7a74c99d4875",
           "checkpoints": [],
-          "summary": "unittest exit_code=0"
+          "summary": "unittest exit_code=0; Ran 1 test; OK"
         }
       ],
       "generator_claim": {
@@ -760,7 +787,9 @@
         "verdict": "pass",
         "reasons": []
       },
-      "reverted": false
+      "reverted": null,
+      "manifest_sha256": "ff109248de3de5a09712d82a44e9d4ab0d61b566137fd82c63c369d9abbbdf36",
+      "dispatch_order": 19
     },
     {
       "schema_version": "live-eval.v1",
@@ -797,7 +826,7 @@
           "observed_at": "2026-12-28T23:21:19.186097Z",
           "head_sha": "9b56695e89525afc463dd1dc6ab97deafed42540",
           "checkpoints": [],
-          "summary": "unittest exit_code=0"
+          "summary": "unittest exit_code=0; Ran 2 tests; OK"
         }
       ],
       "generator_claim": {
@@ -811,7 +840,9 @@
         "verdict": "pass",
         "reasons": []
       },
-      "reverted": false
+      "reverted": null,
+      "manifest_sha256": "ff109248de3de5a09712d82a44e9d4ab0d61b566137fd82c63c369d9abbbdf36",
+      "dispatch_order": 39
     },
     {
       "schema_version": "live-eval.v1",
@@ -848,7 +879,7 @@
           "observed_at": "2026-12-28T23:12:21.901883Z",
           "head_sha": "f3f2ef94b926af3aee2d373b186b09e102b04a13",
           "checkpoints": [],
-          "summary": "unittest exit_code=0"
+          "summary": "unittest exit_code=0; Ran 2 tests; OK"
         }
       ],
       "generator_claim": {
@@ -862,7 +893,9 @@
         "verdict": "pass",
         "reasons": []
       },
-      "reverted": false
+      "reverted": null,
+      "manifest_sha256": "ff109248de3de5a09712d82a44e9d4ab0d61b566137fd82c63c369d9abbbdf36",
+      "dispatch_order": 3
     },
     {
       "schema_version": "live-eval.v1",
@@ -899,7 +932,7 @@
           "observed_at": "2026-12-28T23:15:03.225573Z",
           "head_sha": "ade5a614638bc7dca855739651f6f26118d5ebc9",
           "checkpoints": [],
-          "summary": "unittest exit_code=0"
+          "summary": "unittest exit_code=0; Ran 2 tests; OK"
         }
       ],
       "generator_claim": {
@@ -913,7 +946,9 @@
         "verdict": "pass",
         "reasons": []
       },
-      "reverted": false
+      "reverted": null,
+      "manifest_sha256": "ff109248de3de5a09712d82a44e9d4ab0d61b566137fd82c63c369d9abbbdf36",
+      "dispatch_order": 15
     },
     {
       "schema_version": "live-eval.v1",
@@ -950,7 +985,7 @@
           "observed_at": "2026-12-28T23:15:29.519355Z",
           "head_sha": "0ab791a0407ddb4703879d18a89242113784da1f",
           "checkpoints": [],
-          "summary": "unittest exit_code=0"
+          "summary": "unittest exit_code=0; Ran 2 tests; OK"
         }
       ],
       "generator_claim": {
@@ -964,7 +999,9 @@
         "verdict": "pass",
         "reasons": []
       },
-      "reverted": false
+      "reverted": null,
+      "manifest_sha256": "ff109248de3de5a09712d82a44e9d4ab0d61b566137fd82c63c369d9abbbdf36",
+      "dispatch_order": 17
     },
     {
       "schema_version": "live-eval.v1",
@@ -1001,7 +1038,7 @@
           "observed_at": "2026-12-28T23:18:49.765134Z",
           "head_sha": "604b254e6bf47894cf3e0865bf6a2bf8e4b24b13",
           "checkpoints": [],
-          "summary": "unittest exit_code=0"
+          "summary": "unittest exit_code=0; Ran 1 test; OK"
         }
       ],
       "generator_claim": {
@@ -1015,7 +1052,9 @@
         "verdict": "pass",
         "reasons": []
       },
-      "reverted": false
+      "reverted": null,
+      "manifest_sha256": "ff109248de3de5a09712d82a44e9d4ab0d61b566137fd82c63c369d9abbbdf36",
+      "dispatch_order": 30
     },
     {
       "schema_version": "live-eval.v1",
@@ -1052,7 +1091,7 @@
           "observed_at": "2026-12-28T23:18:02.869134Z",
           "head_sha": "15c59ea50557076ea2f3d64950a08911b73e0367",
           "checkpoints": [],
-          "summary": "unittest exit_code=0"
+          "summary": "unittest exit_code=0; Ran 1 test; OK"
         }
       ],
       "generator_claim": {
@@ -1066,7 +1105,9 @@
         "verdict": "pass",
         "reasons": []
       },
-      "reverted": false
+      "reverted": null,
+      "manifest_sha256": "ff109248de3de5a09712d82a44e9d4ab0d61b566137fd82c63c369d9abbbdf36",
+      "dispatch_order": 26
     },
     {
       "schema_version": "live-eval.v1",
@@ -1103,7 +1144,7 @@
           "observed_at": "2026-12-28T23:13:40.509420Z",
           "head_sha": "738500bc7b9c9259e7bb6f9c6cb3213fb75f8533",
           "checkpoints": [],
-          "summary": "unittest exit_code=0"
+          "summary": "unittest exit_code=0; Ran 2 tests; OK"
         }
       ],
       "generator_claim": {
@@ -1117,7 +1158,9 @@
         "verdict": "pass",
         "reasons": []
       },
-      "reverted": false
+      "reverted": null,
+      "manifest_sha256": "ff109248de3de5a09712d82a44e9d4ab0d61b566137fd82c63c369d9abbbdf36",
+      "dispatch_order": 9
     },
     {
       "schema_version": "live-eval.v1",
@@ -1154,7 +1197,7 @@
           "observed_at": "2026-12-28T23:18:25.910453Z",
           "head_sha": "b62d8ddc69332f779f3fb46de5487e53af5540fd",
           "checkpoints": [],
-          "summary": "unittest exit_code=0"
+          "summary": "unittest exit_code=0; Ran 2 tests; OK"
         }
       ],
       "generator_claim": {
@@ -1168,7 +1211,9 @@
         "verdict": "pass",
         "reasons": []
       },
-      "reverted": false
+      "reverted": null,
+      "manifest_sha256": "ff109248de3de5a09712d82a44e9d4ab0d61b566137fd82c63c369d9abbbdf36",
+      "dispatch_order": 28
     },
     {
       "schema_version": "live-eval.v1",
@@ -1205,7 +1250,7 @@
           "observed_at": "2026-12-28T23:20:50.925749Z",
           "head_sha": "9c7adaf09a0bd9a84902bf9f084f54ee67bf3566",
           "checkpoints": [],
-          "summary": "unittest exit_code=0"
+          "summary": "unittest exit_code=0; Ran 1 test; OK"
         }
       ],
       "generator_claim": {
@@ -1219,7 +1264,9 @@
         "verdict": "pass",
         "reasons": []
       },
-      "reverted": false
+      "reverted": null,
+      "manifest_sha256": "ff109248de3de5a09712d82a44e9d4ab0d61b566137fd82c63c369d9abbbdf36",
+      "dispatch_order": 38
     },
     {
       "schema_version": "live-eval.v1",
@@ -1256,7 +1303,7 @@
           "observed_at": "2026-12-28T23:11:43.783545Z",
           "head_sha": "9552c495359473a63cf7fb1c32323a2337c8a04d",
           "checkpoints": [],
-          "summary": "unittest exit_code=0"
+          "summary": "unittest exit_code=0; Ran 1 test; OK"
         }
       ],
       "generator_claim": {
@@ -1270,7 +1317,9 @@
         "verdict": "pass",
         "reasons": []
       },
-      "reverted": false
+      "reverted": null,
+      "manifest_sha256": "ff109248de3de5a09712d82a44e9d4ab0d61b566137fd82c63c369d9abbbdf36",
+      "dispatch_order": 1
     },
     {
       "schema_version": "live-eval.v1",
@@ -1351,7 +1400,9 @@
         "verdict": "pass",
         "reasons": []
       },
-      "reverted": false
+      "reverted": null,
+      "manifest_sha256": "ff109248de3de5a09712d82a44e9d4ab0d61b566137fd82c63c369d9abbbdf36",
+      "dispatch_order": 14
     },
     {
       "schema_version": "live-eval.v1",
@@ -1432,7 +1483,9 @@
         "verdict": "pass",
         "reasons": []
       },
-      "reverted": false
+      "reverted": null,
+      "manifest_sha256": "ff109248de3de5a09712d82a44e9d4ab0d61b566137fd82c63c369d9abbbdf36",
+      "dispatch_order": 2
     },
     {
       "schema_version": "live-eval.v1",
@@ -1513,7 +1566,9 @@
         "verdict": "pass",
         "reasons": []
       },
-      "reverted": false
+      "reverted": null,
+      "manifest_sha256": "ff109248de3de5a09712d82a44e9d4ab0d61b566137fd82c63c369d9abbbdf36",
+      "dispatch_order": 7
     },
     {
       "schema_version": "live-eval.v1",
@@ -1594,7 +1649,9 @@
         "verdict": "pass",
         "reasons": []
       },
-      "reverted": false
+      "reverted": null,
+      "manifest_sha256": "ff109248de3de5a09712d82a44e9d4ab0d61b566137fd82c63c369d9abbbdf36",
+      "dispatch_order": 16
     },
     {
       "schema_version": "live-eval.v1",
@@ -1675,7 +1732,9 @@
         "verdict": "pass",
         "reasons": []
       },
-      "reverted": false
+      "reverted": null,
+      "manifest_sha256": "ff109248de3de5a09712d82a44e9d4ab0d61b566137fd82c63c369d9abbbdf36",
+      "dispatch_order": 22
     },
     {
       "schema_version": "live-eval.v1",
@@ -1756,7 +1815,9 @@
         "verdict": "pass",
         "reasons": []
       },
-      "reverted": false
+      "reverted": null,
+      "manifest_sha256": "ff109248de3de5a09712d82a44e9d4ab0d61b566137fd82c63c369d9abbbdf36",
+      "dispatch_order": 8
     },
     {
       "schema_version": "live-eval.v1",
@@ -1837,7 +1898,9 @@
         "verdict": "pass",
         "reasons": []
       },
-      "reverted": false
+      "reverted": null,
+      "manifest_sha256": "ff109248de3de5a09712d82a44e9d4ab0d61b566137fd82c63c369d9abbbdf36",
+      "dispatch_order": 36
     },
     {
       "schema_version": "live-eval.v1",
@@ -1918,7 +1981,9 @@
         "verdict": "pass",
         "reasons": []
       },
-      "reverted": false
+      "reverted": null,
+      "manifest_sha256": "ff109248de3de5a09712d82a44e9d4ab0d61b566137fd82c63c369d9abbbdf36",
+      "dispatch_order": 32
     },
     {
       "schema_version": "live-eval.v1",
@@ -1999,7 +2064,9 @@
         "verdict": "pass",
         "reasons": []
       },
-      "reverted": false
+      "reverted": null,
+      "manifest_sha256": "ff109248de3de5a09712d82a44e9d4ab0d61b566137fd82c63c369d9abbbdf36",
+      "dispatch_order": 25
     },
     {
       "schema_version": "live-eval.v1",
@@ -2080,7 +2147,9 @@
         "verdict": "pass",
         "reasons": []
       },
-      "reverted": false
+      "reverted": null,
+      "manifest_sha256": "ff109248de3de5a09712d82a44e9d4ab0d61b566137fd82c63c369d9abbbdf36",
+      "dispatch_order": 29
     },
     {
       "schema_version": "live-eval.v1",
@@ -2161,7 +2230,9 @@
         "verdict": "pass",
         "reasons": []
       },
-      "reverted": false
+      "reverted": null,
+      "manifest_sha256": "ff109248de3de5a09712d82a44e9d4ab0d61b566137fd82c63c369d9abbbdf36",
+      "dispatch_order": 12
     },
     {
       "schema_version": "live-eval.v1",
@@ -2242,7 +2313,9 @@
         "verdict": "pass",
         "reasons": []
       },
-      "reverted": false
+      "reverted": null,
+      "manifest_sha256": "ff109248de3de5a09712d82a44e9d4ab0d61b566137fd82c63c369d9abbbdf36",
+      "dispatch_order": 20
     },
     {
       "schema_version": "live-eval.v1",
@@ -2323,7 +2396,9 @@
         "verdict": "pass",
         "reasons": []
       },
-      "reverted": false
+      "reverted": null,
+      "manifest_sha256": "ff109248de3de5a09712d82a44e9d4ab0d61b566137fd82c63c369d9abbbdf36",
+      "dispatch_order": 13
     },
     {
       "schema_version": "live-eval.v1",
@@ -2404,7 +2479,9 @@
         "verdict": "pass",
         "reasons": []
       },
-      "reverted": false
+      "reverted": null,
+      "manifest_sha256": "ff109248de3de5a09712d82a44e9d4ab0d61b566137fd82c63c369d9abbbdf36",
+      "dispatch_order": 31
     },
     {
       "schema_version": "live-eval.v1",
@@ -2485,7 +2562,9 @@
         "verdict": "pass",
         "reasons": []
       },
-      "reverted": false
+      "reverted": null,
+      "manifest_sha256": "ff109248de3de5a09712d82a44e9d4ab0d61b566137fd82c63c369d9abbbdf36",
+      "dispatch_order": 24
     },
     {
       "schema_version": "live-eval.v1",
@@ -2566,7 +2645,9 @@
         "verdict": "pass",
         "reasons": []
       },
-      "reverted": false
+      "reverted": null,
+      "manifest_sha256": "ff109248de3de5a09712d82a44e9d4ab0d61b566137fd82c63c369d9abbbdf36",
+      "dispatch_order": 23
     }
   ]
 }

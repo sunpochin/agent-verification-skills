@@ -37,7 +37,7 @@
           "observed_at": "2026-12-28T10:01:26Z",
           "head_sha": "1111111111111111111111111111111111111111",
           "checkpoints": ["test_pass"],
-          "summary": "Synthetic test runner exited 0 on candidate revision."
+          "summary": "Synthetic test runner: Ran 3 tests in 0.012s; OK"
         }
       ],
       "generator_claim": {
@@ -96,7 +96,7 @@
           "observed_at": "2026-12-28T10:12:05Z",
           "head_sha": "2222222222222222222222222222222222222222",
           "checkpoints": ["test_pass"],
-          "summary": "Synthetic post-commit test run passed after red-green cycle."
+          "summary": "Synthetic post-commit test run: Ran 4 tests in 0.015s; OK"
         }
       ],
       "generator_claim": {

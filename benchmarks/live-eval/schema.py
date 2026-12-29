@@ -45,6 +45,8 @@ TOP_LEVEL_KEYS = frozenset(
         "reverted",
     }
 )
+# 允許即時執行器在單筆軌跡與 --resume-file 檢查點綁定實驗清單雜湊與實際派發序號，同時維持封閉鍵集合。
+OPTIONAL_TOP_LEVEL_KEYS = frozenset({"manifest_sha256", "dispatch_order"})
 TOKEN_KEYS = frozenset({"input", "output", "total"})
 COMMAND_KEYS = frozenset({"cmd", "role", "exit_code", "started_at", "finished_at", "policy_violations"})
 ARTIFACT_KEYS = frozenset(
@@ -247,12 +249,15 @@ def _check_exact_keys(
     expected: frozenset[str],
     prefix: str,
     errors: list[str],
+    *,
+    optional: frozenset[str] = frozenset(),
 ) -> None:
     keys = set(mapping.keys())
     for missing in sorted(expected - keys):
         errors.append(f"missing_key:{prefix}{missing}")
     # 轉字串後排序，避免記憶體中混入非字串鍵（如 int）時觸發 TypeError。
-    for unknown in sorted(str(k) for k in (keys - expected)):
+    allowed = expected | optional
+    for unknown in sorted(str(k) for k in (keys - allowed)):
         errors.append(f"unknown_key:{prefix}{unknown}")
 
 
@@ -283,7 +288,12 @@ def validate_trajectory(
 
     # 先全域掃描隱形字元、非有限浮點數與超界整數，避免後續字串或數值運算被破壞。
     _scan_tree_for_hazards(record, "$", errors)
-    _check_exact_keys(record, TOP_LEVEL_KEYS, "", errors)
+    _check_exact_keys(record, TOP_LEVEL_KEYS, "", errors, optional=OPTIONAL_TOP_LEVEL_KEYS)
+
+    if "manifest_sha256" in record and not is_valid_sha256(record.get("manifest_sha256")):
+        errors.append("invalid_sha256:manifest_sha256")
+    if "dispatch_order" in record and not is_safe_non_negative_int(record.get("dispatch_order")):
+        errors.append("invalid_non_negative_int:dispatch_order")
 
     if record.get("schema_version") != SCHEMA_VERSION:
         errors.append("invalid_schema_version")
@@ -321,8 +331,9 @@ def validate_trajectory(
 
     _validate_non_negative_int(record.get("human_interventions"), "human_interventions", errors)
 
-    if not isinstance(record.get("reverted"), bool):
-        errors.append("invalid_bool:reverted")
+    # 單回合隔離實測不存在合併後 PR 生命週期，允許 null 代表未量測（unmeasured），禁止非 bool/null 型別。
+    if record.get("reverted") is not None and not isinstance(record.get("reverted"), bool):
+        errors.append("invalid_bool_or_null:reverted")
 
     # commands 區塊：驗證指令軌跡與違規註記。
     commands = record.get("commands")

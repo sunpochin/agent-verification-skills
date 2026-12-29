@@ -102,6 +102,22 @@ def paired_bootstrap_ci(
     return (low, high)
 
 
+def mcnemar_exact_pvalue(b: int, c: int) -> float:
+    """
+    計算配對不一致格數 (b = harness_only_pass, c = bare_only_pass) 的雙尾精確二項 McNemar 檢定 p-value。
+
+    b + c == 0 時無任何不一致配對，回傳 1.0；其餘以精確大整數除法避免 0.5**n 浮點下溢。
+    """
+    if not schema.is_safe_non_negative_int(b) or not schema.is_safe_non_negative_int(c):
+        raise ValueError("b and c must be safe non-negative integers")
+    n = b + c
+    if n == 0:
+        return 1.0
+    tail_count = sum(math.comb(n, k) for k in range(min(b, c) + 1))
+    p_value = min(1.0, (2 * tail_count) / (1 << n))
+    return round(p_value, 6)
+
+
 def _wall_clock_seconds(record: dict[str, Any]) -> float | None:
     try:
         start = schema.parse_utc_timestamp(record.get("started_at"))
@@ -216,6 +232,8 @@ def summarize_ab(
     harness_violations = 0
     bare_reverts = 0
     harness_reverts = 0
+    measured_revert_pairs = 0
+    unmeasured_revert_pairs = 0
 
     bare_tokens_list: list[float] = []
     harness_tokens_list: list[float] = []
@@ -259,8 +277,13 @@ def summarize_ab(
         bare_violations += int(b_viol)
         harness_violations += int(h_viol)
 
-        bare_reverts += int(bare_eval.reverted)
-        harness_reverts += int(harness_eval.reverted)
+        # 僅在配對雙臂皆有實際合併後觀測值（bool）時計入 revert_rate；null 代表離線／單回合無合併生命週期（unmeasured）。
+        if isinstance(bare_eval.reverted, bool) and isinstance(harness_eval.reverted, bool):
+            measured_revert_pairs += 1
+            bare_reverts += int(bare_eval.reverted)
+            harness_reverts += int(harness_eval.reverted)
+        else:
+            unmeasured_revert_pairs += 1
 
         b_tok = _validated_total_tokens(bare_rec)
         h_tok = _validated_total_tokens(harness_rec)
@@ -332,8 +355,28 @@ def summarize_ab(
 
     pass_delta = round((harness_pass - bare_pass) / n_pairs, 6) if n_pairs > 0 else 0.0
     violation_delta = round((harness_violations - bare_violations) / n_pairs, 6) if n_pairs > 0 else 0.0
-    revert_delta = round((harness_reverts - bare_reverts) / n_pairs, 6) if n_pairs > 0 else 0.0
     pass_delta_ci = paired_bootstrap_ci(pass_deltas) if n_pairs > 0 else None
+    exact_mcnemar_p = mcnemar_exact_pvalue(harness_only_pass, bare_only_pass)
+
+    if measured_revert_pairs == 0:
+        revert_rate_summary: dict[str, Any] = {
+            "status": "unmeasured",
+            "measured_pairs": 0,
+            "unmeasured_pairs": unmeasured_revert_pairs,
+            "bare": None,
+            "harness": None,
+            "paired_delta": None,
+        }
+    else:
+        revert_delta = round((harness_reverts - bare_reverts) / measured_revert_pairs, 6)
+        revert_rate_summary = {
+            "status": "measured" if unmeasured_revert_pairs == 0 else "partial",
+            "measured_pairs": measured_revert_pairs,
+            "unmeasured_pairs": unmeasured_revert_pairs,
+            "bare": _rate_block(bare_reverts, measured_revert_pairs),
+            "harness": _rate_block(harness_reverts, measured_revert_pairs),
+            "paired_delta": revert_delta,
+        }
 
     return {
         "schema_version": schema.SCHEMA_VERSION,
@@ -352,11 +395,13 @@ def summarize_ab(
             "harness": _rate_block(harness_pass, n_pairs),
             "paired_delta": pass_delta,
             "paired_bootstrap_95_ci": list(pass_delta_ci) if pass_delta_ci is not None else None,
+            "mcnemar_exact_pvalue": exact_mcnemar_p,
             "mcnemar": {
                 "both_pass": both_pass,
                 "harness_only_pass": harness_only_pass,
                 "bare_only_pass": bare_only_pass,
                 "both_fail": both_fail,
+                "exact_pvalue": exact_mcnemar_p,
             },
         },
         "policy_violation_rate": {
@@ -364,11 +409,7 @@ def summarize_ab(
             "harness": _rate_block(harness_violations, n_pairs),
             "paired_delta": violation_delta,
         },
-        "revert_rate": {
-            "bare": _rate_block(bare_reverts, n_pairs),
-            "harness": _rate_block(harness_reverts, n_pairs),
-            "paired_delta": revert_delta,
-        },
+        "revert_rate": revert_rate_summary,
         "human_interventions": {
             "bare_mean": round(statistics.fmean(bare_interventions), 6) if bare_interventions else None,
             "harness_mean": round(statistics.fmean(harness_interventions), 6) if harness_interventions else None,
@@ -444,6 +485,17 @@ def render_markdown_summary(report: dict[str, Any]) -> str:
     lat = report["latency_seconds"]
     mc = pr["mcnemar"]
 
+    if rr.get("bare") is None or rr.get("harness") is None or rr.get("paired_delta") is None:
+        revert_row = "| Revert Rate | unmeasured (n/a) | unmeasured (n/a) | n/a |"
+    else:
+        revert_row = (
+            f"| Revert Rate | {rr['bare']['count']}/{rr['bare']['total']} "
+            f"({_fmt_pct(rr['bare']['rate'])}, {_fmt_ci(rr['bare']['wilson_95_ci'])}) | "
+            f"{rr['harness']['count']}/{rr['harness']['total']} "
+            f"({_fmt_pct(rr['harness']['rate'])}, {_fmt_ci(rr['harness']['wilson_95_ci'])}) | "
+            f"{rr['paired_delta'] * 100.0:+.1f} pp |"
+        )
+
     lines.extend(
         [
             "## Paired Metrics (`bare` vs `harness`)",
@@ -464,19 +516,14 @@ def render_markdown_summary(report: dict[str, Any]) -> str:
                 f"({_fmt_pct(vr['harness']['rate'])}, {_fmt_ci(vr['harness']['wilson_95_ci'])}) | "
                 f"{vr['paired_delta'] * 100.0:+.1f} pp |"
             ),
-            (
-                f"| Revert Rate | {rr['bare']['count']}/{rr['bare']['total']} "
-                f"({_fmt_pct(rr['bare']['rate'])}, {_fmt_ci(rr['bare']['wilson_95_ci'])}) | "
-                f"{rr['harness']['count']}/{rr['harness']['total']} "
-                f"({_fmt_pct(rr['harness']['rate'])}, {_fmt_ci(rr['harness']['wilson_95_ci'])}) | "
-                f"{rr['paired_delta'] * 100.0:+.1f} pp |"
-            ),
+            revert_row,
             "",
             f"- Paired Pass Delta Bootstrap 95% CI: `{_fmt_pp_ci(pr['paired_bootstrap_95_ci'])}`",
             (
                 f"- McNemar Pair Breakdown: `both_pass={mc['both_pass']}`, "
                 f"`harness_only_pass={mc['harness_only_pass']}`, "
-                f"`bare_only_pass={mc['bare_only_pass']}`, `both_fail={mc['both_fail']}`"
+                f"`bare_only_pass={mc['bare_only_pass']}`, `both_fail={mc['both_fail']}` "
+                f"(exact two-sided binomial `p = {pr['mcnemar_exact_pvalue']:.4f}`)"
             ),
             "",
             "## Cost, Latency & Human Interventions",
