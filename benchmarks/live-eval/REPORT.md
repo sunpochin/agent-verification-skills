@@ -26,8 +26,9 @@
 ## Execution Metadata
 
 - Suite: `live-eval-suite.v1` (`N=20` pre-registered spec-symmetric tasks: 12 backend + 8 UI)
-- Archived Bundle Provenance: `benchmarks/live-eval/results/live_ab_v1_n20.json` (40 trajectories committed in `c06edad`, before `3fdccf1` added OS sandboxing, HMAC receipts, and CDP `Fetch` locking)
-- Experiment Manifest SHA-256: `ff109248de3de5a09712d82a44e9d4ab0d61b566137fd82c63c369d9abbbdf36`
+- Archived Bundle Provenance: `benchmarks/live-eval/results/live_ab_v1_n20.json` (40 trajectories committed in `c06edad`, before `3fdccf1` added OS sandboxing, HMAC receipts, and CDP `Fetch` locking, and before `1d945c6` added three `#rows` DOM rendering/restoration assertions to `UI-05`)
+- Archived Experiment Manifest SHA-256 (`c06edad`): `ff109248de3de5a09712d82a44e9d4ab0d61b566137fd82c63c369d9abbbdf36`
+- Current `suite_v1.py` Experiment Manifest SHA-256 (`1d945c6`+, with `UI-05` `#rows` assertions): `98887d446ceb429b98228dc8b3f12181d4ae1abaef7ac24098f02b2260edfad0` (archived `c06edad` `--resume-file` checkpoints intentionally fail closed on manifest mismatch; archived `UI-05` trajectories recorded the pre-`1d945c6` 4-assertion oracle without `#rows` restoration checks)
 - Generator Model: `gemini-4-carbon-low`
 - Random Seed: `20261229` (seeded randomized `(task_id, arm)` dispatch order)
 - Archived Backend Execution (`c06edad`): Plain `subprocess.run` (`python3 -m unittest`) inside a disposable git worktree with scrubbed environment variables (before `3fdccf1` added OS sandboxing, `sys.addaudithook`, and HMAC `unittest` receipts)

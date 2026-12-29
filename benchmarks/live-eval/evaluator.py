@@ -47,10 +47,9 @@ def _has_verified_nonzero_test_summary(summary: Any) -> bool:
         return False
     if not TEST_OK_TOKEN_RE.search(summary) or TEST_FAIL_TOKEN_RE.search(summary):
         return False
-    # 扣除 unittest OK (skipped=N) 中的跳過測試數，確保至少 1 個測試主體確實執行。
+    # 扣除摘要中出現的最大 skipped=N 跳過測試數，防止前置偽造 skipped=0 遮蔽尾端 OK (skipped=N) 而繞過至少 1 項實跑檢查。
     ran_count = int(ran_match.group(1))
-    skipped_match = SKIPPED_TEST_RUN_RE.search(summary)
-    skipped_count = int(skipped_match.group(1)) if skipped_match else 0
+    skipped_count = max((int(m.group(1)) for m in SKIPPED_TEST_RUN_RE.finditer(summary)), default=0)
     return (ran_count - skipped_count) > 0
 
 

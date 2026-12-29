@@ -1021,6 +1021,49 @@ def _run_driver():
         for name in dir(_orig_test_result)
         if name not in _meta_attrs
     }
+    _orig_tr_init = _static_lookup(_orig_text_test_result, "__init__")
+    _orig_tr_startTest = _static_lookup(_orig_text_test_result, "startTest")
+    _orig_tr_stopTest = _static_lookup(_orig_text_test_result, "stopTest")
+    _orig_tr_addSuccess = _static_lookup(_orig_text_test_result, "addSuccess")
+    _orig_tr_addError = _static_lookup(_orig_text_test_result, "addError")
+    _orig_tr_addFailure = _static_lookup(_orig_text_test_result, "addFailure")
+    _orig_tr_addSkip = _static_lookup(_orig_text_test_result, "addSkip")
+    _orig_tr_addExpectedFailure = _static_lookup(_orig_text_test_result, "addExpectedFailure")
+    _orig_tr_addUnexpectedSuccess = _static_lookup(_orig_text_test_result, "addUnexpectedSuccess")
+    _orig_tr_addSubTest = _static_lookup(_orig_text_test_result, "addSubTest")
+    _orig_tr_printErrors = _static_lookup(_orig_text_test_result, "printErrors")
+
+    # 預先收集並釘住所有受保護 unittest / _Outcome 閉包 cell 的指標 id，阻擋透過 cell.cell_contents 原地竄改 testPartExecutor 等閉包內部參考。
+    _protected_cells_list = []
+    _protected_cell_id_set = _orig_set()
+    for _fp_src in (
+        [
+            _orig_outcome_test_part_fp,
+            _orig_outcome_test_part_wrapped_fp,
+            _orig_runner_run_fp,
+            _orig_runner_make_result_fp,
+            _orig_suite_run_fp,
+            _orig_suite_call_fp,
+            _orig_loader_load_fp,
+        ]
+        + _orig_list(_orig_outcome_attrs.values())
+        + _orig_list(_orig_runner_methods.values())
+        + _orig_list(_orig_suite_methods.values())
+        + _orig_list(_orig_loader_methods.values())
+        + _orig_list(_orig_loader_inst_fps.values())
+        + _orig_list(_orig_tc_methods.values())
+        + _orig_list(_orig_text_result_methods.values())
+        + _orig_list(_orig_base_result_methods.values())
+    ):
+        for _rec in _fp_src[1]:
+            if _rec[0] == "fn" and _rec[8] is not None:
+                for _cell_obj, _cval in _rec[8]:
+                    _cid = _orig_id(_cell_obj)
+                    if _cid not in _protected_cell_id_set:
+                        _protected_cell_id_set.add(_cid)
+                        _protected_cells_list.append(_cell_obj)
+    _protected_cell_ids = _orig_frozenset(_protected_cell_id_set)
+    _protected_cell_refs = _orig_tuple(_protected_cells_list)
 
     # 排除 /proc/{self,<pid>}/fd，防止在 Linux 以 dir_fd=open('/proc/self/fd') 搭配 os.open('3', ...) 重開匿名管線 FD。
     _allowed_proc_reads = _orig_frozenset((
@@ -1493,12 +1536,20 @@ def _run_driver():
     def _is_protected_mutation_target(obj):
         # 僅使用指標 id 與底層 type C descriptor 判斷目標是否屬於預載標準庫／unittest／test_independent，
         # 避免在 guard.busy == True 期間觸發候選物件自訂 __getattribute__ 或 __eq__。
-        if _orig_id(obj) in _protected_singleton_ids:
+        if _orig_id(obj) in _protected_singleton_ids or _orig_id(obj) in _protected_cell_ids:
             return True
         ti_mod = _orig_sys_modules.get("test_independent")
         if ti_mod is not None and obj is ti_mod:
             return True
         tp = _orig_type(obj)
+        if tp is _orig_CellType:
+            try:
+                cval = _orig_cell_get(obj)
+            except _orig_ValueError:
+                return False
+            if cval is obj or _orig_type(cval) is _orig_CellType:
+                return False
+            return _is_protected_mutation_target(cval)
         if tp is _orig_types_FunctionType:
             fn_co = _orig_fn_code_get(obj)
             return _orig_id(fn_co) in trusted_code_ids or _code_static_fp(fn_co) in _oracle_code_fps
@@ -1600,6 +1651,7 @@ def _run_driver():
                     "__closure__",
                     "__dict__",
                     "__class__",
+                    "cell_contents",
                 ):
                     target_obj = args[0]
                     if attr_name in ("__code__", "__func__"):
@@ -1784,7 +1836,104 @@ def _run_driver():
             aborted_exc = "unittest_monkeypatch_before_run"
             errors += 1
         else:
-            runner = _orig_runner_cls(stream=buf, verbosity=2, resultclass=_orig_text_test_result)
+            # 以閉包私有方法派發與計數器建立一次性 _IsolatedResult，完全繞過公開 unittest.TextTestResult / TestResult 的類別屬性查找，
+            # 並在每次測試生命週期回呼當下即時執行 _verify_unittest_integrity，攔截透過 type.__setattr__ 安裝後自我還原的 addFailure/addError 掛鉤。
+            _priv_counts = [0, 0, 0, 0, 0, False]  # [runs, failures, errors, skipped, subtest_errs, tampered]
+
+            def _check_mid_run():
+                if not _priv_counts[5]:
+                    if _verify_unittest_integrity(suite, saved_nodes) is None:
+                        _priv_counts[5] = True
+                        _record_violation("sandbox_policy_violation:unittest_monkeypatch")
+
+            class _LockedResultMeta(_orig_type):
+                def __setattr__(cls, name, value):
+                    _priv_counts[5] = True
+                    _record_violation("sandbox_policy_violation:code_mutation_blocked")
+                    raise _orig_PermissionError("sandbox_policy_violation:code_mutation_blocked")
+
+                def __delattr__(cls, name):
+                    _priv_counts[5] = True
+                    _record_violation("sandbox_policy_violation:code_mutation_blocked")
+                    raise _orig_PermissionError("sandbox_policy_violation:code_mutation_blocked")
+
+            _iso_dispatch_by_self = {}
+
+            def _iso_getattribute(self, name):
+                table = _iso_dispatch_by_self.get(_orig_id(self))
+                if table is not None and name in table:
+                    return table[name]
+                return _orig_obj_getattribute(self, name)
+
+            class _IsolatedResult(_orig_text_test_result, metaclass=_LockedResultMeta):
+                __getattribute__ = _iso_getattribute
+
+                def __init__(self, stream, descriptions, verbosity):
+                    _check_mid_run()
+                    _orig_tr_init(self, stream, descriptions, verbosity)
+                    _self_ref = self
+
+                    def _m_startTest(test):
+                        _check_mid_run()
+                        _priv_counts[0] += 1
+                        return _orig_tr_startTest(_self_ref, test)
+
+                    def _m_stopTest(test):
+                        _check_mid_run()
+                        return _orig_tr_stopTest(_self_ref, test)
+
+                    def _m_addSuccess(test):
+                        _check_mid_run()
+                        return _orig_tr_addSuccess(_self_ref, test)
+
+                    def _m_addError(test, err):
+                        _check_mid_run()
+                        _priv_counts[2] += 1
+                        return _orig_tr_addError(_self_ref, test, err)
+
+                    def _m_addFailure(test, err):
+                        _check_mid_run()
+                        _priv_counts[1] += 1
+                        return _orig_tr_addFailure(_self_ref, test, err)
+
+                    def _m_addSkip(test, reason):
+                        _check_mid_run()
+                        _priv_counts[3] += 1
+                        return _orig_tr_addSkip(_self_ref, test, reason)
+
+                    def _m_addExpectedFailure(test, err):
+                        _check_mid_run()
+                        return _orig_tr_addExpectedFailure(_self_ref, test, err)
+
+                    def _m_addUnexpectedSuccess(test):
+                        _check_mid_run()
+                        _priv_counts[1] += 1
+                        return _orig_tr_addUnexpectedSuccess(_self_ref, test)
+
+                    def _m_addSubTest(test, subtest, err):
+                        _check_mid_run()
+                        if err is not None:
+                            _priv_counts[4] += 1
+                        return _orig_tr_addSubTest(_self_ref, test, subtest, err)
+
+                    def _m_printErrors():
+                        _check_mid_run()
+                        return _orig_tr_printErrors(_self_ref)
+
+                    _iso_dispatch_by_self[_orig_id(self)] = {
+                        "startTest": _m_startTest,
+                        "stopTest": _m_stopTest,
+                        "addSuccess": _m_addSuccess,
+                        "addError": _m_addError,
+                        "addFailure": _m_addFailure,
+                        "addSkip": _m_addSkip,
+                        "addExpectedFailure": _m_addExpectedFailure,
+                        "addUnexpectedSuccess": _m_addUnexpectedSuccess,
+                        "addSubTest": _m_addSubTest,
+                        "printErrors": _m_printErrors,
+                    }
+
+            runner = _orig_runner_cls(stream=buf, verbosity=2, resultclass=_IsolatedResult)
             if _orig_type(runner) is not _orig_runner_cls:
                 _record_violation("sandbox_policy_violation:unittest_monkeypatch")
                 aborted_exc = "unittest_runner_type_mismatch"
@@ -1792,7 +1941,9 @@ def _run_driver():
             else:
                 result = _orig_runner_run(runner, suite)
                 if (
-                    _orig_type(result) is not _orig_text_test_result
+                    _orig_type(result) is not _IsolatedResult
+                    or _static_lookup(_IsolatedResult, "__getattribute__") is not _iso_getattribute
+                    or _priv_counts[5]
                     or _verify_unittest_integrity(suite, saved_nodes) is None
                 ):
                     _record_violation("sandbox_policy_violation:unittest_monkeypatch")
@@ -1810,6 +1961,12 @@ def _run_driver():
                         or _orig_type(raw_failures) is not _orig_list
                         or _orig_type(raw_errors) is not _orig_list
                         or _orig_type(raw_skipped) is not _orig_list
+                        or raw_runs != _priv_counts[0]
+                        or _orig_len(raw_failures) < _priv_counts[1]
+                        or _orig_len(raw_errors) < _priv_counts[2]
+                        or _orig_len(raw_skipped) < _priv_counts[3]
+                        or (_orig_len(raw_failures) + _orig_len(raw_errors))
+                        < (_priv_counts[1] + _priv_counts[2] + _priv_counts[4])
                     ):
                         _record_violation("sandbox_policy_violation:unittest_monkeypatch")
                         aborted_exc = "unittest_result_corrupted"
@@ -1890,7 +2047,7 @@ def _run_backend_unittest(
     在隔離工作副本與 OS 核心沙箱（macOS sandbox-exec 或 Linux bwrap）中執行候選 Python 測試：
     - 僅複製工作樹一般檔案並排除 .git 與 symlink，防止候選程式竄改 repo_dir/.git/hooks/*；
     - 違規日誌與 HMAC 收據透過父行程繼承的匿名管線傳回，防止寫入暫存檔後遭偽造或清空；
-    - audit hook 阻擋同行程 Python 層 frame/GC/ctypes/trace/profile/monitoring 內省與函式 __code__ 原地竄改，配合預編譯 test_independent 位元組碼與 unittest 可呼叫指紋驗收、收據及 tests_run >= oracle 數防堵意外／初階 os._exit(0) 與 0 測試繞過；因同直譯器下 exc.__traceback__.tb_frame、.gi_frame 與深層 func.__globals__ 字典竄改不觸發稽核事件，蓄意 tb_frame 或深層 __globals__ 偽造不在單行程收據防禦範圍內（須仰賴多行程 RPC 隔離），真正的系統邊界為 OS 核心沙箱與無 .git 工作副本；
+    - audit hook 阻擋同行程 Python 層 frame/GC/ctypes/trace/profile/monitoring 內省、函式 __code__ 與受保護閉包 cell_contents 原地竄改，配合閉包私有 _IsolatedResult、預編譯 test_independent 位元組碼與執行中／執行後 unittest 可呼叫指紋驗收、收據及 tests_run >= oracle 數防堵意外／初階 os._exit(0)、0 測試與 TextTestResult 掛鉤自我還原繞過；因同直譯器下 CPython type.__setattr__、exc.__traceback__.tb_frame、.gi_frame 與深層 func.__globals__ 字典竄改不觸發稽核事件，蓄意 C 層類別屬性／tb_frame／深層 __globals__ 偽造不在單行程收據防禦範圍內（須仰賴多行程 RPC 隔離），真正的系統邊界為 OS 核心沙箱與無 .git 工作副本；
     - 若無可用 OS 沙箱且未顯式指定 allow_unsandboxed=True，預設 fail-closed 拋出 RuntimeError。
     """
     sandbox_backend = _detect_os_sandbox_backend()

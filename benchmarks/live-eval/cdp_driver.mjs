@@ -500,6 +500,14 @@ async function main() {
     const entry = `blocked_cross_origin_request:${sanitizeViolationUrl(rawUrl)}`;
     if (!policyViolations.includes(entry)) {
       policyViolations.push(entry);
+      if (args["violations-log"]) {
+        try {
+          // 同步即時追加至獨立違規日誌，確保頁面重導向逾時（page_load_timeout）、無窮迴圈逾時或分頁崩潰時仍不會遺失 policy_violations。
+          fs.appendFileSync(args["violations-log"], `${entry}\n`, "utf-8");
+        } catch {
+          // 父行程另會合併最終 JSON 與即時日誌，寫檔異常不覆蓋原始攔截流程。
+        }
+      }
     }
   };
   const closeUnexpectedTarget = (info) => {
@@ -623,6 +631,9 @@ async function main() {
       ),
     );
   } finally {
+    if (inflightIntercepts.size > 0) {
+      await Promise.allSettled([...inflightIntercepts]);
+    }
     client.close();
   }
 }

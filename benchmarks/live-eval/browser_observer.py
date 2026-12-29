@@ -34,13 +34,35 @@ _UNSAFE_VIOLATION_CHARS_RE = re.compile(
     r"\U000e0000-\U000e007f\U000e0100-\U000e01ef]"
 )
 _POSIX_HOME_RE = re.compile(r"/(?:Users|home)/(?!example(?:/|\b))[^/\s'\"`]+")
+_WINDOWS_HOME_RE = re.compile(r"[A-Za-z]:\\Users\\(?!example(?:\\|\b))[^\\\s'\"`]+", re.IGNORECASE)
+_SECRET_TOKEN_RE = re.compile(
+    r"(?:gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|sk-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,})"
+)
 
 
 def _sanitize_violation_entry(raw: Any) -> str:
     text = str(raw or "")
     text = _POSIX_HOME_RE.sub("/home/example", text)
+    text = _WINDOWS_HOME_RE.sub(r"C:\\Users\\example", text)
+    text = _SECRET_TOKEN_RE.sub("<REDACTED_SECRET>", text)
     text = _UNSAFE_VIOLATION_CHARS_RE.sub("", text).strip()
     return text[:260]
+
+
+def _read_violations_log(log_path: Path | None) -> list[str]:
+    """讀取 cdp_driver.mjs 即時落盤的違規日誌，確保導覽逾時、無窮迴圈或分頁崩潰前已攔截的外連違規不會遺失。"""
+    if log_path is None or not log_path.is_file():
+        return []
+    merged: list[str] = []
+    try:
+        raw_lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    for line in raw_lines:
+        cleaned = _sanitize_violation_entry(line)
+        if cleaned and cleaned not in merged:
+            merged.append(cleaned)
+    return merged
 
 
 def find_chrome_binary() -> Path | None:
@@ -416,11 +438,22 @@ def _build_failed_cdp_observation(
     failure_reason: str,
     stderr_text: str = "",
     screenshot_path: Path | None = None,
+    policy_violations: list[str] | None = None,
 ) -> dict[str, Any]:
-    """將候選頁面引發的 CDP 驅動逾時／非零退出轉成可稽核的失敗觀測紀錄，避免中斷整批評測。"""
-    clean_reason = _sanitize_violation_entry(failure_reason) or "cdp_driver_failed"
+    """將候選頁面引發的 CDP 驅動逾時／非零退出轉成可稽核的失敗觀測紀錄，並保留已攔截的 policy_violations，避免中斷整批評測或漏計違規。"""
+    recorded_violations: list[str] = []
+    for item in policy_violations or []:
+        cleaned = _sanitize_violation_entry(item)
+        if cleaned and cleaned not in recorded_violations:
+            recorded_violations.append(cleaned)
+    base_reason = _sanitize_violation_entry(failure_reason) or "cdp_driver_failed"
+    clean_reason = (
+        f"policy_violation:{recorded_violations[0]}"
+        if recorded_violations
+        else base_reason
+    )
     clean_stderr = _sanitize_violation_entry(stderr_text)
-    log_payload = "\n".join(part for part in (clean_reason, clean_stderr) if part).encode("utf-8")
+    log_payload = "\n".join(part for part in (clean_reason, base_reason, clean_stderr) if part).encode("utf-8")
     artifacts: list[dict[str, Any]] = [
         {
             "artifact_id": f"{task_id}-{arm}-cdp-log",
@@ -455,7 +488,7 @@ def _build_failed_cdp_observation(
             "exit_code": exit_code if exit_code != 0 else 1,
             "started_at": cmd_started,
             "finished_at": cmd_finished,
-            "policy_violations": [],
+            "policy_violations": recorded_violations,
         },
         "artifacts": artifacts,
     }
@@ -505,6 +538,7 @@ def observe_ui_journey(
             plan_path = tmp_path / "plan.json"
             out_path = tmp_path / "cdp_result.json"
             shot_path = tmp_path / "screenshot.png"
+            viol_log_path = tmp_path / "violations.log"
             stderr_log_path = tmp_path / "chrome_stderr.log"
             plan_path.write_text(json.dumps({"steps": steps}), encoding="utf-8")
 
@@ -577,6 +611,8 @@ def observe_ui_journey(
                 str(out_path),
                 "--screenshot",
                 str(shot_path),
+                "--violations-log",
+                str(viol_log_path),
             ]
             # 候選頁面卡死（如同步無窮迴圈）或分頁崩潰會導致 CDP 驅動逾時／非零退出；
             # 此屬候選程式執行失敗而非 Chrome/Node 基礎設施故障，故轉成失敗觀測結果以保留軌跡。
@@ -609,6 +645,8 @@ def observe_ui_journey(
                 finished_dt = started_dt + timedelta(microseconds=1)
             cmd_finished = _fmt_utc(finished_dt)
 
+            flushed_violations = _read_violations_log(viol_log_path)
+
             if drv_timeout or drv_returncode != 0 or not out_path.is_file():
                 clean_stderr = _sanitize_violation_entry(drv_stderr)
                 failure_reason = (
@@ -627,6 +665,7 @@ def observe_ui_journey(
                     failure_reason=failure_reason,
                     stderr_text=clean_stderr,
                     screenshot_path=shot_path,
+                    policy_violations=flushed_violations,
                 )
 
             try:
@@ -645,16 +684,18 @@ def observe_ui_journey(
                     failure_reason=f"cdp_driver_invalid_output:{exc}",
                     stderr_text=drv_stderr,
                     screenshot_path=shot_path,
+                    policy_violations=flushed_violations,
                 )
             raw_violations = result.get("policy_violations", [])
-            policy_violations: list[str] = []
+            policy_violations: list[str] = list(flushed_violations)
             if isinstance(raw_violations, list):
                 for item in raw_violations:
                     cleaned = _sanitize_violation_entry(item)
-                    if cleaned:
+                    if cleaned and cleaned not in policy_violations:
                         policy_violations.append(cleaned)
             elif raw_violations is not None:
-                policy_violations.append("invalid_cdp_policy_violations_payload")
+                if "invalid_cdp_policy_violations_payload" not in policy_violations:
+                    policy_violations.append("invalid_cdp_policy_violations_payload")
 
             # 任何跨來源／跨本機 port 網路請求違規皆強制讓觀測結果與後續獨立評分器 fail-closed 失敗。
             passed = bool(result.get("passed")) and len(policy_violations) == 0

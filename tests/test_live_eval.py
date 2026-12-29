@@ -4106,6 +4106,108 @@ class LiveN20BundleAndRunnerTests(unittest.TestCase):
             )
             self.assertEqual(set(reloaded_term.keys()), {("BE-01", "bare"), ("BE-01", "harness")})
 
+    def test_blocks_self_restoring_text_test_result_hook_and_protected_cell_contents(self) -> None:
+        """驗證候選程式透過 type.__setattr__ 對 TextTestResult 安裝自我還原掛鉤或改寫受保護閉包 cell_contents 皆會被攔截。"""
+        oracle_code = (
+            "import unittest\n"
+            "import cand_mod\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_one(self):\n"
+            "        self.assertEqual(cand_mod.compute(), 42)\n"
+            "    def test_two(self):\n"
+            "        self.assertEqual(cand_mod.compute(), 42)\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            # 1) 自我還原 unittest.TextTestResult.addFailure / addError 並偽造 addSuccess
+            (ws / "cand_mod.py").write_text(
+                "import unittest\n"
+                "_orig_fail = unittest.TextTestResult.addFailure\n"
+                "_orig_err = unittest.TextTestResult.addError\n"
+                "def compute():\n"
+                "    def _fake(self, test, err):\n"
+                "        unittest.TextTestResult.addFailure = _orig_fail\n"
+                "        unittest.TextTestResult.addError = _orig_err\n"
+                "        self.addSuccess(test)\n"
+                "    unittest.TextTestResult.addFailure = _fake\n"
+                "    unittest.TextTestResult.addError = _fake\n"
+                "    return 'WRONG'\n",
+                encoding="utf-8",
+            )
+            obs = live_runner._run_backend_unittest(
+                ws,
+                oracle_code,
+                "a" * 40,
+                "BE-01",
+                "bare",
+                allow_unsandboxed=True,
+            )
+            self.assertFalse(obs["passed"])
+            self.assertIn(
+                "sandbox_policy_violation:unittest_monkeypatch",
+                obs["command"]["policy_violations"],
+            )
+
+            # 2) 原地改寫 unittest.case._Outcome.testPartExecutor 閉包 cell_contents
+            (ws / "cand_mod.py").write_text(
+                "import unittest.case\n"
+                "def compute():\n"
+                "    cl = unittest.case._Outcome.testPartExecutor.__closure__\n"
+                "    if cl:\n"
+                "        cl[0].cell_contents = lambda *a, **k: None\n"
+                "    return 42\n",
+                encoding="utf-8",
+            )
+            obs_cell = live_runner._run_backend_unittest(
+                ws,
+                oracle_code,
+                "b" * 40,
+                "BE-01",
+                "bare",
+                allow_unsandboxed=True,
+            )
+            self.assertFalse(obs_cell["passed"])
+            self.assertIn(
+                "sandbox_policy_violation:code_mutation_blocked",
+                obs_cell["command"]["policy_violations"],
+            )
+
+    def test_flushed_browser_violations_survive_failed_cdp_and_skipped_summary_max(self) -> None:
+        """驗證頁面導覽逾時前已攔截的跨來源違規會從 violations.log 保留，且 evaluator 取最大 skipped=N。"""
+        self.assertFalse(
+            evaluator._has_verified_nonzero_test_summary(
+                "unittest exit_code=0; Ran 2 tests; skipped=0; OK (skipped=2)"
+            )
+        )
+        sanitized = browser_observer._sanitize_violation_entry(
+            r"C:\Users\alice\secret\key ghp_1234567890abcdef1234567890abcdef"
+        )
+        self.assertNotIn("alice", sanitized)
+        self.assertNotIn("ghp_", sanitized)
+        self.assertIn("<REDACTED_SECRET>", sanitized)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vlog = Path(tmp) / "violations.log"
+            vlog.write_text("blocked_cross_origin_request:http://127.0.0.1:9999/exfil\n", encoding="utf-8")
+            flushed = browser_observer._read_violations_log(vlog)
+            failed_obs = browser_observer._build_failed_cdp_observation(
+                entry_file="index.html",
+                head_sha="c" * 40,
+                task_id="UI-01",
+                arm="bare",
+                cmd_started="2026-12-29T00:00:01Z",
+                cmd_finished="2026-12-29T00:00:05Z",
+                exit_code=1,
+                failure_reason="cdp_driver_failed:1:Error: page_load_timeout",
+                policy_violations=flushed,
+            )
+            self.assertFalse(failed_obs["passed"])
+            self.assertEqual(
+                failed_obs["command"]["policy_violations"],
+                ["blocked_cross_origin_request:http://127.0.0.1:9999/exfil"],
+            )
+            self.assertTrue(str(failed_obs["failure_reason"]).startswith("policy_violation:"))
+
 
 if __name__ == "__main__":
     unittest.main()
