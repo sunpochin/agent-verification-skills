@@ -473,6 +473,9 @@ def run_under_landlock(
     allow_no_net_enforcement: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     """透過獨立 helper 子行程落鎖 Landlock 並 execve 目標 argv（不使用多執行緒易死鎖的 preexec_fn，且強制 start_new_session）。"""
+    # 與 generate_bwrap_argv 一致，先拒絕裸字串等非 list/tuple 型別，避免被逐字拆解成 argv。
+    if not isinstance(command, (list, tuple)):
+        raise TypeError("command must be a list or tuple of strings")
     if not command or not all(isinstance(tok, str) and tok for tok in command):
         raise ValueError("command must be a non-empty sequence of non-empty strings")
 

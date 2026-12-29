@@ -164,8 +164,8 @@ INVISIBLE_UNICODE_RE = re.compile(
     r"[\u200b-\u200d\u2060-\u2064\ufeff\u00ad\u034f\u180e\U000e0000-\U000e007f\U000e0100-\U000e01ef]"
 )
 CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f\u0080-\u009f]")
-# 命令與 argv 參數可包含合法換行 (\n) 與 Tab (\t)，但仍必須封鎖 \x00、\r、ESC 與其餘 C0/C1 控制碼。
-COMMAND_CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u0080-\u009f]")
+# 命令與 argv 參數可包含合法換行 (\n) 與 Tab (\t)，但仍必須封鎖 \x00、\r (\x0d)、ESC 與其餘 C0/C1 控制碼。
+COMMAND_CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f\u0080-\u009f]")
 
 # 拒絕反斜線、引號、分號與 shell/Scheme 注入字元；保留一般資料夾可能出現的空白與括號，並由輸出層額外跳脫。
 FORBIDDEN_PATH_CHAR_RE = re.compile(r'["\'\\;`$<>|*?\r\n]')
@@ -662,8 +662,6 @@ def validate_policy_dict(
         for rel in DEFAULT_HOME_SECRET_SUBPATHS:
             system_and_home_secrets.append(f"{base}/{rel}")
 
-    effective_secrets = candidate.effective_denied_secret_paths()
-
     def _is_home_or_ancestor(path: str) -> bool:
         return any(_is_path_within_or_equal(hdir, path) for hdir in home_targets)
 
@@ -720,7 +718,9 @@ def validate_policy_dict(
             errors.append(f"writable_paths[{idx}]: overlaps protected secret path")
 
     if candidate.proxy_socket is not None:
-        if _is_home_or_ancestor(candidate.proxy_socket):
+        if candidate.proxy_socket.casefold() in _SHARED_TMP_ROOTS_CF:
+            errors.append("proxy_socket: must be a dedicated socket file path, not shared /tmp")
+        elif _is_home_or_ancestor(candidate.proxy_socket):
             errors.append("proxy_socket: must not equal or contain home_dir")
         elif _is_path_within_or_equal(candidate.proxy_socket, SANDBOX_HOME_DIR):
             errors.append("proxy_socket: must not collide with /tmp/sandbox-home")

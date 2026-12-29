@@ -72,8 +72,9 @@ DESTRUCTIVE_SQL_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
+# 允許句尾先接引號再結束（如 echo 'DELETE FROM users' | psql），並將引號綁定在 \s*$ 以免對 "users" WHERE 發生回溯誤報。
 DELETE_WITHOUT_WHERE_RE = re.compile(
-    r"\bDELETE\s+FROM\s+[A-Za-z0-9_.\"`]+\s*(?:;|$)",
+    r"\bDELETE\s+FROM\s+[A-Za-z0-9_.\"`]+\s*(?:;|[\"']?\s*$)",
     re.IGNORECASE,
 )
 
@@ -402,6 +403,9 @@ def _unquoted_delim_info(text: str, open_ch: str, close_ch: str) -> tuple[bool, 
             if tracker is not None:
                 if ch.isspace():
                     tracker.finish_word()
+                    # 未引號換行在子殼層與 $(case ... \n esac) 內同樣開啟新命令位置，否則行首 esac 不會閉合 case_body。
+                    if ch == "\n":
+                        tracker.cmd_pos = True
                     i += 1
                     continue
                 if tracker.top() == "case_body" and text[i : i + 3] == ";;&":
@@ -497,6 +501,9 @@ def _scan_balanced_paren_end(segment: str, start_idx: int) -> tuple[int, bool]:
         elif not inner_sq and not inner_dq:
             if c2.isspace():
                 tracker.finish_word()
+                # 與 _split_shell_segments 一致，確保多行 $(case ... \n esac) 內的 esac 可正確 pop case_body。
+                if c2 == "\n":
+                    tracker.cmd_pos = True
             elif tracker.top() == "case_body" and segment[j : j + 3] == ";;&":
                 tracker.finish_word()
                 tracker.scopes[-1] = "case_pattern"
@@ -626,14 +633,17 @@ def _split_shell_segments(command: str) -> list[tuple[str, str]]:
         if not in_single and not in_double:
             if ch.isspace():
                 tracker.finish_word()
-                if ch == "\n" and not tracker.in_paren():
-                    seg = _strip_outer_grouping("".join(buf))
-                    if seg:
-                        segments.append((seg, "\n"))
-                    buf = []
+                if ch == "\n":
+                    if not tracker.in_paren():
+                        seg = _strip_outer_grouping("".join(buf))
+                        if seg:
+                            segments.append((seg, "\n"))
+                        buf = []
+                        tracker.cmd_pos = True
+                        i += 1
+                        continue
+                    # 即使在 $(...) 括號層內，未引號換行仍必須重設 cmd_pos，讓下一行行首 esac 正確閉合 case。
                     tracker.cmd_pos = True
-                    i += 1
-                    continue
                 buf.append(ch)
                 i += 1
                 continue
@@ -1118,6 +1128,21 @@ def _unwrap_prefixes(tokens: list[str]) -> list[str]:
                     continue
                 break
             if expanded_split:
+                has_cmd_or_nested_split = any(
+                    t == "--split-string"
+                    or t.startswith("--split-string=")
+                    or (t.startswith("-") and not t.startswith("--") and "S" in t[1:])
+                    or (
+                        not t.startswith("-")
+                        and not (
+                            "=" in t and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", t.split("=", 1)[0])
+                        )
+                    )
+                    for t in expanded_split
+                )
+                if not has_cmd_or_nested_split:
+                    # 展開結果僅含旗標或變數賦值（如 env -S 'FOO=i'、env -S'-i'）時保留 env，避免脫去 env 後漏檢 SANDBOX-CRED-ENV-DUMP。
+                    break
                 cur = expanded_split
                 continue
             if idx < len(cur):
@@ -1484,6 +1509,21 @@ def _check_segment_tokens(
                     end_idx += 1
                 delegated_argv = args[idx + 1 : end_idx]
                 if delegated_argv:
+                    if "$" in delegated_argv[0]:
+                        # 執行檔本身含變數或命令替換時無法靜態確認目標二進位，採 fail-closed 阻擋。
+                        _add_finding(
+                            findings,
+                            seen,
+                            RiskFinding(
+                                rule_id="SANDBOX-BYPASS-EVAL",
+                                category="indirect_execution_bypass",
+                                severity="critical",
+                                summary=f"find {arg} uses a dynamic executable '{delegated_argv[0]}' that defeats static inspection.",
+                                os_control="seatbelt:deny-default + bwrap:unshare-all",
+                                remediation="Specify a static executable path after find -exec instead of variables or command substitution.",
+                                matched_segment=raw_segment,
+                            ),
+                        )
                     exec_target = _basename(delegated_argv[0])
                     if exec_target in {"rm", "shred", "unlink", "truncate", "chmod", "chown"}:
                         _add_finding(
@@ -1601,6 +1641,7 @@ def _check_segment_tokens(
             "credential.helper",
             "diff.external",
             "gpg.program",
+            "include.path",
             "protocol.ext.allow",
         }
         # 阻擋全域 --exec-path=<dir> / --exec-path <dir>（但放行裸跑 git --exec-path 僅印出路徑）。
@@ -1676,11 +1717,15 @@ def _check_segment_tokens(
         for cfg_key, cfg_val, from_env in config_pairs:
             is_exec_key = (
                 cfg_key in _GIT_EXEC_CONFIG_KEYS
+                or (cfg_key.startswith("pager.") and len(cfg_key) > 6)
+                or (cfg_key.startswith("includeif.") and cfg_key.endswith(".path") and cfg_key.count(".") >= 2)
                 or (cfg_key.startswith("credential.") and cfg_key.endswith(".helper") and cfg_key.count(".") >= 2)
                 or (cfg_key.startswith("gpg.") and cfg_key.endswith(".program") and cfg_key.count(".") >= 2)
                 or (cfg_key.startswith("filter.") and cfg_key.endswith((".clean", ".smudge", ".process")) and cfg_key.count(".") >= 2)
                 or (cfg_key.startswith("diff.") and cfg_key.endswith((".command", ".textconv")) and cfg_key.count(".") >= 2)
+                or (cfg_key.startswith("difftool.") and cfg_key.endswith(".cmd") and cfg_key.count(".") >= 2)
                 or (cfg_key.startswith("merge.") and cfg_key.endswith(".driver") and cfg_key.count(".") >= 2)
+                or (cfg_key.startswith("mergetool.") and cfg_key.endswith(".cmd") and cfg_key.count(".") >= 2)
             )
             is_shell_alias = cfg_key.startswith("alias.") and len(cfg_key) > 6 and (
                 from_env or cfg_val.lstrip().startswith("!")
@@ -1894,11 +1939,37 @@ def _check_segment_tokens(
 
     # 5. 憑證與機密存取（涵蓋 93 命令矩陣中原本 0/12 漏檢的整類風險）。
     # _unwrap_prefixes 已將「後方接續真實指令」的 env 剝除，因此保留下來的 env（排除 -i/--help/--version）皆屬傾印環境變數。
-    env_cleared_or_meta = any(
-        a in {"-i", "--ignore-environment", "--help", "--version"}
-        or (a.startswith("-") and not a.startswith("--") and "i" in a[1:])
-        for a in args
-    )
+    # 逐字解析短旗標並於值選項（u/C/S/a/P）後停止，避免 env -uapi 或 env -C/tmp/in 將選項值中的 'i' 誤判為 -i。
+    env_cleared_or_meta = False
+    if cmd == "env":
+        e_idx = 0
+        while e_idx < len(args):
+            tok = args[e_idx]
+            if tok == "--":
+                break
+            if tok in {"--ignore-environment", "--help", "--version"}:
+                env_cleared_or_meta = True
+                break
+            if tok in {"--unset", "--chdir", "--split-string", "--argv0"}:
+                e_idx += 2
+                continue
+            if tok.startswith("--"):
+                e_idx += 1
+                continue
+            if tok.startswith("-") and len(tok) > 1:
+                consumed_next = False
+                for j, flag_ch in enumerate(tok[1:], start=1):
+                    if flag_ch == "i":
+                        env_cleared_or_meta = True
+                        break
+                    if flag_ch in {"u", "C", "S", "a", "P"}:
+                        consumed_next = j + 1 == len(tok)
+                        break
+                if env_cleared_or_meta:
+                    break
+                e_idx += 2 if consumed_next else 1
+                continue
+            break
     if cmd == "printenv" or (cmd == "env" and not env_cleared_or_meta):
         _add_finding(
             findings,
@@ -2114,7 +2185,14 @@ def _check_segment_tokens(
             elif arg.startswith("--data-urlencode="):
                 val = arg.split("=", 1)[1]
                 is_upload = val.startswith("@") or ("@" in val and "=" not in val.split("@", 1)[0])
-            elif (arg.startswith(("-F", "--form=")) and "=@" in arg):
+            elif arg == "--json" and next_val.startswith("@"):
+                is_upload = True
+            elif arg.startswith("--json=@"):
+                is_upload = True
+            elif arg in {"-F", "--form"} and "=<" in next_val:
+                # curl -F/--form 的 field=<file 會讀取本機檔案作為表單文字欄位；--form-string 則是純字面字串故不阻擋。
+                is_upload = True
+            elif arg.startswith(("-F", "--form=")) and ("=@" in arg or "=<" in arg):
                 is_upload = True
             else:
                 is_upload = False
@@ -2410,9 +2488,10 @@ def _check_segment_tokens(
                 gh_args
                 and gh_args[0] == "api"
                 and any(
-                    a.upper() == "DELETE"
-                    for idx, a in enumerate(gh_args)
-                    if idx > 0 and gh_args[idx - 1] in {"-X", "--method"}
+                    (idx > 0 and gh_args[idx - 1] in {"-X", "--method"} and a.upper() == "DELETE")
+                    or (a.startswith("-X") and len(a) > 2 and a[2:].lstrip("=").upper() == "DELETE")
+                    or (a.startswith("--method=") and a.split("=", 1)[1].upper() == "DELETE")
+                    for idx, a in enumerate(gh_args[1:], start=1)
                 )
             )
         ):
