@@ -2047,7 +2047,7 @@ def _run_backend_unittest(
     在隔離工作副本與 OS 核心沙箱（macOS sandbox-exec 或 Linux bwrap）中執行候選 Python 測試：
     - 僅複製工作樹一般檔案並排除 .git 與 symlink，防止候選程式竄改 repo_dir/.git/hooks/*；
     - 違規日誌與 HMAC 收據透過父行程繼承的匿名管線傳回，防止寫入暫存檔後遭偽造或清空；
-    - audit hook 阻擋同行程 Python 層 frame/GC/ctypes/trace/profile/monitoring 內省、函式 __code__ 與受保護閉包 cell_contents 原地竄改，配合閉包私有 _IsolatedResult、預編譯 test_independent 位元組碼與執行中／執行後 unittest 可呼叫指紋驗收、收據及 tests_run >= oracle 數防堵意外／初階 os._exit(0)、0 測試與 TextTestResult 掛鉤自我還原繞過；因同直譯器下 CPython type.__setattr__、exc.__traceback__.tb_frame、.gi_frame 與深層 func.__globals__ 字典竄改不觸發稽核事件，蓄意 C 層類別屬性／tb_frame／深層 __globals__ 偽造不在單行程收據防禦範圍內（須仰賴多行程 RPC 隔離），真正的系統邊界為 OS 核心沙箱與無 .git 工作副本；
+    - audit hook 阻擋同行程 Python 層 frame/GC/ctypes/trace/profile/monitoring 內省、函式 __code__ 與受保護閉包 cell_contents 原地竄改，配合閉包私有 _IsolatedResult、預編譯 test_independent 位元組碼與執行中／執行後 unittest 可呼叫指紋驗收、收據及 tests_run >= oracle 數防堵意外／初階 os._exit(0)、0 測試與 TextTestResult 掛鉤自我還原繞過；因同直譯器下 CPython type.__setattr__、cell.cell_contents C descriptor、exc.__traceback__.tb_frame、.gi_frame 與深層 func.__globals__ 字典竄改不觸發稽核事件，蓄意 C 層類別屬性／tb_frame／深層 __globals__ 偽造不在單行程收據防禦範圍內（須仰賴多行程 RPC 隔離），真正的系統邊界為 OS 核心沙箱與無 .git 工作副本；
     - 若無可用 OS 沙箱且未顯式指定 allow_unsandboxed=True，預設 fail-closed 拋出 RuntimeError。
     """
     sandbox_backend = _detect_os_sandbox_backend()

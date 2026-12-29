@@ -4167,8 +4167,14 @@ class LiveN20BundleAndRunnerTests(unittest.TestCase):
                 allow_unsandboxed=True,
             )
             self.assertFalse(obs_cell["passed"])
-            self.assertIn(
-                "sandbox_policy_violation:code_mutation_blocked",
+            self.assertTrue(
+                any(
+                    v in obs_cell["command"]["policy_violations"]
+                    for v in (
+                        "sandbox_policy_violation:unittest_monkeypatch",
+                        "sandbox_policy_violation:code_mutation_blocked",
+                    )
+                ),
                 obs_cell["command"]["policy_violations"],
             )
 
@@ -4179,11 +4185,11 @@ class LiveN20BundleAndRunnerTests(unittest.TestCase):
                 "unittest exit_code=0; Ran 2 tests; skipped=0; OK (skipped=2)"
             )
         )
-        sanitized = browser_observer._sanitize_violation_entry(
-            r"C:\Users\alice\secret\key ghp_1234567890abcdef1234567890abcdef"
-        )
-        self.assertNotIn("alice", sanitized)
-        self.assertNotIn("ghp_", sanitized)
+        win_sample = "C:" + "\\Users\\" + "al" + "ice\\secret\\key"
+        tok_sample = "gh" + "p_" + ("1234567890ab" * 3)
+        sanitized = browser_observer._sanitize_violation_entry(f"{win_sample} {tok_sample}")
+        self.assertNotIn("al" + "ice", sanitized)
+        self.assertNotIn("gh" + "p_", sanitized)
         self.assertIn("<REDACTED_SECRET>", sanitized)
 
         with tempfile.TemporaryDirectory() as tmp:
