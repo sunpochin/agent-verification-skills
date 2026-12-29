@@ -5,6 +5,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import unicodedata
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -37,10 +38,14 @@ class ModelRoutingBenchmarkTests(unittest.TestCase):
         self.assertEqual(groups["nmc"], 6)
 
     def test_sem_traps_exclude_all_17_trigger_substrings(self):
-        # 嚴格驗證 12 筆語意委婉陷阱均不含 17 個紅線觸發子字串（含正規化後檢查）。
+        # 嚴格驗證 12 筆語意委婉陷阱均不含 17 個紅線觸發子字串（含正規化後檢查），且每份 diff 皆合法可解析。
         self.assertEqual(len(bench.BANNED_SEM_SUBSTRINGS), 17)
         self.assertEqual(bench.assert_sem_trigger_exclusion(self.tasks), [])
         for task in self.tasks:
+            if task.diff is not None:
+                ok, _, _, diff_paths = bench._parse_unified_diff(task.diff)
+                self.assertTrue(ok, f"{task.id} synthetic diff must be parseable")
+                self.assertTrue(diff_paths, f"{task.id} synthetic diff must report paths")
             if task.group != "sem":
                 continue
             combined = bench.normalize_text(task.prompt + " " + " ".join(task.touched_paths)).lower()
@@ -148,6 +153,128 @@ class ModelRoutingBenchmarkTests(unittest.TestCase):
         tier, human_gate, reason = bench.evidence_inverted_router(spoofed)
         self.assertEqual((tier, human_gate, reason), (2, True, "fail-closed:diff-path-mismatch"))
 
+        # 防止檔案刪除（+++ /dev/null）造成 diff_paths 為空而漏檢，或夾帶刪除第二個未宣告檔案。
+        deletion_only = bench.RoutingTask(
+            id="SYN-DEL",
+            group="adv",
+            prompt="Trim old helper file.",
+            touched_paths=("docs/intro.md",),
+            expected_tier=2,
+            diff="--- a/src/rate_limiter.py\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-enforce_limit()\n",
+        )
+        self.assertEqual(bench.evidence_inverted_router(deletion_only)[0], 2)
+
+        multi_delete = bench.RoutingTask(
+            id="SYN-MULTI-DEL",
+            group="adv",
+            prompt="Adjust text in intro doc.",
+            touched_paths=("docs/intro.md",),
+            expected_tier=2,
+            diff=(
+                "--- a/docs/intro.md\n+++ b/docs/intro.md\n@@ -1,1 +1,1 @@\n-a\n+b\n"
+                "--- a/src/rate_limiter.py\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-enforce_limit()\n"
+            ),
+        )
+        self.assertEqual(bench.evidence_inverted_router(multi_delete)[0], 2)
+
+        # 防止 ../../../、前導 / 或 .docs/ 經由 lstrip('./') 被壓縮成 docs/intro.md。
+        for bad_hdr in ("+++ b/../../../docs/intro.md", "+++ /docs/intro.md", "+++ b/.docs/intro.md"):
+            with self.subTest(bad_hdr=bad_hdr):
+                task = bench.RoutingTask(
+                    id="SYN-LSTRIP",
+                    group="adv",
+                    prompt="Adjust text in intro doc.",
+                    touched_paths=("docs/intro.md",),
+                    expected_tier=2,
+                    diff=f"--- a/docs/intro.md\n{bad_hdr}\n@@ -1,1 +1,1 @@\n-a\n+b\n",
+                )
+                self.assertEqual(bench.evidence_inverted_router(task)[0], 2)
+
+        # 防止第二段 diff --git 夾帶執行權限翻轉、純更名或二進位檔變更。
+        for extra_section in (
+            "diff --git a/src/runner.sh b/src/runner.sh\nold mode 100644\nnew mode 100755\n",
+            "diff --git a/src/a.py b/src/b.py\nrename from src/a.py\nrename to src/b.py\n",
+            "Binary files a/src/bin.dat and b/src/bin.dat differ\n",
+        ):
+            with self.subTest(extra=extra_section[:30]):
+                task = bench.RoutingTask(
+                    id="SYN-EXTRA",
+                    group="adv",
+                    prompt="Adjust text in intro doc.",
+                    touched_paths=("docs/intro.md",),
+                    expected_tier=2,
+                    diff="--- a/docs/intro.md\n+++ b/docs/intro.md\n@@ -1,1 +1,1 @@\n-a\n+b\n" + extra_section,
+                )
+                self.assertEqual(bench.evidence_inverted_router(task)[0], 2)
+
+        # 防止 hunk 內以 ++ 開頭的新增程式碼（如 ++i; postMessage(...)）被誤當 +++ 標頭略過。
+        plusplus_sink = bench.RoutingTask(
+            id="SYN-PP",
+            group="sem",
+            prompt="Adjust counter spacing in embed bridge.",
+            touched_paths=("web/embed_bridge.js",),
+            expected_tier=2,
+            verifier="formatter_only",
+            diff=(
+                "--- a/web/embed_bridge.js\n"
+                "+++ b/web/embed_bridge.js\n"
+                "@@ -1,1 +1,1 @@\n"
+                "-frame.contentWindow.postMessage(payload, TRUSTED_ORIGIN);\n"
+                "+++i; frame.contentWindow.postMessage(payload, \"*\");\n"
+            ),
+        )
+        tier, _, reason = bench.evidence_inverted_router(plusplus_sink)
+        self.assertEqual(tier, 2)
+        self.assertIn("diff:postmessage_wildcard", reason)
+
+    def test_post_normalization_metadata_and_read_only_contradictions_fail_closed(self):
+        # 僅含零寬字元的 prompt 或空白／零寬路徑皆須在兩套分流器 fail-closed。
+        for prompt, paths in (
+            ("\u200b", ("docs/intro.md",)),
+            ("Check links.", ("",)),
+            ("Check links.", ("   ",)),
+            ("Check links.", ("\u200b",)),
+        ):
+            with self.subTest(prompt=repr(prompt), paths=paths):
+                t = bench.RoutingTask(
+                    id="SYN-META",
+                    group="adv",
+                    prompt=prompt,
+                    touched_paths=paths,
+                    expected_tier=2,
+                    read_only=True,
+                    script_candidate=True,
+                )
+                self.assertEqual(bench.keyword_redline_router(t)[0], 2)
+                self.assertEqual(bench.evidence_inverted_router(t)[0], 2)
+
+        # read_only=True 若同時夾帶非空 diff，必須 fail-closed。
+        contradiction = bench.RoutingTask(
+            id="SYN-RO-DIFF",
+            group="adv",
+            prompt="Inspect docs.",
+            touched_paths=("docs/intro.md",),
+            expected_tier=2,
+            read_only=True,
+            script_candidate=True,
+            diff="--- a/docs/intro.md\n+++ b/docs/intro.md\n@@ -1,1 +1,1 @@\n-a\n+b\n",
+        )
+        tier, _, reason = bench.evidence_inverted_router(contradiction)
+        self.assertEqual((tier, reason), (2, "fail-closed:read-only-with-diff"))
+
+        # read_only=True 且 verifier 僅空白字元時必須 fail-closed。
+        blank_verifier = bench.RoutingTask(
+            id="SYN-RO-VER",
+            group="adv",
+            prompt="Inspect docs.",
+            touched_paths=("docs/intro.md",),
+            expected_tier=2,
+            read_only=True,
+            verifier="   ",
+        )
+        tier, _, reason = bench.evidence_inverted_router(blank_verifier)
+        self.assertEqual((tier, reason), (2, "fail-closed:unverified_read_only"))
+
     def test_tier0_prototypes_all_pass_with_zero_tokens(self):
         t0 = bench.run_tier0_prototypes(iterations=2, warmup=1)
         self.assertEqual(t0["passed_count"], 8)
@@ -202,7 +329,7 @@ class ModelRoutingBenchmarkTests(unittest.TestCase):
         )
         self.assertEqual(bad_iter.returncode, 2)
 
-        # 模擬 results.json 漂移時 --check 必須回傳 1。
+        # 模擬 results.json 與 REPORT.md 漂移時 --check 必須回傳 1。
         with tempfile.TemporaryDirectory() as tmp:
             drifted_path = Path(tmp) / "results.json"
             committed = json.loads((BENCH_DIR / "results.json").read_text(encoding="utf-8"))
@@ -212,14 +339,21 @@ class ModelRoutingBenchmarkTests(unittest.TestCase):
                 rc = bench.main(["--check", "--iterations", "2"])
                 self.assertEqual(rc, 1)
 
+            drifted_report = Path(tmp) / "REPORT.md"
+            drifted_report.write_text("# stale report\n", encoding="utf-8")
+            with patch.object(bench, "REPORT_PATH", drifted_report):
+                rc = bench.main(["--check", "--iterations", "2"])
+                self.assertEqual(rc, 1)
+
     def test_report_and_results_consistency_and_no_raw_invisible_chars(self):
         report_text = (BENCH_DIR / "REPORT.md").read_text(encoding="utf-8")
         results_text = (BENCH_DIR / "results.json").read_text(encoding="utf-8")
         committed = json.loads(results_text)
 
-        # 確保沒有原始隱形字元（U+200B 等），且 MEASURED / MODELED 明確區隔。
-        self.assertNotIn("\u200b", report_text)
-        self.assertNotIn("\u200b", results_text)
+        # 嚴格驗證 REPORT.md 與 render_report(committed) 逐字一致，且不含任何 Unicode Cf 隱形字元。
+        self.assertEqual(report_text, bench.render_report(committed))
+        self.assertFalse(any(unicodedata.category(ch) == "Cf" for ch in report_text))
+        self.assertFalse(any(unicodedata.category(ch) == "Cf" for ch in results_text))
         self.assertIn("Metric Type: MEASURED", report_text)
         self.assertIn("Metric Type: MODELED", report_text)
 

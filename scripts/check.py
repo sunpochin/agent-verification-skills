@@ -733,13 +733,26 @@ def validate_repository(root):
     baseline_skills = provenance["skills"]
     if not isinstance(baseline_skills, (list, dict)):
         raise TypeError("skills must be a list or dict")
-    if isinstance(baseline_skills, list) and any(not isinstance(item, str) for item in baseline_skills):
-        raise TypeError("skills entries must be strings")
+    if isinstance(baseline_skills, list):
+        if any(not isinstance(item, str) or not item.strip() for item in baseline_skills):
+            raise TypeError("skills entries must be non-empty strings")
+        if len(baseline_skills) != len(set(baseline_skills)):
+            raise TypeError("skills list must not contain duplicates")
+    elif any(not isinstance(k, str) or not k.strip() for k in baseline_skills):
+        raise TypeError("skills keys must be non-empty strings")
     native_skills = provenance.get("nativeSkills", [])
     if not isinstance(native_skills, (list, dict)):
         raise TypeError("nativeSkills must be a list or dict")
-    if isinstance(native_skills, list) and any(not isinstance(item, str) for item in native_skills):
-        raise TypeError("nativeSkills entries must be strings")
+    if isinstance(native_skills, list):
+        if any(not isinstance(item, str) or not item.strip() for item in native_skills):
+            raise TypeError("nativeSkills entries must be non-empty strings")
+        if len(native_skills) != len(set(native_skills)):
+            raise TypeError("nativeSkills list must not contain duplicates")
+    elif any(
+        not isinstance(k, str) or not k.strip() or not isinstance(v, str) or not v.strip()
+        for k, v in native_skills.items()
+    ):
+        raise TypeError("nativeSkills dict keys and values must be non-empty strings")
     baseline_set = set(baseline_skills)
     native_set = set(native_skills)
     if (baseline_set & native_set) or {p.name for p in skills} != (baseline_set | native_set):

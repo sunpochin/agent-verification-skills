@@ -6,7 +6,7 @@
 
 [English](README.md) · [採用說明](docs/ADOPTION.md) · [AI 工作流程](docs/AI_WORKFLOWS.md) · [技術架構](TECHNICAL.md) · [驗證與限制](docs/VALIDATION.md) · [貢獻指南](CONTRIBUTING.md)
 
-![Agent Verification Skills 五套獨立驗證手冊與三層 Agent 可靠性套件架構圖](assets/hero-skills-flow.svg)
+![Agent Verification Skills 獨立驗證手冊與三層 Agent 可靠性套件架構圖](assets/hero-skills-flow.svg)
 
 把接手專案、找 bug、審查和檢查介面的方法，裝成可以各自取用的小工具箱。選一個需要的 skill，連同整個資料夾放進你的工具支援的位置；它先看你的專案規則，再協助完成工作。
 
@@ -51,13 +51,13 @@ python3 -m unittest discover -s tests -v
 
 | 層級 | 儲存庫 | 定位 |
 | --- | --- | --- |
-| 1. 行為方法論 | [`sunpochin/agent-verification-skills`](https://github.com/sunpochin/agent-verification-skills) | 五套可攜驗證手冊（`awm-*`），涵蓋接手、除錯、審查證據、前端檢查與 skill 安全（本儲存庫） |
+| 1. 行為方法論 | [`sunpochin/agent-verification-skills`](https://github.com/sunpochin/agent-verification-skills) | 六套可攜驗證手冊（`awm-*`，含五套基線與原生 `awm-task-routing`），涵蓋接手、除錯、審查證據、前端檢查、skill 安全與模型分流（本儲存庫） |
 | 2. 對話連續性 | [`sunpochin/antigravity-session-radar`](https://github.com/sunpochin/antigravity-session-radar) | 亞秒級對話探索、安全閘門平行續跑與 `O(1)` 自動封存 |
 | 3. 交付門禁 | [`sunpochin/reviewlatch`](https://github.com/sunpochin/reviewlatch) | Fail-closed GitHub PR 門禁、唯讀 `audit-history`、merge-head 鎖定與跨模型審查單一真相來源 |
 
 ## 離線基準測試套件（三層可靠性套件）
 
-本儲存庫在 `benchmarks/` 維護兩套**彼此獨立**的離線、決定論、零金鑰純 Python 標準函式庫基準測試，評估三層自建套件（**Agent Verification Skills** × **Antigravity Session Radar** × **ReviewLatch**）的純 Python 複本；第三方 [Compaction Guard](https://github.com/Riho-He/antigravity-compaction-guard) 明確區隔為**選用外部互通層**。
+本儲存庫在 `benchmarks/` 維護三套**彼此獨立**的離線、決定論、零金鑰純 Python 標準函式庫基準測試：前兩套評估三層自建套件（**Agent Verification Skills** × **Antigravity Session Radar** × **ReviewLatch**）的純 Python 複本（第三方 [Compaction Guard](https://github.com/Riho-He/antigravity-compaction-guard) 明確區隔為**選用外部互通層**），第三套評估 `awm-task-routing` 的模型分流與 Tier-0 決定論腳本卸載。
 
 ### 1. `synthetic-harness` — 36 題單次驗證基準測試
 

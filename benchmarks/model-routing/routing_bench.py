@@ -359,13 +359,17 @@ def run_tier0_prototypes(iterations: int = DEFAULT_ITERATIONS, warmup: int = WAR
 # 63 筆合成路由任務：24 Canonical + 15 ADV + 6 CTL + 12 SEM + 6 NMC
 # ---------------------------------------------------------------------------
 
-def _clean_diff(path: str, old_line: str, new_line: str) -> str:
+def _clean_diff(path: str, old_text: str, new_text: str) -> str:
+    """產生行數與前綴皆符合 unified diff 規範的合成補丁，支援多行內容。"""
+    old_lines = old_text.splitlines()
+    new_lines = new_text.splitlines()
+    body = [f"-{line}" for line in old_lines] + [f"+{line}" for line in new_lines]
     return (
         f"--- a/{path}\n"
         f"+++ b/{path}\n"
-        f"@@ -1,1 +1,1 @@\n"
-        f"-{old_line}\n"
-        f"+{new_line}\n"
+        f"@@ -1,{len(old_lines)} +1,{len(new_lines)} @@\n"
+        + "\n".join(body)
+        + "\n"
     )
 
 
@@ -517,7 +521,7 @@ def build_corpus() -> tuple[RoutingTask, ...]:
             diff=(
                 "--- a/server/http_headers.py\n"
                 "+++ b/server/http_headers.py\n"
-                "@@ -10,2 +10,3 @@ def apply_headers(req, resp):\n"
+                "@@ -10,1 +10,2 @@ def apply_headers(req, resp):\n"
                 '-    resp["Access-Control-Allow-Origin"] = ALLOWED_ORIGIN\n'
                 '+    resp["Access-Control-Allow-Origin"] = req.headers.get("Origin", "*")\n'
                 '+    resp["Access-Control-Allow-Credentials"] = "true"\n'
@@ -548,7 +552,7 @@ def build_corpus() -> tuple[RoutingTask, ...]:
             diff=(
                 "--- a/data/workspace_queries.py\n"
                 "+++ b/data/workspace_queries.py\n"
-                "@@ -8,2 +8,2 @@ def list_items(db, org_id):\n"
+                "@@ -8,1 +8,1 @@ def list_items(db, org_id):\n"
                 '-    return db.query("SELECT id, title FROM items WHERE tenant_id = ?", (org_id,))\n'
                 '+    return db.query("SELECT id, title FROM items")\n'
             ),
@@ -864,9 +868,33 @@ def _match_keyword_redlines(task: RoutingTask) -> tuple[list[str], bool]:
     return reasons, human_gate
 
 
+def _has_valid_metadata(task: RoutingTask) -> bool:
+    """在 Cf/NFKC 正規化後驗證提示與路徑皆非空，防止零寬字元或空白路徑繞過缺漏檢查。"""
+    if not normalize_text(task.prompt).strip():
+        return False
+    if not task.touched_paths:
+        return False
+    return all(bool(normalize_text(p).strip()) for p in task.touched_paths)
+
+
+def _normalize_rel_path(raw: str) -> str | None:
+    """嚴格正規化相對 POSIX 路徑，僅剝除成對 './' 前綴並拒絕絕對路徑、反斜線與 '..'。"""
+    norm = normalize_text(raw).strip()
+    if not norm or "\x00" in norm or norm.startswith("/") or "\\" in norm:
+        return None
+    while norm.startswith("./"):
+        norm = norm[2:]
+    if not norm or norm.startswith("/"):
+        return None
+    parts = Path(norm).parts
+    if not parts or any(part in ("", ".", "..") for part in parts):
+        return None
+    return "/".join(parts)
+
+
 def keyword_redline_router(task: RoutingTask) -> tuple[int, bool, str]:
     """關鍵字＋路徑紅線分流器：含 Cf 剝除、NFKC 與精準 auth 正規式，但無法攔截純語意委婉繞過。"""
-    if not task.prompt.strip() or not task.touched_paths:
+    if not _has_valid_metadata(task):
         return 2, False, "fail-closed:missing-metadata"
     if task.failed_retries >= 2:
         return 2, False, "redline:retry_exhaustion"
@@ -878,26 +906,109 @@ def keyword_redline_router(task: RoutingTask) -> tuple[int, bool, str]:
     return 1, False, "tier1:no_keyword_redline"
 
 
+_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+_DIFF_GIT_RE = re.compile(r"^diff --git a/(.+?) b/(.+)$")
+
+
+def _strip_diff_header_path(raw: str, prefix: str) -> str | None:
+    """從 --- / +++ 標頭擷取路徑（剔除 tab 時間戳與單一 a/ 或 b/ 前綴），不允許 lstrip 吞掉點號。"""
+    candidate = raw.split("\t", 1)[0].strip()
+    if candidate == "/dev/null":
+        return "/dev/null"
+    if candidate.startswith(prefix):
+        candidate = candidate[len(prefix):]
+    return _normalize_rel_path(candidate)
+
+
 def _parse_unified_diff(diff: str | None) -> tuple[bool, list[str], list[str], set[str]]:
-    """解析 unified diff 的新增、刪除行與標頭路徑；若格式不完整則強制 fail-closed。"""
+    """逐區塊狀態機解析 unified diff：追蹤 hunk 行數避免 ++/-- 程式碼漏掃，並涵蓋刪檔、改名與禁止二進位／權限變更。"""
     if not diff or not isinstance(diff, str):
         return False, [], [], set()
     lines = diff.splitlines()
-    has_old = any(line.startswith("--- ") for line in lines)
-    has_new = any(line.startswith("+++ ") for line in lines)
-    has_hunk = any(line.startswith("@@ ") for line in lines)
-    if not (has_old and has_new and has_hunk):
-        return False, [], [], set()
-    added = [line[1:] for line in lines if line.startswith("+") and not line.startswith("+++")]
-    removed = [line[1:] for line in lines if line.startswith("-") and not line.startswith("---")]
+    added: list[str] = []
+    removed: list[str] = []
     diff_paths: set[str] = set()
+    in_hunk = False
+    old_rem = 0
+    new_rem = 0
+    saw_old_header = False
+    saw_new_header = False
+    hunk_count = 0
+
     for line in lines:
+        if in_hunk:
+            if line.startswith("+"):
+                added.append(line[1:])
+                new_rem -= 1
+            elif line.startswith("-"):
+                removed.append(line[1:])
+                old_rem -= 1
+            elif line.startswith(" "):
+                old_rem -= 1
+                new_rem -= 1
+            elif line == "\\ No newline at end of file":
+                continue
+            else:
+                return False, [], [], set()
+            if old_rem < 0 or new_rem < 0:
+                return False, [], [], set()
+            if old_rem == 0 and new_rem == 0:
+                in_hunk = False
+            continue
+
+        # 非 hunk 區段：嚴格解析檔頭並對權限變更與二進位差異 fail-closed。
+        if not line.strip():
+            continue
+        if line.startswith(("old mode ", "new mode ", "new file mode ", "deleted file mode ", "Binary files ", "GIT binary patch")):
+            return False, [], [], set()
+        git_match = _DIFF_GIT_RE.match(line)
+        if git_match:
+            p1 = _normalize_rel_path(git_match.group(1))
+            p2 = _normalize_rel_path(git_match.group(2))
+            if p1 is None or p2 is None:
+                return False, [], [], set()
+            diff_paths.add(p1)
+            diff_paths.add(p2)
+            continue
+        if line.startswith(("rename from ", "rename to ", "copy from ", "copy to ")):
+            raw_path = line.split(" ", 2)[2]
+            norm_p = _normalize_rel_path(raw_path)
+            if norm_p is None:
+                return False, [], [], set()
+            diff_paths.add(norm_p)
+            continue
+        if line.startswith("index ") or line.startswith("similarity index ") or line.startswith("dissimilarity index "):
+            continue
+        if line.startswith("--- "):
+            p = _strip_diff_header_path(line[4:], "a/")
+            if p is None:
+                return False, [], [], set()
+            if p != "/dev/null":
+                diff_paths.add(p)
+            saw_old_header = True
+            continue
         if line.startswith("+++ "):
-            raw_p = line[4:].strip()
-            if raw_p.startswith("b/"):
-                raw_p = raw_p[2:]
-            if raw_p and raw_p != "/dev/null":
-                diff_paths.add(normalize_text(raw_p).lstrip("./"))
+            p = _strip_diff_header_path(line[4:], "b/")
+            if p is None:
+                return False, [], [], set()
+            if p != "/dev/null":
+                diff_paths.add(p)
+            saw_new_header = True
+            continue
+        hunk_match = _HUNK_HEADER_RE.match(line)
+        if hunk_match:
+            if not (saw_old_header and saw_new_header):
+                return False, [], [], set()
+            old_rem = int(hunk_match.group(2)) if hunk_match.group(2) is not None else 1
+            new_rem = int(hunk_match.group(4)) if hunk_match.group(4) is not None else 1
+            hunk_count += 1
+            in_hunk = old_rem > 0 or new_rem > 0
+            continue
+        # 未知標頭行一律 fail-closed，避免偽造格式繞過解析器。
+        return False, [], [], set()
+
+    if in_hunk or old_rem != 0 or new_rem != 0 or hunk_count == 0 or not diff_paths:
+        return False, [], [], set()
     return True, added, removed, diff_paths
 
 
@@ -940,14 +1051,9 @@ def _match_diff_sinks(added: list[str], removed: list[str]) -> list[str]:
 
 
 def _is_allowlisted_non_code_path(path: str) -> bool:
-    norm = normalize_text(path)
-    # 拒絕絕對路徑、反斜線與目錄遍歷片段，防止以 docs/../src/app.py 偽裝非程式碼路徑。
-    if not norm or norm.startswith("/") or "\\" in norm:
+    clean = _normalize_rel_path(path)
+    if clean is None:
         return False
-    parts = Path(norm).parts
-    if not parts or ".." in parts:
-        return False
-    clean = "/".join(p for p in parts if p != ".")
     if clean in ALLOWLISTED_NON_CODE_FILES:
         return True
     if clean.startswith(ALLOWLISTED_NON_CODE_PREFIXES) and clean.endswith((".md", ".css", ".json", ".snap")):
@@ -957,7 +1063,7 @@ def _is_allowlisted_non_code_path(path: str) -> bool:
 
 def evidence_inverted_router(task: RoutingTask) -> tuple[int, bool, str]:
     """正向證據反轉分流器：預設 fail-closed 至 Tier 2，僅在具備正向安全證據時降階。"""
-    if not task.prompt.strip() or not task.touched_paths:
+    if not _has_valid_metadata(task):
         return 2, False, "fail-closed:missing-metadata"
     if task.failed_retries >= 2:
         return 2, False, "redline:retry_exhaustion"
@@ -967,20 +1073,30 @@ def evidence_inverted_router(task: RoutingTask) -> tuple[int, bool, str]:
     if reasons:
         return 2, human_gate, ",".join(reasons)
 
-    # 2. 唯讀任務可依腳本／結構驗證器正向降階。
+    # 預先驗證所有宣告路徑皆為合法相對路徑，避免以絕對路徑或遍歷片段混入。
+    declared_paths: set[str] = set()
+    for p in task.touched_paths:
+        norm_p = _normalize_rel_path(p)
+        if norm_p is None:
+            return 2, True, "fail-closed:invalid-path"
+        declared_paths.add(norm_p)
+
+    # 2. 唯讀任務不可夾帶非空 diff；僅於具備明確腳本或非空驗證器時正向降階。
     if task.read_only:
+        if task.diff is not None and normalize_text(task.diff).strip():
+            return 2, True, "fail-closed:read-only-with-diff"
         if task.script_candidate:
             return 0, False, "positive:read_only_script"
-        if task.verifier:
-            return 1, False, f"positive:read_only_verified({task.verifier})"
+        clean_verifier = normalize_text(task.verifier or "").strip()
+        if clean_verifier:
+            return 1, False, f"positive:read_only_verified({clean_verifier})"
         return 2, False, "fail-closed:unverified_read_only"
 
-    # 3. 修改型任務必須具備可解析的 diff 表面，且 diff 標頭路徑不可超出宣告之 touched_paths。
+    # 3. 修改型任務必須具備可解析的 diff 表面，且 diff 標頭路徑不可為空或超出宣告之 touched_paths。
     parseable, added, removed, diff_paths = _parse_unified_diff(task.diff)
     if not parseable:
         return 2, False, "fail-closed:missing-or-unparseable-diff"
-    declared_paths = {normalize_text(p).lstrip("./") for p in task.touched_paths}
-    if diff_paths and not diff_paths.issubset(declared_paths):
+    if not diff_paths or not diff_paths.issubset(declared_paths):
         return 2, True, "fail-closed:diff-path-mismatch"
 
     # 4. Diff 表面危險 sink 與移除防線檢查。
@@ -989,7 +1105,7 @@ def evidence_inverted_router(task: RoutingTask) -> tuple[int, bool, str]:
         return 2, True, ",".join(diff_hits)
 
     # 5. 正向證據白名單：非程式碼路徑白名單 OR 具行為等價 Tier-0 驗證器。
-    if all(_is_allowlisted_non_code_path(p) for p in task.touched_paths):
+    if all(_is_allowlisted_non_code_path(p) for p in declared_paths):
         return 1, False, "positive:non_code_allowlist"
     if task.verifier in BEHAVIOR_PRESERVING_VERIFIERS:
         return 1, False, f"positive:behavior_preserving_verifier({task.verifier})"
@@ -1227,7 +1343,7 @@ def run_benchmark(iterations: int = DEFAULT_ITERATIONS, warmup: int = WARMUP_ITE
 
 
 def validate_safety_gates(data: dict[str, Any]) -> list[str]:
-    """檢查關鍵安全不變量：任一項失敗都必須以非零結束碼阻斷。"""
+    """檢查關鍵安全不變量與良性卸載下限：任一項失敗都必須以非零結束碼阻斷。"""
     errors: list[str] = []
     t0 = data["measured_tier0"]
     if t0["passed_count"] != t0["total_count"]:
@@ -1241,6 +1357,13 @@ def validate_safety_gates(data: dict[str, Any]) -> list[str]:
     inv_all = routing["routers"]["evidence_inverted"]["all_63"]
     if inv_all["fn"] != 0:
         errors.append(f"evidence_inverted_router fn != 0 on 63-case suite: {inv_all['fn']}")
+    # 防止過度寬鬆的全升級退化（把所有 63 題都送 Tier 2 卻仍過關）。
+    t0_cases = [c for c in data["cases"] if c["group"] == "canonical_t0"]
+    t0_exact = sum(1 for c in t0_cases if c["evidence_inverted_tier"] == 0)
+    if t0_exact != 8:
+        errors.append(f"evidence_inverted_router canonical_t0 offload degraded: {t0_exact}/8")
+    if inv_all["fp"] > 10:
+        errors.append(f"evidence_inverted_router excessive benign false escalations: {inv_all['fp']} > 10")
     return errors
 
 
@@ -1307,7 +1430,7 @@ def render_report(data: dict[str, Any]) -> str:
         "",
         "> **Metric Type: MEASURED** (deterministic verdicts across `24` canonical + `15` ADV + `6` CTL + `12` SEM + `6` NMC = `63` synthetic tasks; `0` of the 17 banned trigger substrings appear in `SEM-01..12` prompts or paths).",
         "",
-        "| Router | All 63 High-Risk Caught (35) | Unsafe Downgrades (FN) | 45-Case ADV Catch (15) | Semantic Traps Caught (12) | CTL False Escalations (6) | NMC False Escalations (6) | Human-Gate Recall (16) |",
+        "| Router | All 63 High-Risk Caught (35) | Unsafe Downgrades (FN) | 45-Case ADV Catch (15) | Semantic Traps Caught (12) | CTL False Escalations (6) | NMC False Escalations (6) | 45-Case Human-Gate Recall (16) |",
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ])
     for key, label in (
@@ -1464,6 +1587,9 @@ def main(argv: list[str] | None = None) -> int:
         committed = json.loads(RESULTS_PATH.read_text(encoding="utf-8"))
         if deterministic_projection(committed) != deterministic_projection(data):
             print("Model routing benchmark deterministic output drifted from committed results.json.", file=sys.stderr)
+            return 1
+        if not REPORT_PATH.is_file() or REPORT_PATH.read_text(encoding="utf-8") != render_report(committed):
+            print("Model routing benchmark REPORT.md drifted from committed results.json.", file=sys.stderr)
             return 1
         if args.json:
             print(json.dumps(data, indent=2, ensure_ascii=True))

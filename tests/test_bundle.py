@@ -228,7 +228,18 @@ class BundleTests(unittest.TestCase):
             self.assertEqual(check.validate_repository(root), ["skills: provenance-mismatch"])
 
     def test_native_skills_invalid_scalar_raises_type_error(self):
-        for bad_value in ("native-sample", 123, None, [123]):
+        for bad_value in (
+            "native-sample",
+            123,
+            None,
+            [123],
+            [""],
+            ["native-sample", "native-sample"],
+            {"native-sample": None},
+            {"native-sample": 123},
+            {"native-sample": ""},
+            {"native-sample": "   "},
+        ):
             with self.subTest(bad_value=bad_value), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 self.make_bundle(root)

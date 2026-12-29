@@ -4,7 +4,7 @@
 [![CI](https://github.com/sunpochin/agent-verification-skills/actions/workflows/check.yml/badge.svg)](https://github.com/sunpochin/agent-verification-skills/actions/workflows/check.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-**Standalone, evidence-led behavioral playbooks for AI coding agents — onboarding, debugging, review verification, frontend user journeys, and external skill safety.**
+**Standalone, evidence-led behavioral playbooks for AI coding agents — onboarding, debugging, review verification, frontend user journeys, external skill safety, and model task routing.**
 
 [繁體中文](README.zh-TW.md) · [Adoption & Updates](docs/ADOPTION.md) · [AI Workflows](docs/AI_WORKFLOWS.md) · [Technical Architecture](TECHNICAL.md) · [Validation & Limits](docs/VALIDATION.md) · [Contributing](CONTRIBUTING.md)
 
@@ -51,7 +51,7 @@ After comparing pinned versions of Superpowers (`v7.0.1`), BMad Method (`v6.12.4
 
 | Layer | Repository | Focus |
 | --- | --- | --- |
-| 1. Behavioral Methodology | [`sunpochin/agent-verification-skills`](https://github.com/sunpochin/agent-verification-skills) | Five portable verification playbooks (`awm-*`) for onboarding, debugging, review evidence, frontend checks, and skill safety (this repo) |
+| 1. Behavioral Methodology | [`sunpochin/agent-verification-skills`](https://github.com/sunpochin/agent-verification-skills) | Six portable verification playbooks (`awm-*`: five baseline + native `awm-task-routing`) for onboarding, debugging, review evidence, frontend checks, skill safety, and task routing (this repo) |
 | 2. Session Continuity | [`sunpochin/antigravity-session-radar`](https://github.com/sunpochin/antigravity-session-radar) | Sub-second session discovery, safety-gated parallel resume, and `O(1)` auto-archiving |
 | 3. Delivery Enforcement | [`sunpochin/reviewlatch`](https://github.com/sunpochin/reviewlatch) | Fail-closed GitHub PR gate, read-only `audit-history`, merge-head lock, and cross-vendor review loop SSOT |
 

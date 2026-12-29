@@ -11,7 +11,7 @@
 
 ## Packaging and policy
 
-Five text-only skills use standard `SKILL.md` frontmatter and one-level, skill-local references. Short instructions route to reasoning and examples on demand. Each includes LICENSE and NOTICE.md so an individual copy preserves its distribution context; this small duplication of legal text is intentional.
+Six text-only skills (five baseline skills plus native `awm-task-routing`) use standard `SKILL.md` frontmatter and one-level, skill-local references. Short instructions route to reasoning and examples on demand. Each includes LICENSE and NOTICE.md so an individual copy preserves its distribution context; this small duplication of legal text is intentional.
 
 Root documentation supports adoption and maintenance, not mandatory consumer rules. There is no installer, plugin, remote fetch, global symlink, auto-update or executable skill helper. Branch targets, push policy, language, framework, storage contracts, acceptance thresholds and publication authority stay local.
 
@@ -36,7 +36,7 @@ Tests copy individual skills into unrelated synthetic layouts. Negative cases re
 - **Duplicating deterministic PR enforcement inside `awm-review-evidence`**: *Rejected.* `awm-review-evidence` stays a portable, text-only behavioral playbook (guidance for how an agent should tie evidence to a revision). Deterministic fail-closed GitHub PR gating, check-app pinning, merge-head locking, and read-only merged-history auditing belong in [`sunpochin/reviewlatch`](https://github.com/sunpochin/reviewlatch).
 - **Renaming `skills/awm-*` directories during repository rebrand**: *Rejected.* Renaming folder paths or frontmatter `name` fields would break downstream lockfiles and pinned consumer references.
 
-- A full archive would carry unrelated assumptions; only five concrete workflows are included.
+- A full archive would carry unrelated assumptions; only five baseline workflows were initially extracted (later joined by native `awm-task-routing`).
 - Live shared rules or cross-repository links create external-state dependencies. Complete pinned copies preserve independent operation.
 - An installer/synchronizer needs more permissions and conflict handling than this version requires. Adoption uses explicit copies and reviewed updates.
 - A universal constitution turns local choices into rules for strangers. This collection is a selectable library of methods.

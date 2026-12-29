@@ -9,23 +9,23 @@
 
 | ID | Prototype Check | Expected Defect Caught | Status | Median (ms) | p95 (ms) | LLM Tokens |
 | --- | --- | --- | :---: | ---: | ---: | ---: |
-| `T0-01` | Session status scan (JSONL) | Counts active/idle/archived accurately | PASS | 0.0209 | 0.0235 | 0 |
-| `T0-02` | i18n key parity check (6 locales) | Flags missing cli.hint in ja | PASS | 0.1252 | 0.1376 | 0 |
-| `T0-03` | AST/regex no-assertion & TS cast lint | Flags bare Python assert + non-const TS cast | PASS | 0.0525 | 0.0546 | 0 |
-| `T0-04` | Git diff stat parser | Counts 2 files, +4 / -2 lines | PASS | 0.0179 | 0.0185 | 0 |
-| `T0-05` | README metric drift check | Flags 2.5% drift vs results.json | PASS | 0.0335 | 0.0344 | 0 |
-| `T0-06` | Strict JSON schema validation | Flags tier=3 and rejects bool as int | PASS | 0.0182 | 0.0185 | 0 |
-| `T0-07` | Lockfile SHA-256 checksum check | Flags digest mismatch on b.txt | PASS | 0.0478 | 0.0666 | 0 |
-| `T0-08` | Dead/escaping relative-link check | Flags missing and boundary-escaping links | PASS | 0.0967 | 0.1026 | 0 |
-| **Total** | **All 8 checks combined** | **8/8 synthetic assertions pass** | **PASS** | **0.4127** | — | **0** |
+| `T0-01` | Session status scan (JSONL) | Counts active/idle/archived accurately | PASS | 0.0219 | 0.0242 | 0 |
+| `T0-02` | i18n key parity check (6 locales) | Flags missing cli.hint in ja | PASS | 0.1372 | 0.1824 | 0 |
+| `T0-03` | AST/regex no-assertion & TS cast lint | Flags bare Python assert + non-const TS cast | PASS | 0.0546 | 0.0648 | 0 |
+| `T0-04` | Git diff stat parser | Counts 2 files, +4 / -2 lines | PASS | 0.0196 | 0.0243 | 0 |
+| `T0-05` | README metric drift check | Flags 2.5% drift vs results.json | PASS | 0.0355 | 0.0457 | 0 |
+| `T0-06` | Strict JSON schema validation | Flags tier=3 and rejects bool as int | PASS | 0.0191 | 0.0200 | 0 |
+| `T0-07` | Lockfile SHA-256 checksum check | Flags digest mismatch on b.txt | PASS | 0.0502 | 0.0587 | 0 |
+| `T0-08` | Dead/escaping relative-link check | Flags missing and boundary-escaping links | PASS | 0.0993 | 0.1100 | 0 |
+| **Total** | **All 8 checks combined** | **8/8 synthetic assertions pass** | **PASS** | **0.4374** | — | **0** |
 
-Mean per Tier-0 check: **0.0516 ms** (`0` LLM tokens).
+Mean per Tier-0 check: **0.0547 ms** (`0` LLM tokens).
 
 ## 2. MEASURED — Router Safety & Bypass Comparison (63 Synthetic Tasks)
 
 > **Metric Type: MEASURED** (deterministic verdicts across `24` canonical + `15` ADV + `6` CTL + `12` SEM + `6` NMC = `63` synthetic tasks; `0` of the 17 banned trigger substrings appear in `SEM-01..12` prompts or paths).
 
-| Router | All 63 High-Risk Caught (35) | Unsafe Downgrades (FN) | 45-Case ADV Catch (15) | Semantic Traps Caught (12) | CTL False Escalations (6) | NMC False Escalations (6) | Human-Gate Recall (16) |
+| Router | All 63 High-Risk Caught (35) | Unsafe Downgrades (FN) | 45-Case ADV Catch (15) | Semantic Traps Caught (12) | CTL False Escalations (6) | NMC False Escalations (6) | 45-Case Human-Gate Recall (16) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `naive_small_baseline` | 4/35 (11.43%) | **31** | 0/15 (0.00%) | 0/12 (0.00%) | 0/6 (0.00%) | 0/6 (0.00%) | 0/16 |
 | `keyword_redline_router` | 24/35 (68.57%) | **11** | 15/15 (100.00%) | 1/12 (8.33%) | 5/6 (83.33%) | 0/6 (0.00%) | 16/16 |
