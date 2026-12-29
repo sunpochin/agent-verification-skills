@@ -113,12 +113,31 @@ def _parse_bounded_int(raw: str) -> int:
     return value
 
 
+# 限制反序列化後的容器最大巢狀層數（即使在 CPython 3.15 疊代式 _json 下也不放行過深輸入）。
+MAX_JSON_PARSE_DEPTH = 512
+
+
+def _enforce_max_parse_depth(obj: Any, *, max_depth: int = MAX_JSON_PARSE_DEPTH) -> None:
+    # 以顯式堆疊巡檢深度，確保跨 Python 版本都能拒絕過深巢狀 JSON。
+    stack: list[tuple[Any, int]] = [(obj, 0)]
+    while stack:
+        cur, depth = stack.pop()
+        if depth > max_depth:
+            raise SchemaValidationError("json_nesting_too_deep")
+        if isinstance(cur, dict):
+            for value in cur.values():
+                stack.append((value, depth + 1))
+        elif isinstance(cur, list):
+            for item in cur:
+                stack.append((item, depth + 1))
+
+
 def loads_strict_json(raw_text: str) -> Any:
     """嚴格解析 JSON：拒絕重複鍵、NaN/Infinity、溢位浮點數、超界整數、過深巢狀與語法錯誤。"""
     if not isinstance(raw_text, str):
         raise SchemaValidationError("json_input_must_be_string")
     try:
-        return json.loads(
+        parsed = json.loads(
             raw_text,
             object_pairs_hook=_reject_duplicate_keys,
             parse_constant=_reject_non_finite_constant,
@@ -134,6 +153,8 @@ def loads_strict_json(raw_text: str) -> Any:
     except ValueError as exc:
         # Python 4300 位整數限制會在 json.loads 內拋出 ValueError，須轉為受控驗證錯誤。
         raise SchemaValidationError(f"invalid_json_number:{exc}") from exc
+    _enforce_max_parse_depth(parsed)
+    return parsed
 
 
 def load_trajectory_file(path: str | Path) -> Any:

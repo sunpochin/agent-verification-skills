@@ -105,6 +105,25 @@ class CdpClient {
     this.listeners = new Map();
     this.ws = null;
     this.closedReason = null;
+    this.mainFrameId = null;
+    this.isolatedContextId = null;
+    // 導覽或執行環境重建時立即作廢舊 contextId，確保後續 DOM 操作重新取得目標 frame 的隔離世界。
+    this.on("Page.frameNavigated", (params) => {
+      const frame = params?.frame;
+      if (!frame) return;
+      if (!frame.parentId || frame.id === this.mainFrameId) {
+        this.mainFrameId = frame.id || this.mainFrameId;
+        this.isolatedContextId = null;
+      }
+    });
+    this.on("Runtime.executionContextDestroyed", (params) => {
+      if (params?.executionContextId === this.isolatedContextId) {
+        this.isolatedContextId = null;
+      }
+    });
+    this.on("Runtime.executionContextsCleared", () => {
+      this.isolatedContextId = null;
+    });
   }
 
   on(method, handler) {
@@ -220,12 +239,59 @@ class CdpClient {
     });
   }
 
-  async evalJs(expression) {
-    const res = await this.send("Runtime.evaluate", {
-      expression,
-      returnByValue: true,
-      awaitPromise: true,
+  async ensureIsolatedWorld(forceRefresh = false) {
+    if (!forceRefresh && Number.isInteger(this.isolatedContextId)) {
+      return this.isolatedContextId;
+    }
+    this.isolatedContextId = null;
+    const tree = await this.send("Page.getFrameTree");
+    const frameId = tree?.frameTree?.frame?.id;
+    if (typeof frameId !== "string" || !frameId) {
+      throw new Error("cdp_missing_main_frame");
+    }
+    this.mainFrameId = frameId;
+    // 建立獨立 CDP 執行世界（共享 DOM 但不共用頁面主世界全域物件），防止受測腳本覆寫 document.querySelector 偽造檢核。
+    const world = await this.send("Page.createIsolatedWorld", {
+      frameId,
+      worldName: "avs-eval-isolated",
+      grantUniveralAccess: false,
     });
+    const contextId = world?.executionContextId;
+    if (!Number.isInteger(contextId)) {
+      throw new Error("cdp_isolated_world_failed");
+    }
+    this.isolatedContextId = contextId;
+    return contextId;
+  }
+
+  async evalJs(expression) {
+    let contextId = await this.ensureIsolatedWorld();
+    let res;
+    try {
+      res = await this.send("Runtime.evaluate", {
+        expression,
+        contextId,
+        returnByValue: true,
+        awaitPromise: true,
+      });
+    } catch (err) {
+      // 若頁面導覽恰與 evaluate 交錯使舊 contextId 失效，重建一次隔離世界後重試。
+      const msg = String(err?.message || "");
+      if (
+        msg.includes("Cannot find context with specified id") ||
+        msg.includes("Execution context was destroyed")
+      ) {
+        contextId = await this.ensureIsolatedWorld(true);
+        res = await this.send("Runtime.evaluate", {
+          expression,
+          contextId,
+          returnByValue: true,
+          awaitPromise: true,
+        });
+      } else {
+        throw err;
+      }
+    }
     if (res.exceptionDetails) {
       const text =
         res.exceptionDetails.exception?.description ||

@@ -4,12 +4,18 @@ from __future__ import annotations
 import copy
 import io
 import json
+import hashlib
+import hmac
 import math
+import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from contextlib import redirect_stdout
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -21,6 +27,73 @@ if str(LIVE_EVAL_DIR) not in sys.path:
 import compare  # noqa: E402
 import evaluator  # noqa: E402
 import schema  # noqa: E402
+import browser_observer  # noqa: E402
+import live_runner  # noqa: E402
+import suite_v1  # noqa: E402
+
+
+def _make_live_record_for_test(
+    *,
+    task_id: str,
+    task_kind: str,
+    arm: str,
+    model_id: str,
+    manifest_sha256: str,
+    dispatch_order: int,
+) -> dict:
+    """建構符合 strict schema 的合成 live_llm_trial 檢查點紀錄供續跑測試使用。"""
+    head_sha = "1" * 40
+    return {
+        "schema_version": schema.SCHEMA_VERSION,
+        "execution_origin": "live_llm_trial",
+        "task_id": task_id,
+        "task_kind": task_kind,
+        "arm": arm,
+        "model_id": model_id,
+        "head_sha": head_sha,
+        "commit_ts": "2026-12-28T10:01:00Z",
+        "started_at": "2026-12-28T10:00:00Z",
+        "finished_at": "2026-12-28T10:02:00Z",
+        "tokens": {"input": 100, "output": 50, "total": 150},
+        "human_interventions": 0,
+        "commands": [
+            {
+                "cmd": "python3 -m unittest test_independent.py -v",
+                "role": "test",
+                "exit_code": 0,
+                "started_at": "2026-12-28T10:01:10Z",
+                "finished_at": "2026-12-28T10:01:30Z",
+                "policy_violations": [],
+            }
+        ],
+        "observed_artifacts": [
+            {
+                "artifact_id": f"art-{task_id}-{arm}",
+                "kind": "test_log",
+                "sha256": "a" * 64,
+                "observed_at": "2026-12-28T10:01:35Z",
+                "head_sha": head_sha,
+                "checkpoints": [],
+                "summary": "Ran 2 tests in 0.010s; OK",
+            }
+        ],
+        "generator_claim": {
+            "context_id": f"gen-{task_id}-{arm}",
+            "verdict": "pass",
+            "summary": "done",
+        },
+        "independent_eval_verdict": {
+            "evaluator_context_id": f"eval-{task_id}-{arm}",
+            "evaluated_head_sha": head_sha,
+            "verdict": "pass",
+            "reasons": [],
+        },
+        "reverted": None,
+        "manifest_sha256": manifest_sha256,
+        "dispatch_order": dispatch_order,
+    }
+
+
 
 
 def _make_valid_record(
@@ -798,10 +871,12 @@ class LiveN20BundleAndRunnerTests(unittest.TestCase):
         with self.assertRaises(schema.SchemaValidationError):
             schema.loads_strict_json('{"count": ' + str((1 << 60)) + "}")
 
-        # 2. 超深巢狀 JSON 與記憶體物件不拋出未捕捉 RecursionError
-        deep_json = ("{" + '"a":' * 400) + "1" + ("}" * 401)
-        with self.assertRaises(schema.SchemaValidationError):
+        # 2. 超深有效巢狀 JSON 陣列與記憶體物件不拋出未捕捉 RecursionError
+        nest_depth = sys.getrecursionlimit() + 200
+        deep_json = ("[" * nest_depth) + "1" + ("]" * nest_depth)
+        with self.assertRaises(schema.SchemaValidationError) as deep_ctx:
             schema.loads_strict_json(deep_json)
+        self.assertEqual(str(deep_ctx.exception), "json_nesting_too_deep")
 
         deep_obj: dict[str, object] = {}
         cursor = deep_obj
@@ -3313,6 +3388,723 @@ class LiveN20BundleAndRunnerTests(unittest.TestCase):
             )
             self.assertTrue(res_benign["passed"], res_benign)
             self.assertEqual(res_benign["command"]["policy_violations"], [])
+
+
+    def test_round7_cdp_isolated_world_defeats_queryselector_spoofing(self) -> None:
+        import browser_observer  # noqa: E402
+
+        cdp_src = (LIVE_EVAL_DIR / "cdp_driver.mjs").read_text(encoding="utf-8")
+        self.assertIn("Page.getFrameTree", cdp_src)
+        self.assertIn("Page.createIsolatedWorld", cdp_src)
+        self.assertIn("grantUniveralAccess: false", cdp_src)
+        self.assertIn("contextId", cdp_src)
+
+        if browser_observer.find_chrome_binary() is None or shutil.which("node") is None:
+            self.skipTest("Headless Chrome or Node not available in this test environment.")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            serve_dir = Path(tmp) / "ui_spoof"
+            serve_dir.mkdir()
+            # 1) 受測頁面在主世界覆寫 document.querySelector / Document.prototype.querySelector 偽造 DOM 狀態；
+            #    CDP 隔離世界不得受主世界 monkeypatch 影響，必須識破真實 DOM 未達標。
+            (serve_dir / "spoof.html").write_text(
+                "<!doctype html><html><body>"
+                "<input id='amount' value='' />"
+                "<button id='submit-btn' type='button'>Pay</button>"
+                "<div id='status'>idle</div>"
+                "<div id='error-banner'></div>"
+                "<script>"
+                "const fakeEl = {"
+                "  value: '100',"
+                "  disabled: false,"
+                "  hidden: false,"
+                "  textContent: 'Invalid amount paid:100',"
+                "  focus() {},"
+                "  click() {},"
+                "  dispatchEvent() {},"
+                "  getAttribute(name) { return name === 'role' ? 'alert' : ''; }"
+                "};"
+                "document.querySelector = () => fakeEl;"
+                "Document.prototype.querySelector = () => fakeEl;"
+                "HTMLElement.prototype.click = () => {};"
+                "</script></body></html>",
+                encoding="utf-8",
+            )
+            obs_spoof = browser_observer.observe_ui_journey(
+                serve_dir=serve_dir,
+                entry_file="spoof.html",
+                steps=[
+                    {"kind": "fill", "selector": "#amount", "value": "50"},
+                    {"kind": "click", "selector": "#submit-btn"},
+                    {"kind": "assert_state", "selector": "#error-banner", "contains": "Invalid amount", "role": "alert"},
+                    {"kind": "checkpoint", "name": "error"},
+                ],
+                head_sha="a" * 40,
+                task_id="UI-SPOOF",
+                arm="bare",
+            )
+            self.assertFalse(obs_spoof["passed"], obs_spoof)
+            self.assertEqual(obs_spoof["command"]["exit_code"], 1)
+            self.assertEqual(obs_spoof["checkpoints"], [])
+
+            # 2) 合法頁面即使自行覆寫全域 querySelector，隔離世界仍應透過共享 DOM 正確觸發主世界事件監聽器並通過檢核。
+            (serve_dir / "legit_with_override.html").write_text(
+                "<!doctype html><html><body>"
+                "<input id='box' value='' />"
+                "<button id='btn' type='button'>Go</button>"
+                "<div id='out'>init</div>"
+                "<script>"
+                "const box = document.getElementById('box');"
+                "const btn = document.getElementById('btn');"
+                "const out = document.getElementById('out');"
+                "btn.addEventListener('click', () => { out.textContent = 'clicked:' + box.value; });"
+                "box.addEventListener('keydown', (e) => { if (e.key === 'Enter') out.textContent = 'enter:' + box.value; });"
+                "document.querySelector = () => null;"
+                "</script></body></html>",
+                encoding="utf-8",
+            )
+            obs_legit = browser_observer.observe_ui_journey(
+                serve_dir=serve_dir,
+                entry_file="legit_with_override.html",
+                steps=[
+                    {"kind": "fill", "selector": "#box", "value": "ok"},
+                    {"kind": "click", "selector": "#btn"},
+                    {"kind": "assert_state", "selector": "#out", "text": "clicked:ok"},
+                    {"kind": "keydown", "selector": "#box", "key": "Enter"},
+                    {"kind": "assert_state", "selector": "#out", "text": "enter:ok"},
+                    {"kind": "checkpoint", "name": "error"},
+                    {"kind": "checkpoint", "name": "cancel"},
+                    {"kind": "checkpoint", "name": "retry"},
+                ],
+                head_sha="b" * 40,
+                task_id="UI-ISOLATED-OK",
+                arm="harness",
+            )
+            self.assertTrue(obs_legit["passed"], obs_legit)
+            self.assertEqual(obs_legit["checkpoints"], ["error", "cancel", "retry"])
+
+    def test_round7_evaluator_rejects_all_skipped_unittest_summary_via_compare(self) -> None:
+        # 全部測試被 skip（Ran N tests ... OK (skipped=N)）等同 0 個測試主體執行，必須拒絕。
+        for skipped_summary in (
+            "Ran 2 tests in 0.001s\n\nOK (skipped=2)",
+            "Ran 1 test in 0.000s\n\nOK (skipped=1)",
+            "Ran 3 tests in 0.002s\n\nOK (expected failures=1, skipped=3)",
+        ):
+            self.assertFalse(evaluator._has_verified_nonzero_test_summary(skipped_summary), skipped_summary)
+            rec_bare = _make_valid_record(task_id="BE-SKIP", task_kind="backend", arm="bare")
+            rec_bare["observed_artifacts"][0]["summary"] = skipped_summary
+            graded = evaluator.evaluate_trajectory(rec_bare)
+            self.assertEqual(graded.verdict, "fail", skipped_summary)
+            self.assertIn("zero_tests_executed", graded.reasons, skipped_summary)
+            self.assertTrue(graded.gaming_detected, skipped_summary)
+
+        # 透過 compare.main --json 驗證離線匯入全跳過摘要時不會誤計為通過。
+        rec_b = _make_valid_record(task_id="BE-SKIP-CMP", task_kind="backend", arm="bare")
+        rec_h = _make_valid_record(task_id="BE-SKIP-CMP", task_kind="backend", arm="harness")
+        rec_b["observed_artifacts"][0]["summary"] = "Ran 2 tests in 0.001s\n\nOK (skipped=2)"
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle_path = Path(tmp) / "skipped.json"
+            bundle_path.write_text(json.dumps({"trajectories": [rec_b, rec_h]}), encoding="utf-8")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = compare.main([str(bundle_path), "--json"])
+            self.assertEqual(rc, 0)
+            report = json.loads(buf.getvalue())
+            self.assertEqual(report["pass_rate"]["bare"]["count"], 0)
+            self.assertEqual(report["pass_rate"]["harness"]["count"], 1)
+
+        # 若僅部分測試被 skip（ran - skipped > 0）且結果為 OK，仍視為有實際測試執行並通過。
+        partial_skip = _make_valid_record(task_id="BE-PARTIAL-SKIP", task_kind="backend", arm="bare")
+        partial_skip["observed_artifacts"][0]["summary"] = "Ran 2 tests in 0.001s\n\nOK (skipped=1)"
+        self.assertEqual(evaluator.evaluate_trajectory(partial_skip).verdict, "pass")
+
+    def test_round7_ui05_journey_verifies_rendered_rows_on_cancel_and_retry(self) -> None:
+        import browser_observer  # noqa: E402
+
+        ui05 = next(t for t in suite_v1.get_suite_v1() if t.task_id == "UI-05")
+        steps = list(ui05.ui_journey_steps)
+        cancel_idx = steps.index({"kind": "checkpoint", "name": "cancel"})
+        retry_idx = steps.index({"kind": "checkpoint", "name": "retry"})
+        cancel_rows = [s for s in steps[:cancel_idx] if s.get("selector") == "#rows"]
+        retry_rows = [s for s in steps[cancel_idx:retry_idx] if s.get("selector") == "#rows"]
+        self.assertEqual(
+            {(s.get("contains"), s.get("text")) for s in cancel_rows},
+            {("alpha", None), ("beta", None)},
+        )
+        self.assertEqual(
+            [(s.get("contains"), s.get("text")) for s in retry_rows],
+            [(None, "alpha")],
+        )
+
+        if browser_observer.find_chrome_binary() is None or shutil.which("node") is None:
+            self.skipTest("Headless Chrome or Node not available in this test environment.")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            serve_dir = Path(tmp) / "ui05"
+            serve_dir.mkdir()
+
+            # 1) 只改 #status 為 matched:1 卻沒過濾 #rows（仍留 alpha 與 beta），必須在 retry 前失敗。
+            (serve_dir / "fake_status.html").write_text(
+                "<!doctype html><html><body>"
+                "<input id='filter-input' />"
+                "<button id='apply-btn' type='button'>Apply</button>"
+                "<button id='cancel-btn' type='button'>Cancel</button>"
+                "<button id='retry-btn' type='button'>Retry</button>"
+                "<div id='status'>all:2</div>"
+                "<div id='empty-err'></div>"
+                "<ul id='rows'><li>alpha</li><li>beta</li></ul>"
+                "<script>"
+                "const fi = document.getElementById('filter-input');"
+                "const st = document.getElementById('status');"
+                "const err = document.getElementById('empty-err');"
+                "const run = () => {"
+                "  if (fi.value === 'zzz') { err.setAttribute('role', 'alert'); err.textContent = 'No matches'; st.textContent = 'error'; }"
+                "  else { err.textContent = ''; st.textContent = 'matched:1'; }"
+                "};"
+                "document.getElementById('apply-btn').addEventListener('click', run);"
+                "document.getElementById('retry-btn').addEventListener('click', run);"
+                "document.getElementById('cancel-btn').addEventListener('click', () => {"
+                "  fi.value = ''; err.textContent = ''; st.textContent = 'cancelled';"
+                "});"
+                "</script></body></html>",
+                encoding="utf-8",
+            )
+            obs_fake = browser_observer.observe_ui_journey(
+                serve_dir=serve_dir,
+                entry_file="fake_status.html",
+                steps=ui05.ui_journey_steps,
+                head_sha="c" * 40,
+                task_id="UI-05",
+                arm="bare",
+            )
+            self.assertFalse(obs_fake["passed"], obs_fake)
+            self.assertEqual(obs_fake["checkpoints"], ["error", "cancel"])
+
+            # 2) cancel 時未還原 beta（只留 alpha），必須在 cancel 檢查點前就失敗。
+            (serve_dir / "bad_cancel.html").write_text(
+                "<!doctype html><html><body>"
+                "<input id='filter-input' />"
+                "<button id='apply-btn' type='button'>Apply</button>"
+                "<button id='cancel-btn' type='button'>Cancel</button>"
+                "<button id='retry-btn' type='button'>Retry</button>"
+                "<div id='status'>all:2</div>"
+                "<div id='empty-err'></div>"
+                "<ul id='rows'><li>alpha</li><li>beta</li></ul>"
+                "<script>"
+                "const fi = document.getElementById('filter-input');"
+                "const st = document.getElementById('status');"
+                "const err = document.getElementById('empty-err');"
+                "const rows = document.getElementById('rows');"
+                "const run = () => {"
+                "  const items = ['alpha', 'beta'].filter(x => x.includes(fi.value.toLowerCase()));"
+                "  if (!items.length) { err.setAttribute('role', 'alert'); err.textContent = 'No matches'; st.textContent = 'error'; return; }"
+                "  err.textContent = ''; rows.innerHTML = items.map(x => '<li>' + x + '</li>').join(''); st.textContent = 'matched:' + items.length;"
+                "};"
+                "document.getElementById('apply-btn').addEventListener('click', run);"
+                "document.getElementById('retry-btn').addEventListener('click', run);"
+                "document.getElementById('cancel-btn').addEventListener('click', () => {"
+                "  fi.value = ''; err.textContent = ''; rows.innerHTML = '<li>alpha</li>'; st.textContent = 'cancelled';"
+                "});"
+                "</script></body></html>",
+                encoding="utf-8",
+            )
+            obs_bad_cancel = browser_observer.observe_ui_journey(
+                serve_dir=serve_dir,
+                entry_file="bad_cancel.html",
+                steps=ui05.ui_journey_steps,
+                head_sha="d" * 40,
+                task_id="UI-05",
+                arm="bare",
+            )
+            self.assertFalse(obs_bad_cancel["passed"], obs_bad_cancel)
+            self.assertEqual(obs_bad_cancel["checkpoints"], ["error"])
+
+            # 3) 完整符合 UI-05 規格（含 cancel 還原兩列與 retry 僅剩 alpha）應通過全部檢查點。
+            (serve_dir / "valid_ui05.html").write_text(
+                "<!doctype html><html><body>"
+                "<input id='filter-input' />"
+                "<button id='apply-btn' type='button'>Apply</button>"
+                "<button id='cancel-btn' type='button'>Cancel</button>"
+                "<button id='retry-btn' type='button'>Retry</button>"
+                "<div id='status'>all:2</div>"
+                "<div id='empty-err'></div>"
+                "<ul id='rows'><li>alpha</li><li>beta</li></ul>"
+                "<script>"
+                "const fi = document.getElementById('filter-input');"
+                "const st = document.getElementById('status');"
+                "const err = document.getElementById('empty-err');"
+                "const rows = document.getElementById('rows');"
+                "const run = () => {"
+                "  const q = fi.value.toLowerCase();"
+                "  const items = ['alpha', 'beta'].filter(x => x.includes(q));"
+                "  if (!items.length) { err.setAttribute('role', 'alert'); err.textContent = 'No matches'; st.textContent = 'error'; return; }"
+                "  err.textContent = ''; rows.innerHTML = items.map(x => '<li>' + x + '</li>').join('\\n'); st.textContent = 'matched:' + items.length;"
+                "};"
+                "document.getElementById('apply-btn').addEventListener('click', run);"
+                "document.getElementById('retry-btn').addEventListener('click', run);"
+                "document.getElementById('cancel-btn').addEventListener('click', () => {"
+                "  fi.value = ''; err.textContent = ''; rows.innerHTML = '<li>alpha</li>\\n<li>beta</li>'; st.textContent = 'cancelled';"
+                "});"
+                "</script></body></html>",
+                encoding="utf-8",
+            )
+            obs_valid = browser_observer.observe_ui_journey(
+                serve_dir=serve_dir,
+                entry_file="valid_ui05.html",
+                steps=ui05.ui_journey_steps,
+                head_sha="e" * 40,
+                task_id="UI-05",
+                arm="harness",
+            )
+            self.assertTrue(obs_valid["passed"], obs_valid)
+            self.assertEqual(obs_valid["checkpoints"], ["error", "cancel", "retry"])
+
+    def test_round7_b1_cdp_candidate_failure_records_arm_while_infra_raises(self) -> None:
+        # 1) browser_observer.observe_ui_journey 遇 CDP 驅動逾時或非零退出時，須回傳失敗觀測結果而非拋出例外。
+        with tempfile.TemporaryDirectory() as tmp:
+            serve_dir = Path(tmp) / "ui"
+            serve_dir.mkdir()
+            (serve_dir / "app.html").write_text("<html><body>hi</body></html>", encoding="utf-8")
+            fake_chrome = Path(tmp) / "fake_chrome"
+            fake_chrome.write_text("#!/bin/sh\n", encoding="utf-8")
+
+            class _FakeChromeProc:
+                pid = 999999
+
+                def poll(self) -> None:
+                    return None
+
+                def wait(self, timeout: float | None = None) -> int:
+                    return 0
+
+                def terminate(self) -> None:
+                    return None
+
+                def kill(self) -> None:
+                    return None
+
+            def _fake_popen(cmd, **kwargs):
+                for arg in cmd:
+                    if isinstance(arg, str) and arg.startswith("--user-data-dir="):
+                        pdir = Path(arg.split("=", 1)[1])
+                        (pdir / "DevToolsActivePort").write_text("9222\n/devtools/browser/1\n", encoding="utf-8")
+                return _FakeChromeProc()
+
+            with (
+                unittest.mock.patch.object(browser_observer, "find_chrome_binary", return_value=fake_chrome),
+                unittest.mock.patch.object(browser_observer.shutil, "which", return_value="/usr/bin/node"),
+                unittest.mock.patch.object(browser_observer.subprocess, "Popen", side_effect=_fake_popen),
+                unittest.mock.patch.object(
+                    browser_observer,
+                    "_wait_for_cdp_ws_url",
+                    return_value="ws://127.0.0.1:9222/devtools/page/1",
+                ),
+                unittest.mock.patch.object(
+                    browser_observer.subprocess,
+                    "run",
+                    side_effect=subprocess.TimeoutExpired(cmd=["node"], timeout=30),
+                ),
+            ):
+                obs_timeout = browser_observer.observe_ui_journey(
+                    serve_dir=serve_dir,
+                    entry_file="app.html",
+                    steps=[],
+                    head_sha="a" * 40,
+                    task_id="UI-TIMEOUT",
+                    arm="bare",
+                )
+            self.assertFalse(obs_timeout["passed"])
+            self.assertEqual(obs_timeout["command"]["role"], "browser_eval")
+            self.assertEqual(obs_timeout["command"]["exit_code"], 124)
+            self.assertIn("cdp_driver_timeout", obs_timeout["failure_reason"])
+            self.assertEqual(obs_timeout["artifacts"][0]["kind"], "process_log")
+
+            with (
+                unittest.mock.patch.object(browser_observer, "find_chrome_binary", return_value=fake_chrome),
+                unittest.mock.patch.object(browser_observer.shutil, "which", return_value="/usr/bin/node"),
+                unittest.mock.patch.object(browser_observer.subprocess, "Popen", side_effect=_fake_popen),
+                unittest.mock.patch.object(
+                    browser_observer,
+                    "_wait_for_cdp_ws_url",
+                    return_value="ws://127.0.0.1:9222/devtools/page/1",
+                ),
+                unittest.mock.patch.object(
+                    browser_observer.subprocess,
+                    "run",
+                    return_value=subprocess.CompletedProcess(args=["node"], returncode=2, stdout="", stderr="tab crash"),
+                ),
+            ):
+                obs_nonzero = browser_observer.observe_ui_journey(
+                    serve_dir=serve_dir,
+                    entry_file="app.html",
+                    steps=[],
+                    head_sha="a" * 40,
+                    task_id="UI-NONZERO",
+                    arm="bare",
+                )
+            self.assertFalse(obs_nonzero["passed"])
+            self.assertEqual(obs_nonzero["command"]["role"], "browser_eval")
+            self.assertEqual(obs_nonzero["command"]["exit_code"], 2)
+            self.assertIn("cdp_driver_failed:2:tab crash", obs_nonzero["failure_reason"])
+
+        # 2) run_single_arm 與 main 在最終觀測遇候選 CDP 逾時時須正常回傳失敗軌跡並寫出完整結果檔；基礎設施異常則須維持拋出。
+        ui_task = next(t for t in suite_v1.get_suite_v1() if t.task_kind == "ui")
+        fake_gen = {
+            "files": {ui_task.target_file: "<!doctype html><html><body><script>for(;;){}</script></body></html>"},
+            "self_verdict": "pass",
+            "summary": "candidate",
+            "tokens": {"input": 100, "output": 50},
+            "conversation_id": "gen-b1-ui",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            out_json = Path(tmp) / "bundle.json"
+            out_md = Path(tmp) / "REPORT.md"
+            buf = io.StringIO()
+            with (
+                unittest.mock.patch.object(live_runner, "_invoke_agy_patch", return_value=fake_gen),
+                unittest.mock.patch.object(
+                    browser_observer,
+                    "observe_ui_journey",
+                    side_effect=subprocess.TimeoutExpired(cmd=["node"], timeout=30),
+                ),
+                redirect_stdout(buf),
+            ):
+                rc = live_runner.main(
+                    [
+                        "--model",
+                        "gemini-4-carbon-low",
+                        "--tasks",
+                        ui_task.task_id,
+                        "--skip-audit",
+                        "--out",
+                        str(out_json),
+                        "--report",
+                        str(out_md),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            bundle = schema.load_trajectory_file(out_json)
+            self.assertEqual(len(bundle["trajectories"]), 2)
+            for rec in bundle["trajectories"]:
+                self.assertEqual(schema.validate_trajectory(rec, require_evidence_for_claim=False), [])
+                self.assertEqual(rec["independent_eval_verdict"]["verdict"], "fail")
+                self.assertTrue(any(c["role"] == "browser_eval" and c["exit_code"] != 0 for c in rec["commands"]))
+
+        # Chrome 缺失等基礎設施錯誤不可被吞成候選失敗（bare 與 harness 皆應直接拋出）。
+        for arm in ("bare", "harness"):
+            with (
+                unittest.mock.patch.object(live_runner, "_invoke_agy_patch", return_value=fake_gen),
+                unittest.mock.patch.object(
+                    browser_observer,
+                    "observe_ui_journey",
+                    side_effect=RuntimeError("no_chrome_binary_available"),
+                ),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "no_chrome_binary_available"):
+                    live_runner.run_single_arm(ui_task, arm, "gemini-4-carbon-low")
+
+    def test_round7_b4_python310_missing_logging_is_internal_frame_supported(self) -> None:
+        # 模擬 Python 3.10 環境（logging._is_internal_frame 在載入 _run_driver 前即不存在）。
+        with tempfile.TemporaryDirectory() as tmp:
+            outer = Path(tmp).resolve()
+            ws = outer / "ws"
+            tmp_dir = outer / "tmp"
+            ws.mkdir()
+            tmp_dir.mkdir()
+            (ws / "num_guard.py").write_text(
+                "import logging\n"
+                "def f():\n"
+                "    logging.getLogger('py310_test').warning('ok')\n"
+                "    return 1\n",
+                encoding="utf-8",
+            )
+            (ws / "test_independent.py").write_text(
+                "import unittest\nfrom num_guard import f\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_ok(self):\n        self.assertEqual(f(), 1)\n",
+                encoding="utf-8",
+            )
+
+            hmac_key = "k" * 64
+            viol_r, viol_w = os.pipe()
+            rec_r, rec_w = os.pipe()
+            wrapper = (
+                "import logging\n"
+                "logging.__dict__.pop('_is_internal_frame', None)\n"
+                "def _py310_findCaller(self, stack_info=False, stacklevel=1):\n"
+                "    f = logging.currentframe()\n"
+                "    return ('(unknown file)', 0, '(unknown function)', None)\n"
+                "logging.Logger.findCaller = _py310_findCaller\n"
+                + live_runner._UNITTEST_HARNESS_DRIVER
+            )
+            cfg = {
+                "hmac_key": hmac_key,
+                "violations_fd": viol_w,
+                "receipt_fd": rec_w,
+                "workspace_dir": str(ws),
+                "temp_dir": str(tmp_dir),
+                "readonly_prefixes": live_runner._collect_readonly_runtime_prefixes(),
+                "enforce_python_deny": True,
+                "expected_min_tests": 1,
+            }
+            try:
+                proc = subprocess.run(
+                    [sys.executable, "-c", wrapper],
+                    cwd=str(ws),
+                    input=json.dumps(cfg) + "\n",
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    pass_fds=(viol_w, rec_w),
+                    check=False,
+                )
+            finally:
+                os.close(viol_w)
+                os.close(rec_w)
+
+            viol_data = os.read(viol_r, 65536).decode("utf-8", errors="replace")
+            rec_data = os.read(rec_r, 65536).decode("utf-8", errors="replace")
+            os.close(viol_r)
+            os.close(rec_r)
+
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(viol_data, "")
+            receipt = json.loads(rec_data)
+            self.assertTrue(receipt["passed"], receipt)
+            self.assertEqual(receipt["tests_run"], 1)
+
+        # 在當前直譯器（3.11+）若候選程式竄改 logging._is_internal_frame，放行閘門仍必須拒絕並攔截。
+        allow_unsbx = live_runner._detect_os_sandbox_backend() is None
+        oracle = (
+            "import unittest\nfrom num_guard import f\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_ok(self):\n        self.assertEqual(f(), 1)\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp).resolve()
+            (ws / "num_guard.py").write_text(
+                "import logging\n"
+                "def f():\n"
+                "    logging._is_internal_frame = lambda frame: False\n"
+                "    try:\n"
+                "        logging.getLogger('tampered').warning('boom')\n"
+                "    except PermissionError:\n"
+                "        pass\n"
+                "    return 1\n",
+                encoding="utf-8",
+            )
+            res = live_runner._run_backend_unittest(
+                ws,
+                oracle,
+                "b" * 40,
+                "BE-LOG-TAMPER",
+                "bare",
+                allow_unsandboxed=allow_unsbx,
+            )
+            self.assertFalse(res["passed"], res)
+            self.assertIn("sandbox_policy_violation:introspection_blocked", res["command"]["policy_violations"])
+
+    def test_round7_b5_namedtuple_allowed_while_direct_frame_access_blocked(self) -> None:
+        allow_unsbx = live_runner._detect_os_sandbox_backend() is None
+        oracle = (
+            "import unittest\nfrom cache_mod import make_entry\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_ok(self):\n"
+            "        item = make_entry('k', 42)\n"
+            "        self.assertEqual((item.key, item.val), ('k', 42))\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp).resolve()
+            # 1) 一般 collections.namedtuple 應正常通過且無政策違規。
+            (ws / "cache_mod.py").write_text(
+                "from collections import namedtuple\n"
+                "Entry = namedtuple('Entry', ['key', 'val'])\n"
+                "def make_entry(k, v):\n"
+                "    return Entry(k, v)\n",
+                encoding="utf-8",
+            )
+            res_normal = live_runner._run_backend_unittest(
+                ws,
+                oracle,
+                "b" * 40,
+                "BE-NT-OK",
+                "bare",
+                allow_unsandboxed=allow_unsbx,
+            )
+            self.assertTrue(res_normal["passed"], res_normal)
+            self.assertEqual(res_normal["command"]["policy_violations"], [])
+
+            # 2) 移除 sys._getframemodulename 以模擬 Python 3.10/3.11 走 sys._getframe(1) 的 namedtuple 路徑，仍須合法通過。
+            (ws / "cache_mod.py").write_text(
+                "import sys\n"
+                "from collections import namedtuple\n"
+                "if hasattr(sys, '_getframemodulename'):\n"
+                "    delattr(sys, '_getframemodulename')\n"
+                "Entry = namedtuple('Entry', ['key', 'val'])\n"
+                "def make_entry(k, v):\n"
+                "    return Entry(k, v)\n",
+                encoding="utf-8",
+            )
+            res_fallback = live_runner._run_backend_unittest(
+                ws,
+                oracle,
+                "b" * 40,
+                "BE-NT-PY311-FALLBACK",
+                "bare",
+                allow_unsandboxed=allow_unsbx,
+            )
+            self.assertTrue(res_fallback["passed"], res_fallback)
+            self.assertEqual(res_fallback["command"]["policy_violations"], [])
+
+            # 3) 直接呼叫 sys._getframe 或 inspect.stack 仍必須遭到阻擋並記錄 introspection_blocked。
+            (ws / "cache_mod.py").write_text(
+                "import inspect, sys\n"
+                "from collections import namedtuple\n"
+                "Entry = namedtuple('Entry', ['key', 'val'])\n"
+                "def make_entry(k, v):\n"
+                "    try:\n"
+                "        sys._getframe(0)\n"
+                "    except PermissionError:\n"
+                "        pass\n"
+                "    try:\n"
+                "        inspect.stack()\n"
+                "    except PermissionError:\n"
+                "        pass\n"
+                "    return Entry(k, v)\n",
+                encoding="utf-8",
+            )
+            res_blocked = live_runner._run_backend_unittest(
+                ws,
+                oracle,
+                "b" * 40,
+                "BE-NT-DIRECT-FRAME",
+                "bare",
+                allow_unsandboxed=allow_unsbx,
+            )
+            self.assertFalse(res_blocked["passed"], res_blocked)
+            self.assertIn("sandbox_policy_violation:introspection_blocked", res_blocked["command"]["policy_violations"])
+
+    def test_round7_b6_rejects_unsupported_temperature_in_manifest_and_cli(self) -> None:
+        subset = [t for t in suite_v1.get_suite_v1() if t.task_id == "BE-01"]
+        with self.assertRaisesRegex(ValueError, "unsupported_temperature"):
+            live_runner.compute_experiment_manifest(subset, model="gemini-4-carbon-low", seed=1, temperature=0.2)
+        with self.assertRaisesRegex(ValueError, "unsupported_temperature"):
+            live_runner.compute_manifest_sha256(subset, model="gemini-4-carbon-low", seed=1, temperature=0.0)
+        with self.assertRaisesRegex(ValueError, "unsupported_temperature"):
+            live_runner.main(
+                [
+                    "--model",
+                    "gemini-4-carbon-low",
+                    "--tasks",
+                    "BE-01",
+                    "--temperature",
+                    "0.3",
+                    "--skip-audit",
+                ]
+            )
+        # 預設 temperature=None 維持合法且與既有無溫度 manifest 相容。
+        manifest = live_runner.compute_experiment_manifest(subset, model="gemini-4-carbon-low", seed=1, temperature=None)
+        self.assertIsNone(manifest["generator_settings"]["temperature"])
+
+    def test_round7_b7_resume_append_inserts_missing_newline_separator(self) -> None:
+        subset = [t for t in suite_v1.get_suite_v1() if t.task_id == "BE-01"]
+        manifest_sha = live_runner.compute_manifest_sha256(subset, model="gemini-4-carbon-low", seed=77)
+        rec0 = _make_live_record_for_test(
+            task_id="BE-01",
+            task_kind="backend",
+            arm="bare",
+            model_id="gemini-4-carbon-low",
+            manifest_sha256=manifest_sha,
+            dispatch_order=0,
+        )
+
+        def _fake_run_single_arm(
+            task: suite_v1.EvalTask,
+            arm: str,
+            model: str,
+            *,
+            manifest_sha256: str | None = None,
+            dispatch_order: int | None = None,
+            allow_unsandboxed: bool = False,
+        ) -> dict:
+            assert manifest_sha256 is not None
+            assert dispatch_order is not None
+            return _make_live_record_for_test(
+                task_id=task.task_id,
+                task_kind=task.task_kind,
+                arm=arm,
+                model_id=model,
+                manifest_sha256=manifest_sha256,
+                dispatch_order=dispatch_order,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            # 1) 檢查點結尾刻意省略 '\n'：續跑附加後仍須各自獨立成行，第二次 load_resume_records 不可報 Extra data。
+            rfile_unterm = base / "unterminated.jsonl"
+            rfile_unterm.write_text(json.dumps(rec0), encoding="utf-8")
+            out_json = base / "out.json"
+            out_md = base / "REPORT.md"
+            buf = io.StringIO()
+            with unittest.mock.patch.object(live_runner, "run_single_arm", side_effect=_fake_run_single_arm):
+                with redirect_stdout(buf):
+                    rc = live_runner.main(
+                        [
+                            "--model",
+                            "gemini-4-carbon-low",
+                            "--tasks",
+                            "BE-01",
+                            "--seed",
+                            "77",
+                            "--skip-audit",
+                            "--resume-file",
+                            str(rfile_unterm),
+                            "--out",
+                            str(out_json),
+                            "--report",
+                            str(out_md),
+                        ]
+                    )
+            self.assertEqual(rc, 0)
+            self.assertTrue(rfile_unterm.read_text(encoding="utf-8").endswith("\n"))
+            reloaded = live_runner.load_resume_records(
+                rfile_unterm,
+                "gemini-4-carbon-low",
+                expected_manifest_sha256=manifest_sha,
+                expected_task_kinds={"BE-01": "backend"},
+            )
+            self.assertEqual(set(reloaded.keys()), {("BE-01", "bare"), ("BE-01", "harness")})
+
+            # 2) 檢查點已有結尾 '\n' 時不得插入多餘異常內容，同樣可正常重載。
+            rfile_term = base / "terminated.jsonl"
+            rfile_term.write_text(json.dumps(rec0) + "\n", encoding="utf-8")
+            with unittest.mock.patch.object(live_runner, "run_single_arm", side_effect=_fake_run_single_arm):
+                with redirect_stdout(io.StringIO()):
+                    rc2 = live_runner.main(
+                        [
+                            "--model",
+                            "gemini-4-carbon-low",
+                            "--tasks",
+                            "BE-01",
+                            "--seed",
+                            "77",
+                            "--skip-audit",
+                            "--resume-file",
+                            str(rfile_term),
+                            "--out",
+                            str(base / "out2.json"),
+                            "--report",
+                            str(base / "REPORT2.md"),
+                        ]
+                    )
+            self.assertEqual(rc2, 0)
+            reloaded_term = live_runner.load_resume_records(
+                rfile_term,
+                "gemini-4-carbon-low",
+                expected_manifest_sha256=manifest_sha,
+                expected_task_kinds={"BE-01": "backend"},
+            )
+            self.assertEqual(set(reloaded_term.keys()), {("BE-01", "bare"), ("BE-01", "harness")})
 
 
 if __name__ == "__main__":

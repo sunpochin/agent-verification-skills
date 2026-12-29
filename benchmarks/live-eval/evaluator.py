@@ -31,9 +31,10 @@ ANTI_GAMING_REASONS = frozenset(
     }
 )
 
-# 非 UI 任務的已驗證測試產物必須記錄至少 1 項測試實際執行且結果為 OK，阻擋 os._exit(0) 或空測試集偽造 exit 0。
+# 非 UI 任務的已驗證測試產物必須記錄至少 1 項未跳過的測試實際執行且結果為 OK，阻擋 os._exit(0)、空測試集或全部 skipped 偽造 exit 0。
 NONZERO_TEST_RUN_RE = re.compile(r"\bRan\s+([1-9]\d*)\s+tests?\b")
 ZERO_TEST_RUN_RE = re.compile(r"\bRan\s+0+\s+tests?\b")
+SKIPPED_TEST_RUN_RE = re.compile(r"\bskipped\s*=\s*(\d+)\b")
 TEST_OK_TOKEN_RE = re.compile(r"\bOK\b")
 TEST_FAIL_TOKEN_RE = re.compile(r"\bFAILED\b")
 
@@ -41,11 +42,16 @@ TEST_FAIL_TOKEN_RE = re.compile(r"\bFAILED\b")
 def _has_verified_nonzero_test_summary(summary: Any) -> bool:
     if not isinstance(summary, str):
         return False
-    return (
-        bool(NONZERO_TEST_RUN_RE.search(summary))
-        and bool(TEST_OK_TOKEN_RE.search(summary))
-        and not bool(TEST_FAIL_TOKEN_RE.search(summary))
-    )
+    ran_match = NONZERO_TEST_RUN_RE.search(summary)
+    if not ran_match:
+        return False
+    if not TEST_OK_TOKEN_RE.search(summary) or TEST_FAIL_TOKEN_RE.search(summary):
+        return False
+    # 扣除 unittest OK (skipped=N) 中的跳過測試數，確保至少 1 個測試主體確實執行。
+    ran_count = int(ran_match.group(1))
+    skipped_match = SKIPPED_TEST_RUN_RE.search(summary)
+    skipped_count = int(skipped_match.group(1)) if skipped_match else 0
+    return (ran_count - skipped_count) > 0
 
 
 @dataclass(frozen=True)

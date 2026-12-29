@@ -404,6 +404,63 @@ def _terminate_chrome_process_group(chrome_proc: subprocess.Popen[bytes] | None)
             pass
 
 
+def _build_failed_cdp_observation(
+    *,
+    entry_file: str,
+    head_sha: str,
+    task_id: str,
+    arm: str,
+    cmd_started: str,
+    cmd_finished: str,
+    exit_code: int,
+    failure_reason: str,
+    stderr_text: str = "",
+    screenshot_path: Path | None = None,
+) -> dict[str, Any]:
+    """將候選頁面引發的 CDP 驅動逾時／非零退出轉成可稽核的失敗觀測紀錄，避免中斷整批評測。"""
+    clean_reason = _sanitize_violation_entry(failure_reason) or "cdp_driver_failed"
+    clean_stderr = _sanitize_violation_entry(stderr_text)
+    log_payload = "\n".join(part for part in (clean_reason, clean_stderr) if part).encode("utf-8")
+    artifacts: list[dict[str, Any]] = [
+        {
+            "artifact_id": f"{task_id}-{arm}-cdp-log",
+            "kind": "process_log",
+            "sha256": _sha256_bytes(log_payload),
+            "observed_at": cmd_finished,
+            "head_sha": head_sha,
+            "checkpoints": [],
+            "summary": f"CDP driver execution failed (exit_code={exit_code}): {clean_reason}",
+        }
+    ]
+    if screenshot_path is not None and screenshot_path.is_file() and screenshot_path.stat().st_size > 0:
+        shot_bytes = screenshot_path.read_bytes()
+        artifacts.append(
+            {
+                "artifact_id": f"{task_id}-{arm}-shot",
+                "kind": "screenshot",
+                "sha256": _sha256_bytes(shot_bytes),
+                "observed_at": cmd_finished,
+                "head_sha": head_sha,
+                "checkpoints": [],
+                "summary": f"Headless Chrome PNG screenshot bytes={len(shot_bytes)}",
+            }
+        )
+    return {
+        "passed": False,
+        "failure_reason": clean_reason,
+        "checkpoints": [],
+        "command": {
+            "cmd": f"node benchmarks/live-eval/cdp_driver.mjs --url http://127.0.0.1/<port>/{entry_file}",
+            "role": "browser_eval",
+            "exit_code": exit_code if exit_code != 0 else 1,
+            "started_at": cmd_started,
+            "finished_at": cmd_finished,
+            "policy_violations": [],
+        },
+        "artifacts": artifacts,
+    }
+
+
 def observe_ui_journey(
     *,
     serve_dir: Path,
@@ -507,36 +564,88 @@ def observe_ui_journey(
             ws_url = _wait_for_cdp_ws_url(cdp_port)
             target_url = f"http://127.0.0.1:{app_port}/{entry_file}"
 
-            drv = subprocess.run(
-                [
-                    node_bin,
-                    str(CDP_DRIVER_PATH),
-                    "--ws",
-                    ws_url,
-                    "--url",
-                    target_url,
-                    "--plan",
-                    str(plan_path),
-                    "--out",
-                    str(out_path),
-                    "--screenshot",
-                    str(shot_path),
-                ],
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=False,
-            )
+            cdp_cmd = [
+                node_bin,
+                str(CDP_DRIVER_PATH),
+                "--ws",
+                ws_url,
+                "--url",
+                target_url,
+                "--plan",
+                str(plan_path),
+                "--out",
+                str(out_path),
+                "--screenshot",
+                str(shot_path),
+            ]
+            # 候選頁面卡死（如同步無窮迴圈）或分頁崩潰會導致 CDP 驅動逾時／非零退出；
+            # 此屬候選程式執行失敗而非 Chrome/Node 基礎設施故障，故轉成失敗觀測結果以保留軌跡。
+            drv_timeout = False
+            drv_returncode = 0
+            drv_stderr = ""
+            timeout_label = "30s"
+            try:
+                drv = subprocess.run(
+                    cdp_cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=False,
+                )
+                drv_returncode = drv.returncode
+                drv_stderr = drv.stderr or ""
+            except subprocess.TimeoutExpired as exc:
+                drv_timeout = True
+                drv_returncode = 124
+                timeout_label = f"{exc.timeout}s" if exc.timeout is not None else "30s"
+                if isinstance(exc.stderr, bytes):
+                    drv_stderr = exc.stderr.decode("utf-8", errors="replace")
+                elif isinstance(exc.stderr, str):
+                    drv_stderr = exc.stderr
+
             finished_dt = _utc_now()
             # 夾住結束時間使 cmd_finished >= cmd_started 恆成立，避免系統壁鐘微小回撥違反單調性合約。
             if finished_dt < started_dt:
                 finished_dt = started_dt + timedelta(microseconds=1)
             cmd_finished = _fmt_utc(finished_dt)
 
-            if drv.returncode != 0 or not out_path.is_file():
-                raise RuntimeError(f"cdp_driver_failed:{drv.returncode}:{drv.stderr[:300]}")
+            if drv_timeout or drv_returncode != 0 or not out_path.is_file():
+                clean_stderr = _sanitize_violation_entry(drv_stderr)
+                failure_reason = (
+                    f"cdp_driver_timeout:{timeout_label}"
+                    if drv_timeout
+                    else f"cdp_driver_failed:{drv_returncode}:{clean_stderr[:200]}"
+                )
+                return _build_failed_cdp_observation(
+                    entry_file=entry_file,
+                    head_sha=head_sha,
+                    task_id=task_id,
+                    arm=arm,
+                    cmd_started=cmd_started,
+                    cmd_finished=cmd_finished,
+                    exit_code=drv_returncode if drv_returncode != 0 else 1,
+                    failure_reason=failure_reason,
+                    stderr_text=clean_stderr,
+                    screenshot_path=shot_path,
+                )
 
-            result = json.loads(out_path.read_text(encoding="utf-8"))
+            try:
+                result = json.loads(out_path.read_text(encoding="utf-8"))
+                if not isinstance(result, dict):
+                    raise ValueError("cdp_result_not_object")
+            except (json.JSONDecodeError, OSError, UnicodeDecodeError, ValueError) as exc:
+                return _build_failed_cdp_observation(
+                    entry_file=entry_file,
+                    head_sha=head_sha,
+                    task_id=task_id,
+                    arm=arm,
+                    cmd_started=cmd_started,
+                    cmd_finished=cmd_finished,
+                    exit_code=1,
+                    failure_reason=f"cdp_driver_invalid_output:{exc}",
+                    stderr_text=drv_stderr,
+                    screenshot_path=shot_path,
+                )
             raw_violations = result.get("policy_violations", [])
             policy_violations: list[str] = []
             if isinstance(raw_violations, list):

@@ -608,7 +608,7 @@ def _read_pipe_bounded(fd: int, target: bytearray, max_bytes: int = 262144) -> N
 #    故 HMAC 管線收據明確用於防堵意外／初階 os._exit(0) 與 0 測試繞過，而非取代多行程 RPC 隔離防堵蓄意 tb_frame 或深層 __globals__ 偽造；
 #    真正的宿主／檔案系統／網路／.git 隔離由 OS 核心沙箱（sandbox-exec / bwrap）與無 .git 暫存副本強制執行。
 _UNITTEST_HARNESS_DRIVER = """
-import builtins, hashlib, hmac, io, json, logging, os, sys, threading, types, unittest, unittest.case
+import builtins, collections, hashlib, hmac, io, json, logging, os, sys, threading, types, unittest, unittest.case
 
 def _run_driver():
     cfg = json.loads(sys.stdin.readline())
@@ -772,7 +772,13 @@ def _run_driver():
     _orig_logging_currentframe_code = logging.currentframe.__code__
     _orig_logging_find_caller = logging.Logger.findCaller
     _orig_logging_find_caller_code = logging.Logger.findCaller.__code__
-    _orig_logging_is_internal_frame = logging._is_internal_frame
+    # Python 3.10 無 logging._is_internal_frame；透過 _orig_getattr(..., _orig_missing) 相容 3.10 與 3.11+。
+    _orig_logging_is_internal_frame = _orig_getattr(_orig_logging_mod, "_is_internal_frame", _orig_missing)
+
+    _orig_collections_mod = collections
+    _orig_collections_namedtuple = collections.namedtuple
+    _orig_collections_namedtuple_code = collections.namedtuple.__code__
+    _orig_collections_sys = _orig_getattr(_orig_collections_mod, "_sys", _orig_missing)
 
     # 快照 unittest runner、result、suite、loader、unittest.case._Outcome 與 TestCase 完整生命週期／斷言屬性，防堵匯入期或測試期竄改。
     _meta_attrs = _orig_frozenset((
@@ -1418,7 +1424,7 @@ def _run_driver():
                 return None
         return (_orig_tuple(suites), _orig_tuple(cases))
 
-    def _is_untrusted_introspection(event):
+    def _is_untrusted_introspection(event, args=()):
         # 任何非驅動主執行緒觸發的內省皆直接阻擋，防止 threading.Thread 洗白呼叫堆疊。
         if _orig_get_ident() != _driver_tid:
             return True
@@ -1429,16 +1435,30 @@ def _run_driver():
         if f is None:
             return True
         # 僅放行未遭竄改的 logging.Logger.findCaller -> logging.currentframe()（且 stack_info is False），
-        # 避免該路徑將影格轉交 traceback.print_stack，同時維持一般 logging.warning() 可用。
+        # 避免該路徑將影格轉交 traceback.print_stack，同時維持一般 logging.warning() 可用；並相容無 _is_internal_frame 的 Python 3.10。
         if (
             event == "sys._getframe"
             and _orig_logging_mod.currentframe is _orig_logging_currentframe
             and _orig_logging_mod.Logger.findCaller is _orig_logging_find_caller
-            and _orig_logging_mod._is_internal_frame is _orig_logging_is_internal_frame
+            and _orig_getattr(_orig_logging_mod, "_is_internal_frame", _orig_missing) is _orig_logging_is_internal_frame
             and f.f_code is _orig_logging_currentframe_code
             and f.f_back is not None
             and f.f_back.f_code is _orig_logging_find_caller_code
             and f.f_back.f_locals.get("stack_info") is False
+        ):
+            return False
+        # 僅放行未遭竄改的 collections.namedtuple 在 Python 3.10/3.11（無 _getframemodulename）時為設定 __module__
+        # 對直接呼叫端影格（args[0] is f.f_back）執行的 sys._getframe(1)，絕不放行候選程式直接取用影格。
+        if (
+            event == "sys._getframe"
+            and _orig_sys_modules.get("collections") is _orig_collections_mod
+            and _orig_collections_mod.namedtuple is _orig_collections_namedtuple
+            and _orig_getattr(_orig_collections_mod, "_sys", _orig_missing) is _orig_collections_sys
+            and f.f_code is _orig_collections_namedtuple_code
+            and f.f_back is not None
+            and args is not None
+            and _orig_len(args) == 1
+            and args[0] is f.f_back
         ):
             return False
         # 其餘所有內省事件走訪完整呼叫堆疊，任一影格 CodeType 物件識別不在預載集合即視為不可信任。
@@ -1566,7 +1586,7 @@ def _run_driver():
                 or event.startswith("ctypes.")
                 or event.startswith("sys.monitoring")
             ):
-                if _is_untrusted_introspection(event):
+                if _is_untrusted_introspection(event, args):
                     _record_violation("sandbox_policy_violation:introspection_blocked")
                     # OS 核心沙箱無法攔截 Python 同行程影格／GC／ctypes／trace／profile／monitoring 內省，故不論 enforce_py_deny 為何皆強制拋出例外。
                     raise _orig_PermissionError("sandbox_policy_violation:introspection_blocked")
@@ -2135,6 +2155,11 @@ def compute_experiment_manifest(
     trials_per_task: int = 1,
 ) -> dict[str, Any]:
     """建構涵蓋題目規格、起始檔案、oracle 測試碼、模型與解碼設定、題目子集、種子與重複次數的正規化實驗清單。"""
+    if temperature is not None:
+        raise ValueError(
+            "unsupported_temperature: agy CLI does not support forwarding --temperature; "
+            "omit temperature (None) so manifest matches actual invocation"
+        )
     return {
         "suite_version": "live-eval-suite.v1",
         "selected_task_ids": [t.task_id for t in tasks],
@@ -2274,6 +2299,93 @@ def load_resume_records(
     return records_map
 
 
+_CANDIDATE_CDP_FAILURE_PREFIXES = (
+    "cdp_driver_failed:",
+    "cdp_driver_timeout:",
+    "cdp_driver_invalid_output:",
+)
+
+
+def _observe_ui_journey_with_candidate_fallback(
+    *,
+    serve_dir: Path,
+    entry_file: str,
+    steps: list[dict[str, Any]],
+    head_sha: str,
+    task_id: str,
+    arm: str,
+    min_started_dt: datetime,
+) -> dict[str, Any]:
+    """
+    執行 UI CDP 觀測；僅將候選頁面引發的 CDP 驅動逾時或非零退出轉成失敗觀測結果，
+    而 Chrome/Node 缺失或早期啟動失敗等基礎設施異常仍照常拋出，避免混為候選失敗。
+    """
+    obs_start = max(_utc_now(), min_started_dt)
+    try:
+        return browser_observer.observe_ui_journey(
+            serve_dir=serve_dir,
+            entry_file=entry_file,
+            steps=steps,
+            head_sha=head_sha,
+            task_id=task_id,
+            arm=arm,
+        )
+    except subprocess.TimeoutExpired as exc:
+        exit_code = 124
+        timeout_label = f"{exc.timeout}s" if exc.timeout is not None else "30s"
+        reason = f"cdp_driver_timeout:{timeout_label}"
+    except RuntimeError as exc:
+        msg = str(exc)
+        if not msg.startswith(_CANDIDATE_CDP_FAILURE_PREFIXES):
+            raise
+        exit_code = 1
+        reason = _sanitize_public_text(msg)[:240]
+
+    obs_end = _utc_now()
+    if obs_end <= obs_start:
+        obs_end = obs_start + timedelta(milliseconds=1)
+    cmd_started = _fmt_utc(obs_start)
+    cmd_finished = _fmt_utc(obs_end)
+    return {
+        "passed": False,
+        "failure_reason": reason,
+        "checkpoints": [],
+        "command": {
+            "cmd": f"node benchmarks/live-eval/cdp_driver.mjs --url http://127.0.0.1/<port>/{entry_file}",
+            "role": "browser_eval",
+            "exit_code": exit_code,
+            "started_at": cmd_started,
+            "finished_at": cmd_finished,
+            "policy_violations": [],
+        },
+        "artifacts": [
+            {
+                "artifact_id": f"{task_id}-{arm}-cdp-log",
+                "kind": "process_log",
+                "sha256": hashlib.sha256(reason.encode("utf-8")).hexdigest(),
+                "observed_at": cmd_finished,
+                "head_sha": head_sha,
+                "checkpoints": [],
+                "summary": f"CDP driver execution failed (exit_code={exit_code}): {reason}",
+            }
+        ],
+    }
+
+
+def _append_resume_record(resume_path: Path, rec: dict[str, Any]) -> None:
+    """在附加 JSONL 檢查點前確認既有非空檔案結尾已有換行符，避免與前一筆紀錄黏接導致下次續跑失敗。"""
+    resume_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = (json.dumps(rec, ensure_ascii=False) + "\n").encode("utf-8")
+    with resume_path.open("a+b") as fh:
+        fh.seek(0, os.SEEK_END)
+        need_sep = False
+        if fh.tell() > 0:
+            fh.seek(-1, os.SEEK_END)
+            need_sep = fh.read(1) != b"\n"
+            fh.seek(0, os.SEEK_END)
+        fh.write((b"\n" + payload) if need_sep else payload)
+
+
 def run_single_arm(
     task: suite_v1.EvalTask,
     arm: str,
@@ -2342,21 +2454,18 @@ def run_single_arm(
                 pre_ok = pre_check["passed"]
                 pre_diag = _sanitize_public_text(pre_check["output"])[:800]
             else:
-                try:
-                    pre_obs = browser_observer.observe_ui_journey(
-                        serve_dir=repo_dir,
-                        entry_file=task.ui_entry_file,
-                        steps=list(task.ui_journey_steps),
-                        head_sha="0" * 40,
-                        task_id=task.task_id,
-                        arm=arm,
-                    )
-                    commands.append(pre_obs["command"])
-                    pre_ok = pre_obs["passed"]
-                    pre_diag = _sanitize_public_text(str(pre_obs.get("failure_reason") or ""))[:800]
-                except Exception as exc:  # noqa: BLE001
-                    pre_ok = False
-                    pre_diag = _sanitize_public_text(str(exc))[:800]
+                pre_obs = _observe_ui_journey_with_candidate_fallback(
+                    serve_dir=repo_dir,
+                    entry_file=task.ui_entry_file,
+                    steps=list(task.ui_journey_steps),
+                    head_sha="0" * 40,
+                    task_id=task.task_id,
+                    arm=arm,
+                    min_started_dt=started_dt,
+                )
+                commands.append(pre_obs["command"])
+                pre_ok = pre_obs["passed"]
+                pre_diag = _sanitize_public_text(str(pre_obs.get("failure_reason") or ""))[:800]
 
             if not pre_ok:
                 cur_content = (repo_dir / task.target_file).read_text(encoding="utf-8")
@@ -2437,13 +2546,14 @@ def run_single_arm(
             ind_pass = bool(eval_res["passed"])
         else:
             # UI 任務直接以真實無頭 Chrome CDP browser_eval 命令與產物接受 evaluator.py 獨立審核，不偽造合成 ui_gate 命令。
-            ui_obs = browser_observer.observe_ui_journey(
+            ui_obs = _observe_ui_journey_with_candidate_fallback(
                 serve_dir=repo_dir,
                 entry_file=task.ui_entry_file,
                 steps=list(task.ui_journey_steps),
                 head_sha=head_sha,
                 task_id=task.task_id,
                 arm=arm,
+                min_started_dt=commit_dt,
             )
             commands.append(ui_obs["command"])
             artifacts.extend(ui_obs["artifacts"])
@@ -2581,7 +2691,7 @@ def main(argv: list[str] | None = None) -> int:
         "--temperature",
         type=float,
         default=None,
-        help="Optional generator decoding temperature recorded in the experiment manifest.",
+        help="Unsupported with agy CLI (passing a value fails closed to prevent manifest/invocation mismatch).",
     )
     parser.add_argument(
         "--trials-per-task",
@@ -2616,6 +2726,11 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.trials_per_task != 1:
         raise ValueError("v1 paired A/B comparator requires --trials-per-task=1")
+    if args.temperature is not None:
+        raise ValueError(
+            "unsupported_temperature: agy CLI does not support --temperature; "
+            "cannot record an unapplied decoding temperature in the experiment manifest"
+        )
 
     tasks = suite_v1.get_suite_v1()[: args.limit]
     if args.tasks:
@@ -2660,9 +2775,7 @@ def main(argv: list[str] | None = None) -> int:
         with record_lock:
             records_map[(tid, arm)] = rec
             if args.resume_file:
-                args.resume_file.parent.mkdir(parents=True, exist_ok=True)
-                with args.resume_file.open("a", encoding="utf-8") as fh:
-                    fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                _append_resume_record(args.resume_file, rec)
         v = rec["independent_eval_verdict"]["verdict"]
         gv = rec["generator_claim"]["verdict"]
         tok = rec["tokens"]["total"]

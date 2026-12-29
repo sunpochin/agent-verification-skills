@@ -721,10 +721,15 @@ def _ui_tasks() -> list[EvalTask]:
                 {"kind": "checkpoint", "name": "error"},
                 {"kind": "click", "selector": "#cancel-btn"},
                 {"kind": "assert_state", "selector": "#status", "contains": "cancelled"},
+                # 取消篩選後必須確認兩筆原始列皆已還原，才記錄 cancel 檢查點。
+                {"kind": "assert_state", "selector": "#rows", "contains": "alpha"},
+                {"kind": "assert_state", "selector": "#rows", "contains": "beta"},
                 {"kind": "checkpoint", "name": "cancel"},
                 {"kind": "fill", "selector": "#filter-input", "value": "alpha"},
                 {"kind": "click", "selector": "#retry-btn"},
                 {"kind": "assert_state", "selector": "#status", "contains": "matched:1"},
+                # 重試篩選後必須以精確文字比對確認 #rows 僅剩 alpha，防止只更新 #status 卻未過濾列表。
+                {"kind": "assert_state", "selector": "#rows", "text": "alpha"},
                 {"kind": "checkpoint", "name": "retry"},
             ),
         ),
