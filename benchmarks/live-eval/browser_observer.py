@@ -91,18 +91,18 @@ def _sha256_bytes(data: bytes) -> str:
 
 
 def _has_unsafe_url_traversal(raw_url_path: str) -> bool:
-    """多輪 URL 解碼檢查，阻擋 %2e%2e / %252e%252e、反斜線或 NUL 字元在 translate_path 靜默摺疊前穿透。"""
+    """多輪 URL 解碼檢查，阻擋 %2e%2e / %252e%252e、反斜線、NUL 或 .git 路徑段在 translate_path 靜默摺疊前穿透。"""
     cur = urllib.parse.urlsplit(raw_url_path).path
     for _ in range(3):
         if "\x00" in cur or "\\" in cur:
             return True
-        if any(seg == ".." for seg in cur.split("/")):
+        if any(seg == ".." or seg.lower() == ".git" for seg in cur.split("/")):
             return True
         nxt = urllib.parse.unquote(cur)
         if nxt == cur:
             break
         cur = nxt
-    return "\x00" in cur or "\\" in cur or any(seg == ".." for seg in cur.split("/"))
+    return "\x00" in cur or "\\" in cur or any(seg == ".." or seg.lower() == ".git" for seg in cur.split("/"))
 
 
 def _is_confined_without_symlinks(serve_root: Path, candidate: Path) -> bool:
@@ -152,11 +152,11 @@ def validate_entry_file(serve_dir: Path, entry_file: str) -> Path:
         unquoted = urllib.parse.unquote(unquoted)
         if "\\" in unquoted or os.path.isabs(unquoted) or unquoted.startswith("/"):
             raise ValueError(f"invalid_entry_file_encoded_path:{entry_file!r}")
-        if any(seg in ("", ".", "..") for seg in unquoted.split("/")):
+        if any(seg in ("", ".", "..") or seg.lower() == ".git" for seg in unquoted.split("/")):
             raise ValueError(f"invalid_entry_file_segment:{entry_file!r}")
 
     parts = entry_file.split("/")
-    if any(seg in ("", ".", "..") for seg in parts):
+    if any(seg in ("", ".", "..") or seg.lower() == ".git" for seg in parts):
         raise ValueError(f"invalid_entry_file_segment:{entry_file!r}")
 
     if not isinstance(serve_dir, Path) or serve_dir.is_symlink() or not serve_dir.is_dir():
@@ -179,7 +179,24 @@ def validate_entry_file(serve_dir: Path, entry_file: str) -> Path:
 
 
 class _QuietStaticHandler(http.server.SimpleHTTPRequestHandler):
-    """關閉目錄列表並於開檔前攔截任何目錄穿越或內部 symlink 讀取的本機靜態處理器。"""
+    """關閉目錄列表、阻擋 .git／目錄穿越／symlink 並強制回傳嚴格 CSP 的本機靜態處理器。"""
+
+    app_port: int | None = None
+
+    def __init__(self, *args: Any, directory: str | None = None, app_port: int | None = None, **kwargs: Any) -> None:
+        self.app_port = app_port
+        super().__init__(*args, directory=directory, **kwargs)
+
+    def _resolve_csp_port(self) -> int | None:
+        if isinstance(self.app_port, int) and self.app_port > 0:
+            return self.app_port
+        srv_port = getattr(self.server, "app_port", None)
+        if isinstance(srv_port, int) and srv_port > 0:
+            return srv_port
+        addr = getattr(self.server, "server_address", None)
+        if isinstance(addr, tuple) and len(addr) >= 2 and isinstance(addr[1], int) and addr[1] > 0:
+            return addr[1]
+        return None
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         return
@@ -203,6 +220,14 @@ class _QuietStaticHandler(http.server.SimpleHTTPRequestHandler):
 
         if not _is_confined_without_symlinks(root_resolved, translated):
             self.send_error(403, "Symlink or path escape forbidden")
+            return None
+        try:
+            rel_parts = translated.relative_to(root_resolved).parts
+        except ValueError:
+            self.send_error(403, "Path escape forbidden")
+            return None
+        if any(part.lower() == ".git" for part in rel_parts):
+            self.send_error(403, "Git metadata access forbidden")
             return None
 
         try:
@@ -307,6 +332,17 @@ class _QuietStaticHandler(http.server.SimpleHTTPRequestHandler):
             self.send_header("Content-type", ctype)
             self.send_header("Content-Length", str(fd_stat.st_size))
             self.send_header("Last-Modified", self.date_time_string(fd_stat.st_mtime))
+            csp_port = self._resolve_csp_port()
+            if csp_port is not None:
+                # 嚴格限定 connect-src 僅允許精確 HTTP loopback 來源，讓 Chromium 在發送 TCP/WS 握手前即封鎖所有 ws:/wss: 與跨 port 連線。
+                self.send_header(
+                    "Content-Security-Policy",
+                    f"default-src http://127.0.0.1:{csp_port} 'unsafe-inline' data: blob:; "
+                    f"connect-src http://127.0.0.1:{csp_port}; "
+                    "object-src 'none'; "
+                    f"base-uri http://127.0.0.1:{csp_port}; "
+                    f"form-action http://127.0.0.1:{csp_port}",
+                )
             self.end_headers()
             return f
         except Exception:
@@ -391,6 +427,7 @@ def observe_ui_journey(
     handler = functools.partial(_QuietStaticHandler, directory=str(root_resolved))
     httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
     app_port = httpd.server_address[1]
+    setattr(httpd, "app_port", app_port)
     srv_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     srv_thread.start()
 

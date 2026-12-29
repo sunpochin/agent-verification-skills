@@ -45,8 +45,9 @@ function assertLoopbackUrl(raw, expectedProtocol, flagName) {
   return parsed.toString();
 }
 
+// 涵蓋 Unicode Tag 字元區段（E0000-E007F / E0100-E01EF），須搭配 /gu 旗標處理非 BMP 碼位。
 const UNSAFE_UNICODE_RE =
-  /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c\u200b-\u200d\u2060-\u2064\ufeff\u00ad\u034f\u180e]/g;
+  /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c\u200b-\u200d\u2060-\u2064\ufeff\u00ad\u034f\u180e\u{E0000}-\u{E007F}\u{E0100}-\u{E01EF}]/gu;
 
 function sanitizeViolationUrl(rawUrl) {
   // 剝除帳密欄位與控制／隱形字元，確保寫入軌跡 policy_violations 時不洩漏憑證亦不觸發 schema Unicode 危害拒絕。
@@ -249,11 +250,43 @@ class CdpClient {
 async function waitForPageLoad(client, url) {
   await client.send("Page.enable");
   await client.send("Runtime.enable");
-  await client.send("Page.navigate", { url });
+  // 先註冊 Page.loadEventFired 再導覽，避免誤讀初始 about:blank 的 document.readyState === "complete"。
+  const targetOrigin = new URL(url).origin;
+  let loadFired = false;
+  let resolveLoad;
+  const loadPromise = new Promise((resolve) => {
+    resolveLoad = resolve;
+  });
+  client.on("Page.loadEventFired", () => {
+    if (!loadFired) {
+      loadFired = true;
+      resolveLoad();
+    }
+  });
+  const navRes = await client.send("Page.navigate", { url });
+  if (navRes?.errorText) {
+    throw new Error(`page_navigate_failed:${navRes.errorText}`);
+  }
   const deadline = Date.now() + 8000;
+  let timerId;
+  const remainingMs = () => Math.max(1, deadline - Date.now());
+  await Promise.race([
+    loadPromise,
+    new Promise((resolve) => {
+      timerId = setTimeout(resolve, remainingMs());
+    }),
+  ]);
+  clearTimeout(timerId);
   while (Date.now() < deadline) {
-    const ready = await client.evalJs("document.readyState");
-    if (ready === "complete" || ready === "interactive") {
+    const state = await client.evalJs("({ href: location.href, ready: document.readyState })");
+    const href = String(state?.href || "");
+    const ready = String(state?.ready || "");
+    if (
+      loadFired &&
+      href !== "about:blank" &&
+      href.startsWith(targetOrigin) &&
+      (ready === "complete" || ready === "interactive")
+    ) {
       await new Promise((r) => setTimeout(r, 80));
       return;
     }
@@ -389,6 +422,12 @@ async function main() {
   const client = new CdpClient(safeWsUrl);
   const policyViolations = [];
   const inflightIntercepts = new Set();
+  const recordBlockedRequest = (rawUrl) => {
+    const entry = `blocked_cross_origin_request:${sanitizeViolationUrl(rawUrl)}`;
+    if (!policyViolations.includes(entry)) {
+      policyViolations.push(entry);
+    }
+  };
 
   // 在導覽前攔截所有瀏覽器請求：封鎖任何非本機專屬 port（含 127.0.0.1 其他 port、localhost、file://、外部網域）的連線並寫入違規紀錄。
   client.on("Fetch.requestPaused", (params) => {
@@ -399,7 +438,7 @@ async function main() {
     if (isAllowedBrowserRequestUrl(reqUrl, allowedOrigin)) {
       task = client.send("Fetch.continueRequest", { requestId }).catch(() => {});
     } else {
-      policyViolations.push(`blocked_cross_origin_request:${sanitizeViolationUrl(reqUrl)}`);
+      recordBlockedRequest(reqUrl);
       task = client
         .send("Fetch.failRequest", { requestId, errorReason: "BlockedByClient" })
         .catch(() => {});
@@ -408,9 +447,30 @@ async function main() {
     task.finally(() => inflightIntercepts.delete(task));
   });
 
+  // Fetch.requestPaused 無法涵蓋 WebSocket 握手，且嚴格 CSP 會在發送前就攔截違規連線而略過 Fetch/Network 事件，
+  // 故同步啟用 Network 與 Audits.issueAdded（ContentSecurityPolicyIssue），確保阻斷與 policy_violations 皆 fail-closed 記錄。
+  client.on("Network.webSocketCreated", (params) => {
+    recordBlockedRequest(params?.url ?? "");
+  });
+  client.on("Network.webSocketWillSendHandshakeRequest", (params) => {
+    recordBlockedRequest(params?.request?.url ?? params?.url ?? "");
+  });
+  client.on("Audits.issueAdded", (params) => {
+    const issue = params?.issue;
+    if (issue?.code !== "ContentSecurityPolicyIssue") return;
+    const details = issue?.details?.contentSecurityPolicyIssueDetails;
+    if (!details || details.isReportOnly) return;
+    const blockedUrl = String(details.blockedURL ?? "").trim();
+    if (blockedUrl) {
+      recordBlockedRequest(blockedUrl);
+    }
+  });
+
   try {
     await client.connect();
     await client.send("Fetch.enable", { patterns: [{ urlPattern: "*" }] });
+    await client.send("Network.enable");
+    await client.send("Audits.enable").catch(() => {});
     await waitForPageLoad(client, safeTargetUrl);
     const result = await runSteps(client, plan.steps || []);
     // 預留短暫排空視窗，確保頁面腳本非同步發出的 no-cors fetch / beacon 均被 Fetch.requestPaused 攔截紀錄。

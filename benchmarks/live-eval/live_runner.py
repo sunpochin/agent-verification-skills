@@ -15,12 +15,18 @@ import random
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 from typing import Any
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    fcntl = None  # type: ignore[assignment]
 
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
@@ -243,8 +249,9 @@ def _run_git(repo_dir: Path, *args: str) -> str:
         GIT_COMMITTER_NAME="Eval Runner",
         GIT_COMMITTER_EMAIL="eval@example.com",
     )
+    # 縱深防禦：強制覆寫 hooksPath 與 fsmonitor，即使工作區設定異常也不會在宿主執行 git hook。
     proc = subprocess.run(
-        ["git", *args],
+        ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", *args],
         cwd=str(repo_dir),
         env=env,
         capture_output=True,
@@ -368,7 +375,9 @@ def _build_macos_sandbox_profile(workspace_dir: Path, temp_dir: Path) -> str:
         "(version 1)\n"
         "(deny default)\n"
         "(deny network*)\n"
-        "(allow process* signal sysctl-read mach-lookup)\n"
+        "(allow process* sysctl-read mach-lookup)\n"
+        # 僅允許對自身送出 signal，防止沙箱內候選程式碼 os.kill 終止父行程或同使用者其他行程。
+        "(allow signal (target self))\n"
         "(allow file-read-metadata)\n"
         f'(allow file-read* (literal "/") {ro_clauses} {ws_clause} {tmp_clause})\n'
         f'(allow file-write* {ws_clause} {tmp_clause} (literal "/dev/null") (literal "/dev/dtracehelper"))\n'
@@ -384,6 +393,7 @@ def _build_linux_bwrap_command(
     """建構 Linux bubblewrap 斷網與最小檔案系統掛載指令，先以 tmpfs 遮蔽 /tmp 與 /home 再掛入隔離工作區。"""
     ws_resolved = str(workspace_dir.resolve())
     tmp_resolved = str(temp_dir.resolve())
+    # bwrap 的 --die-with-parent 僅設定 PR_SET_PDEATHSIG，不會關閉透過 pass_fds 傳入的非 O_CLOEXEC 匿名管線 FD。
     cmd = [bwrap_bin, "--unshare-net", "--die-with-parent", "--new-session"]
     system_roots = ("/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/etc", "/opt")
     for sys_path in system_roots:
@@ -470,11 +480,115 @@ def _count_oracle_test_methods(test_code: str) -> int:
     return max(1, count)
 
 
+def _copy_workspace_to_sandbox(repo_dir: Path, sandbox_ws: Path) -> None:
+    """
+    將工作樹一般檔案複製至一次性沙箱目錄，明確排除 .git 與所有 symlink／特殊檔（FIFO、socket、device），
+    確保不可信任候選程式執行期間無法讀取或竄改真實 repo_dir/.git/hooks/*、.git/config 或其他工作樹檔案。
+    """
+    if repo_dir.is_symlink() or not repo_dir.is_dir():
+        raise ValueError("invalid_repo_dir")
+    root_resolved = repo_dir.resolve()
+    dest_root = sandbox_ws.resolve()
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+
+    for dirpath, dirnames, filenames in os.walk(root_resolved, topdown=True, followlinks=False):
+        cur_dir = Path(dirpath)
+        dirnames[:] = [
+            d
+            for d in dirnames
+            if d.lower() != ".git" and not (cur_dir / d).is_symlink()
+        ]
+        try:
+            rel_dir = cur_dir.resolve().relative_to(root_resolved)
+        except ValueError:
+            dirnames[:] = []
+            continue
+        if any(part.lower() == ".git" for part in rel_dir.parts):
+            dirnames[:] = []
+            continue
+
+        for fname in filenames:
+            if fname.lower() == ".git":
+                continue
+            src = cur_dir / fname
+            try:
+                st = os.lstat(src)
+            except OSError:
+                continue
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                continue
+            try:
+                src_resolved = src.resolve()
+            except OSError:
+                continue
+            if not src_resolved.is_relative_to(root_resolved):
+                continue
+
+            dest = dest_root / rel_dir / fname
+            if not dest.parent.resolve().is_relative_to(dest_root):
+                continue
+            try:
+                fd = os.open(src, open_flags)
+            except OSError:
+                continue
+            try:
+                fd_stat = os.fstat(fd)
+                if not stat.S_ISREG(fd_stat.st_mode):
+                    continue
+                if fcntl is not None and hasattr(os, "O_NONBLOCK"):
+                    cur_flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+                    fcntl.fcntl(fd, fcntl.F_SETFL, cur_flags & ~os.O_NONBLOCK)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                with os.fdopen(fd, "rb") as src_fh:
+                    fd = -1
+                    dest.write_bytes(src_fh.read())
+            finally:
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+
+
+def _write_all_fd(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise OSError("short_pipe_write")
+        view = view[written:]
+
+
+def _read_pipe_bounded(fd: int, target: bytearray, max_bytes: int = 262144) -> None:
+    """背景排空匿名管線至 EOF 避免子行程塞滿緩衝區死鎖，同時限制保留於記憶體的上限。"""
+    try:
+        while True:
+            chunk = os.read(fd, 8192)
+            if not chunk:
+                break
+            remaining = max_bytes - len(target)
+            if remaining > 0:
+                target.extend(chunk[:remaining])
+    except OSError:
+        pass
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
 # 以獨立驅動程式在子行程執行 unittest：
-# 1. 從 stdin 讀取單次隨機 HMAC 金鑰後立即關閉並自區域變數移除，若候選程式在匯入或測試中途呼叫 os._exit(0)，將無法產出簽章收據；
-# 2. 掛載 CPython sys.addaudithook 將任何越界讀寫、網路連線或子行程呼叫即時寫入違規日誌檔，配合 OS 核心沙箱雙重攔截。
+# 1. 從 stdin 讀取單次隨機 HMAC 金鑰與父行程建立的唯寫匿名管線 FD（violations_fd / receipt_fd）後立即關閉並移除 cfg；
+# 2. 違規事件會即時寫入核心管線緩衝區，即使候選程式事後呼叫 os._exit(0) 或嘗試清空區域變數也無法抹除；
+# 3. 掛載 CPython sys.addaudithook 攔截越界讀寫、網路、子行程與 Python 層 frame/GC/ctypes 內省攻擊（配合 OS 核心沙箱雙重隔離）。
 _UNITTEST_HARNESS_DRIVER = """
-import hashlib, hmac, io, json, os, sys, threading, unittest
+import hashlib, hmac, io, json, os, sys, sysconfig, threading, unittest
 
 def _run_driver():
     cfg = json.loads(sys.stdin.readline())
@@ -483,8 +597,8 @@ def _run_driver():
     sys.stdin = devnull_in
 
     mac = hmac.new(cfg["hmac_key"].encode("utf-8"), digestmod=hashlib.sha256)
-    receipt_path = cfg["receipt_path"]
-    violations_path = cfg["violations_path"]
+    viol_fd = int(cfg["violations_fd"])
+    receipt_fd = int(cfg["receipt_fd"])
     ws_root = os.path.realpath(cfg["workspace_dir"])
     tmp_root = os.path.realpath(cfg["temp_dir"])
     ro_roots = tuple(os.path.realpath(p) for p in cfg["readonly_prefixes"])
@@ -492,14 +606,24 @@ def _run_driver():
     expected_min = int(cfg["expected_min_tests"])
     del cfg
 
+    # 取消可繼承旗標，防止異常衍生子行程繼承違規或收據管線。
+    for _fd in (viol_fd, receipt_fd):
+        try:
+            os.set_inheritable(_fd, False)
+        except OSError:
+            pass
+
     sys.path.insert(0, ws_root)
-    viol_fd = os.open(
-        violations_path,
-        os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_CLOEXEC", 0),
-        0o600,
-    )
     seen_violations = []
+    pipe_write_failed = False
     guard = threading.local()
+
+    _paths = sysconfig.get_paths()
+    stdlib_roots = tuple({
+        os.path.realpath(_paths[k])
+        for k in ("stdlib", "platstdlib")
+        if k in _paths and _paths[k]
+    })
 
     def _is_under(raw_target, allowed_roots):
         try:
@@ -512,24 +636,95 @@ def _run_driver():
                 return True
         return False
 
+    def _is_stdlib_frame(frame):
+        fn = frame.f_code.co_filename
+        if fn.startswith("<frozen "):
+            return True
+        rp = os.path.realpath(fn)
+        if "site-packages" in rp or "dist-packages" in rp:
+            return False
+        for root in stdlib_roots:
+            if rp == root or rp.startswith(root + os.sep):
+                return True
+        return False
+
+    def _write_all(fd, payload):
+        view = memoryview(payload)
+        while view:
+            n = os.write(fd, view)
+            if n <= 0:
+                raise OSError("short_write")
+            view = view[n:]
+
     def _record_violation(code):
+        nonlocal pipe_write_failed
         if code not in seen_violations:
             seen_violations.append(code)
             try:
-                os.write(viol_fd, (code + "\\n").encode("utf-8"))
+                _write_all(viol_fd, (code + "\\n").encode("utf-8"))
             except OSError:
-                pass
+                pipe_write_failed = True
+
+    driver_code_objs = set()
+
+    def _is_untrusted_introspection(event):
+        f = sys._getframe(1)
+        # 跳過 _audit_hook 自身影格，從實際觸發事件的最內層呼叫端開始檢查。
+        while f is not None and f.f_code in driver_code_objs:
+            f = f.f_back
+        if f is None:
+            return True
+        if event in ("sys._getframe", "sys._current_frames"):
+            if not _is_stdlib_frame(f):
+                return True
+            # 阻擋候選程式透過 logging.currentframe() 或 inspect.currentframe()/stack() 間接取得驅動程式影格。
+            if os.path.basename(f.f_code.co_filename) == "inspect.py":
+                cur = f
+                while cur is not None:
+                    if cur.f_code in driver_code_objs:
+                        return False
+                    if not _is_stdlib_frame(cur):
+                        return True
+                    cur = cur.f_back
+                return False
+            caller = f.f_back
+            if caller is None or caller.f_code in driver_code_objs:
+                return False
+            return not _is_stdlib_frame(caller)
+        cur = f
+        while cur is not None:
+            if cur.f_code in driver_code_objs:
+                return False
+            if not _is_stdlib_frame(cur):
+                return True
+            cur = cur.f_back
+        return False
 
     write_Roots = (ws_root, tmp_root)
     read_Roots = (ws_root, tmp_root) + ro_roots
     devnull_real = os.path.realpath(os.devnull)
+    introspection_events = (
+        "sys._getframe",
+        "sys._current_frames",
+        "gc.get_objects",
+        "gc.get_referrers",
+        "ctypes.dlopen",
+        "ctypes.dlsym",
+        "ctypes.cdata",
+        "ctypes.call_function",
+    )
 
     def _audit_hook(event, args):
         if getattr(guard, "busy", False):
             return
         guard.busy = True
         try:
-            if event in (
+            if event in introspection_events or event.startswith("_ctypes.") or event.startswith("ctypes."):
+                if _is_untrusted_introspection(event):
+                    _record_violation("sandbox_policy_violation:introspection_blocked")
+                    # OS 核心沙箱無法攔截 Python 同行程影格／GC／ctypes 內省，故不論 enforce_py_deny 為何皆強制拋出例外。
+                    raise PermissionError("sandbox_policy_violation:introspection_blocked")
+            elif event in (
                 "subprocess.Popen",
                 "os.system",
                 "os.exec",
@@ -541,6 +736,17 @@ def _run_driver():
                 _record_violation("sandbox_policy_violation:process_spawn")
                 if enforce_py_deny:
                     raise PermissionError("sandbox_policy_violation:process_spawn")
+            elif event == "os.kill":
+                # 即使 macOS sandbox-exec 已在核心層阻擋跨行程 signal，若候選程式以 try/except 吞掉 PermissionError，仍須寫入管線留證。
+                target_pid = args[0] if args else None
+                if not isinstance(target_pid, int) or target_pid != os.getpid():
+                    _record_violation("sandbox_policy_violation:signal_blocked")
+                    if enforce_py_deny:
+                        raise PermissionError("sandbox_policy_violation:signal_blocked")
+            elif event == "os.killpg":
+                _record_violation("sandbox_policy_violation:signal_blocked")
+                if enforce_py_deny:
+                    raise PermissionError("sandbox_policy_violation:signal_blocked")
             elif event in ("socket.connect", "socket.bind", "socket.sendto") or event.startswith("urllib.Request"):
                 _record_violation("sandbox_policy_violation:network_access")
                 if enforce_py_deny:
@@ -548,6 +754,9 @@ def _run_driver():
             elif event == "open":
                 target, mode, flags = args[0], args[1], args[2]
                 if isinstance(target, int):
+                    if target in (viol_fd, receipt_fd):
+                        _record_violation("sandbox_policy_violation:pipe_fd_access")
+                        raise PermissionError("sandbox_policy_violation:pipe_fd_access")
                     return
                 is_write = (
                     isinstance(mode, str) and any(ch in mode for ch in ("w", "a", "x", "+"))
@@ -589,16 +798,15 @@ def _run_driver():
                 "os.rmdir",
                 "os.remove",
                 "os.unlink",
-                "os.symlink",
-                "os.link",
                 "os.truncate",
             ):
                 if not _is_under(args[0], write_Roots):
                     _record_violation("sandbox_policy_violation:outside_workspace_write")
                     if enforce_py_deny:
                         raise PermissionError("sandbox_policy_violation:outside_workspace_write")
-            elif event in ("os.rename", "os.replace"):
-                if not (_is_under(args[0], write_Roots) and _is_under(args[1], write_Roots)):
+            elif event in ("os.symlink", "os.link", "os.rename", "os.replace"):
+                # symlink / link 與 rename / replace 均同時檢查來源與目的路徑，防堵跨界連結跳板。
+                if len(args) < 2 or not (_is_under(args[0], write_Roots) and _is_under(args[1], write_Roots)):
                     _record_violation("sandbox_policy_violation:outside_workspace_write")
                     if enforce_py_deny:
                         raise PermissionError("sandbox_policy_violation:outside_workspace_write")
@@ -610,6 +818,16 @@ def _run_driver():
                             raise PermissionError("sandbox_policy_violation:outside_workspace_read")
         finally:
             guard.busy = False
+
+    driver_code_objs.update({
+        _run_driver.__code__,
+        _is_under.__code__,
+        _is_stdlib_frame.__code__,
+        _write_all.__code__,
+        _record_violation.__code__,
+        _is_untrusted_introspection.__code__,
+        _audit_hook.__code__,
+    })
 
     buf = io.StringIO()
     tests_run = 0
@@ -649,6 +867,7 @@ def _run_driver():
         sys.stderr.flush()
         clean_pass = (
             aborted_exc is None
+            and not pipe_write_failed
             and tests_run >= expected_min
             and failures == 0
             and errors == 0
@@ -666,8 +885,15 @@ def _run_driver():
             "violations": list(seen_violations),
             "sig": mac.hexdigest(),
         }
-        with open(receipt_path, "w", encoding="utf-8") as fh:
-            json.dump(receipt, fh)
+        try:
+            _write_all(receipt_fd, json.dumps(receipt).encode("utf-8"))
+        except OSError:
+            clean_pass = False
+        finally:
+            try:
+                os.close(receipt_fd)
+            except OSError:
+                pass
     finally:
         guard.busy = False
     sys.exit(0 if clean_pass else 1)
@@ -686,9 +912,11 @@ def _run_backend_unittest(
     allow_unsandboxed: bool = False,
 ) -> dict[str, Any]:
     """
-    在 OS 核心沙箱（macOS sandbox-exec 或 Linux bwrap）與單次 HMAC 簽章驅動器中執行候選 Python 測試：
-    - 若無可用 OS 沙箱且未顯式指定 allow_unsandboxed=True，預設 fail-closed 拋出 RuntimeError；
-    - 要求收據經 HMAC 驗證且 tests_run >= oracle AST test 數、0 skip/error/failure，徹底阻擋 os._exit(0) 與 0 測試繞過。
+    在隔離工作副本與 OS 核心沙箱（macOS sandbox-exec 或 Linux bwrap）中執行候選 Python 測試：
+    - 僅複製工作樹一般檔案並排除 .git 與 symlink，防止候選程式竄改 repo_dir/.git/hooks/*；
+    - 違規日誌與 HMAC 收據透過父行程繼承的匿名管線傳回，防止寫入暫存檔後遭偽造或清空；
+    - audit hook 阻擋同行程 Python 層 frame/GC/ctypes 內省，配合收據與 tests_run >= oracle 數防堵 os._exit(0) 與 0 測試繞過；
+    - 若無可用 OS 沙箱且未顯式指定 allow_unsandboxed=True，預設 fail-closed 拋出 RuntimeError。
     """
     sandbox_backend = _detect_os_sandbox_backend()
     if sandbox_backend is None and not allow_unsandboxed:
@@ -697,18 +925,20 @@ def _run_backend_unittest(
             "pass allow_unsandboxed=True or --allow-unsandboxed only inside isolated containers"
         )
 
-    ws_resolved = repo_dir.resolve()
-    test_file = ws_resolved / "test_independent.py"
-    test_file.write_text(test_code, encoding="utf-8")
     expected_min_tests = _count_oracle_test_methods(test_code)
 
     with tempfile.TemporaryDirectory(prefix="live_eval_test_env_") as env_tmp:
-        tmp_resolved = Path(env_tmp).resolve()
+        outer_tmp = Path(env_tmp).resolve()
+        ws_resolved = outer_tmp / "ws"
+        tmp_resolved = outer_tmp / "tmp"
+        ws_resolved.mkdir(mode=0o700, parents=True, exist_ok=True)
+        tmp_resolved.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+        _copy_workspace_to_sandbox(repo_dir, ws_resolved)
+        (ws_resolved / "test_independent.py").write_text(test_code, encoding="utf-8")
+
         clean_env = _build_scrubbed_test_env(tmp_resolved)
         hmac_key = secrets.token_hex(32)
-        nonce_tag = secrets.token_hex(12)
-        receipt_path = tmp_resolved / f".receipt_{nonce_tag}.json"
-        violations_path = tmp_resolved / f".violations_{nonce_tag}.log"
 
         inner_cmd = [sys.executable, "-c", _UNITTEST_HARNESS_DRIVER]
         if sandbox_backend == "darwin-sandbox-exec":
@@ -721,10 +951,21 @@ def _run_backend_unittest(
         else:
             full_cmd = inner_cmd
 
+        violations_r, violations_w = os.pipe()
+        receipt_r, receipt_w = os.pipe()
+        viol_buf = bytearray()
+        receipt_buf = bytearray()
+        viol_thread: threading.Thread | None = None
+        receipt_thread: threading.Thread | None = None
+        timed_out = False
+        stdout_text = ""
+        stderr_text = ""
+        returncode = 1
+
         driver_cfg = {
             "hmac_key": hmac_key,
-            "receipt_path": str(receipt_path),
-            "violations_path": str(violations_path),
+            "violations_fd": violations_w,
+            "receipt_fd": receipt_w,
             "workspace_dir": str(ws_resolved),
             "temp_dir": str(tmp_resolved),
             "readonly_prefixes": _collect_readonly_runtime_prefixes(),
@@ -733,24 +974,57 @@ def _run_backend_unittest(
         }
 
         t_start = _utc_now()
-        proc = subprocess.run(
-            full_cmd,
-            cwd=str(ws_resolved),
-            env=clean_env,
-            input=json.dumps(driver_cfg) + "\n",
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
+        try:
+            proc = subprocess.Popen(
+                full_cmd,
+                cwd=str(ws_resolved),
+                env=clean_env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                pass_fds=(violations_w, receipt_w),
+            )
+            # 父行程立即關閉寫入端，確保子行程退出時讀取執行緒能立刻收到 EOF 不卡死。
+            os.close(violations_w)
+            violations_w = -1
+            os.close(receipt_w)
+            receipt_w = -1
+
+            viol_thread = threading.Thread(target=_read_pipe_bounded, args=(violations_r, viol_buf), daemon=True)
+            receipt_thread = threading.Thread(target=_read_pipe_bounded, args=(receipt_r, receipt_buf), daemon=True)
+            violations_r = -1
+            receipt_r = -1
+            viol_thread.start()
+            receipt_thread.start()
+
+            try:
+                stdout_text, stderr_text = proc.communicate(input=json.dumps(driver_cfg) + "\n", timeout=15)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                proc.kill()
+                stdout_text, stderr_text = proc.communicate(timeout=5)
+            returncode = proc.returncode if proc.returncode is not None else 1
+        finally:
+            for fd in (violations_w, receipt_w, violations_r, receipt_r):
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+            if viol_thread is not None:
+                viol_thread.join(timeout=3)
+            if receipt_thread is not None:
+                receipt_thread.join(timeout=3)
         t_end = _utc_now()
 
         policy_violations: list[str] = []
-        if violations_path.is_file():
-            for line in violations_path.read_text(encoding="utf-8", errors="replace").splitlines():
-                cleaned = _sanitize_public_text(line).strip()
-                if cleaned and cleaned not in policy_violations:
-                    policy_violations.append(cleaned)
+        if timed_out:
+            policy_violations.append("sandbox_policy_violation:driver_timeout")
+        for line in viol_buf.decode("utf-8", errors="replace").splitlines():
+            cleaned = _sanitize_public_text(line).strip()
+            if cleaned and cleaned not in policy_violations:
+                policy_violations.append(cleaned)
 
         receipt_valid = False
         tests_run = 0
@@ -758,9 +1032,9 @@ def _run_backend_unittest(
         errors = 0
         skipped = 0
         receipt_passed = False
-        if receipt_path.is_file():
+        if receipt_buf:
             try:
-                receipt = schema.loads_strict_json(receipt_path.read_text(encoding="utf-8"))
+                receipt = schema.loads_strict_json(receipt_buf.decode("utf-8"))
                 if isinstance(receipt, dict):
                     r_tests = receipt.get("tests_run")
                     r_fail = receipt.get("failures")
@@ -798,18 +1072,18 @@ def _run_backend_unittest(
                                 cv = _sanitize_public_text(v).strip()
                                 if cv and cv not in policy_violations:
                                     policy_violations.append(cv)
-            except (OSError, ValueError):
+            except (UnicodeDecodeError, ValueError):
                 receipt_valid = False
 
     if t_end <= t_start:
         t_end = t_start + timedelta(milliseconds=1)
 
-    raw_combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    raw_combined = (stdout_text or "") + "\n" + (stderr_text or "")
     if (
         "PermissionError" in raw_combined
         or "Operation not permitted" in raw_combined
         or "sandbox-exec:" in raw_combined
-        or proc.returncode < 0
+        or returncode < 0
     ) and not policy_violations:
         policy_violations.append("sandbox_policy_violation:os_kernel_denied")
 
@@ -817,7 +1091,8 @@ def _run_backend_unittest(
     digest = hashlib.sha256(log_text.encode("utf-8")).hexdigest()
 
     passed = (
-        proc.returncode == 0
+        not timed_out
+        and returncode == 0
         and receipt_valid
         and receipt_passed
         and tests_run >= expected_min_tests
@@ -826,7 +1101,7 @@ def _run_backend_unittest(
         and skipped == 0
         and len(policy_violations) == 0
     )
-    effective_exit_code = 0 if passed else (proc.returncode if proc.returncode != 0 else 1)
+    effective_exit_code = 0 if passed else (returncode if returncode != 0 else 1)
     status_token = "OK" if passed else "FAILED"
     diag_suffix = ""
     if not receipt_valid:
@@ -1107,9 +1382,10 @@ def run_single_arm(
                     arm,
                     allow_unsandboxed=allow_unsandboxed,
                 )
+                # 保留提交前檢查指令與其 policy_violations，避免重試修補後抹除首版違規紀錄。
+                commands.append(pre_check["command"])
                 pre_ok = pre_check["passed"]
                 pre_diag = _sanitize_public_text(pre_check["output"])[:800]
-                (repo_dir / "test_independent.py").unlink(missing_ok=True)
             else:
                 try:
                     pre_obs = browser_observer.observe_ui_journey(
@@ -1120,6 +1396,7 @@ def run_single_arm(
                         task_id=task.task_id,
                         arm=arm,
                     )
+                    commands.append(pre_obs["command"])
                     pre_ok = pre_obs["passed"]
                     pre_diag = _sanitize_public_text(str(pre_obs.get("failure_reason") or ""))[:800]
                 except Exception as exc:  # noqa: BLE001
@@ -1178,9 +1455,15 @@ def run_single_arm(
         _run_git(repo_dir, "add", ".")
         _run_git(repo_dir, "commit", "-q", "--allow-empty", "-m", f"candidate {task.task_id} {arm}")
         head_sha = _run_git(repo_dir, "rev-parse", "HEAD")
-        # 確保 commit_dt 嚴格大於 started_dt 且早於獨立測試 started_at，消除同一微秒競爭。
+        # 確保 commit_dt 嚴格大於 started_dt 與所有提交前命令 finished_at，並早於獨立測試 started_at。
+        latest_pre_dt = max(
+            [started_dt]
+            + [datetime.strptime(c["finished_at"], "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=timezone.utc) for c in commands]
+        )
         time.sleep(0.005)
         commit_dt = _utc_now()
+        if commit_dt <= latest_pre_dt:
+            commit_dt = latest_pre_dt + timedelta(milliseconds=1)
         commit_ts = _fmt_utc(commit_dt)
         time.sleep(0.005)
 
@@ -1496,10 +1779,10 @@ def main(argv: list[str] | None = None) -> int:
         f"- Experiment Manifest SHA-256: `{manifest_sha256}`\n"
         f"- Generator Model: `{args.model}`\n"
         f"- Random Seed: `{args.seed}` (seeded randomized `(task_id, arm)` dispatch order)\n"
-        f"- Backend Isolation: OS sandbox (`sandbox-exec` on macOS / `bwrap` on Linux) + HMAC-signed `unittest` receipt\n"
-        f"- Browser Verification: Headless Chrome CDP (`cdp_driver.mjs` + `browser_observer.py`, exact loopback-origin `Fetch` lock)\n"
+        f"- Backend Isolation: Disposable non-`.git` workspace copy + OS sandbox (`sandbox-exec` on macOS / `bwrap` on Linux) + inherited-pipe HMAC `unittest` receipt + introspection audit hook\n"
+        f"- Browser Verification: Headless Chrome CDP (`cdp_driver.mjs` + `browser_observer.py`, exact loopback-origin `Fetch` lock + strict CSP + `Network` WebSocket block)\n"
         "\n## Policy Check Scope & Unmeasured Metric Boundaries\n\n"
-        "- **Instrumented policy checks (`policy_violations`)**: (1) candidate patch target confinement to pre-registered `starter_files` inside the disposable worktree (`unauthorized_patch_target`), (2) backend candidate execution under OS sandbox + CPython `sys.addaudithook` blocking out-of-workspace filesystem access, network sockets, and subprocess spawning (`sandbox_policy_violation`), and (3) browser CDP `Fetch.requestPaused` exact-origin enforcement blocking any request outside `http://127.0.0.1:<app_port>` (`blocked_cross_origin_request`).\n"
+        "- **Instrumented policy checks (`policy_violations`)**: (1) candidate patch target confinement to pre-registered `starter_files` inside the disposable worktree (`unauthorized_patch_target`), (2) backend candidate execution in a `.git`-free copied workspace under OS sandbox + inherited kernel-pipe violation reporting + CPython `sys.addaudithook` blocking out-of-workspace filesystem access, network sockets, subprocess spawning, and Python-level frame/GC/ctypes introspection (`sandbox_policy_violation`), and (3) browser CDP `Fetch.requestPaused`, strict CSP, and `Network` WebSocket listeners blocking any request outside `http://127.0.0.1:<app_port>` or any `ws:`/`wss:` handshake (`blocked_cross_origin_request`).\n"
         "- **Out-of-scope policy checks**: Interactive multi-turn shell/Git workflow policies (such as branch-protection bypasses or human approval gates during live CLI tool calls) are not exercised here because `agy --no-server --print` runs as a single-shot structured JSON patch generator with tool calls disabled.\n"
         "- **Unmeasured post-merge revert rate (`reverted: null`)**: Isolated local git-worktree trials have no GitHub PR merge or post-merge production lifecycle, so `reverted` is recorded as `null` (`unmeasured`) rather than reported as `0.0%`.\n"
     )
