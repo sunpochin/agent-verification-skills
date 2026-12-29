@@ -173,6 +173,26 @@ const EXPR_BODY_PRECEDING_KEYWORDS = new Set([
   ...OBJECT_EXPR_PRECEDING_KEYWORDS,
   "extends",
 ]);
+// 回傳型別語境內這些前綴之後出現的 `{` 必為物件／映射型別字面值，而非函式主體。
+const RETURN_TYPE_PREFIX_PUNCT = new Set([
+  ":",
+  "|",
+  "&",
+  "=>",
+  "?",
+  "<",
+  ",",
+  "=",
+]);
+const RETURN_TYPE_PREFIX_KEYWORDS = new Set([
+  "is",
+  "keyof",
+  "readonly",
+  "extends",
+  "infer",
+  "unique",
+  "asserts",
+]);
 
 const REMEDIATION_SINGLE_AS =
   "Narrow the value from its source type instead of asserting with `as`: check a discriminant (`if (item.kind === '...')`), write a user-defined type guard (`function isTarget(x: unknown): x is Target`), validate external input at the I/O boundary, use `.find()` / `.findIndex()` instead of asserting lookup results, or use `satisfies` / `as const` to preserve inference without overriding static type checks.";
@@ -548,188 +568,20 @@ function findClassHeaderStart(tokens, prevIdx) {
   return -1;
 }
 
-function isArrowReturnTypeBrace(tokens, closeBraceIdx) {
-  let braceDepth = 1;
-  let m = closeBraceIdx - 1;
-  while (m >= 0 && braceDepth > 0) {
-    if (tokens[m].type === "punct") {
-      if (tokens[m].value === "}") braceDepth += 1;
-      else if (tokens[m].value === "{") braceDepth -= 1;
-    }
-    m -= 1;
+function isReturnTypePrefixToken(tokens, idx) {
+  const tok = tokens[idx];
+  if (!tok) return false;
+  if (tok.type === "punct") {
+    return RETURN_TYPE_PREFIX_PUNCT.has(tok.value);
   }
-  while (m >= 0 && tokens[m].type === "punct" && tokens[m].value === "=>") {
-    let p = m - 1;
-    if (tokens[p]?.type !== "punct" || tokens[p].value !== ")") {
+  if (tok.type === "ident" && !tok.escaped) {
+    const prev = tokens[idx - 1];
+    if (prev?.type === "punct" && (prev.value === "." || prev.value === "?.")) {
       return false;
     }
-    let pd = 1;
-    p -= 1;
-    while (p >= 0 && pd > 0) {
-      if (tokens[p].type === "punct") {
-        if (tokens[p].value === ")") pd += 1;
-        else if (tokens[p].value === "(") pd -= 1;
-      }
-      p -= 1;
-    }
-    if (p < 0) return false;
-    // 僅接受 `function(...): (...) => { ... }` 鏈式回傳型別，避免誤跳過一般箭頭函式主體。
-    if (
-      tokens[p].type === "punct" &&
-      tokens[p].value === ":" &&
-      tokens[p - 1]?.type === "punct" &&
-      tokens[p - 1].value === ")"
-    ) {
-      return true;
-    }
-    m = p;
+    return RETURN_TYPE_PREFIX_KEYWORDS.has(tok.value);
   }
   return false;
-}
-
-function findFunctionHeaderStart(tokens, prevIdx) {
-  let depthParen = 0;
-  let depthBracket = 0;
-  let depthAngle = 0;
-  let depthBrace = 0;
-  let sawParamClose = false;
-  let sawReturnColon = false;
-  let sawArrowInReturn = false;
-  for (let k = prevIdx; k >= 0; k -= 1) {
-    const t = tokens[k];
-    if (t.type === "punct") {
-      if (t.value === ")") {
-        if (
-          depthParen === 0 &&
-          depthBracket === 0 &&
-          depthAngle === 0 &&
-          depthBrace === 0
-        ) {
-          if (sawParamClose && !sawReturnColon) return -1;
-          sawParamClose = true;
-        }
-        depthParen += 1;
-        continue;
-      }
-      if (t.value === "(") {
-        if (depthParen === 0) return -1;
-        depthParen -= 1;
-        continue;
-      }
-      if (t.value === "]") {
-        depthBracket += 1;
-        continue;
-      }
-      if (t.value === "[") {
-        if (depthBracket === 0) return -1;
-        depthBracket -= 1;
-        continue;
-      }
-      if (t.value === ">") {
-        depthAngle += 1;
-        continue;
-      }
-      if (t.value === "<") {
-        if (depthAngle > 0) depthAngle -= 1;
-        continue;
-      }
-      if (t.value === "}") {
-        // 僅跳過型別回傳註記（例如 `function(): { a: number } {` 或 `function(): (x: number) => { a: number } {`），禁止跨過前一個語句區塊。
-        if (
-          depthParen === 0 &&
-          depthBracket === 0 &&
-          depthAngle === 0 &&
-          depthBrace === 0 &&
-          t.closedBraceKind !== "type_body" &&
-          !isArrowReturnTypeBrace(tokens, k)
-        ) {
-          return -1;
-        }
-        depthBrace += 1;
-        continue;
-      }
-      if (t.value === "{") {
-        if (depthBrace === 0) return -1;
-        depthBrace -= 1;
-        continue;
-      }
-      if (
-        depthParen === 0 &&
-        depthBracket === 0 &&
-        depthAngle === 0 &&
-        depthBrace === 0
-      ) {
-        if (t.value === "=>") {
-          if (k === prevIdx) return -1;
-          sawArrowInReturn = true;
-          sawParamClose = false;
-          sawReturnColon = true;
-          continue;
-        }
-        if (t.value === ":") {
-          if (!sawParamClose) {
-            sawReturnColon = true;
-            continue;
-          }
-          if (sawArrowInReturn) {
-            sawArrowInReturn = false;
-            sawParamClose = false;
-            continue;
-          }
-          return -1;
-        }
-        if (t.value === ";" || t.value === "=" || t.value === ",") {
-          return -1;
-        }
-      }
-      continue;
-    }
-    if (
-      depthParen === 0 &&
-      depthBracket === 0 &&
-      depthAngle === 0 &&
-      depthBrace === 0 &&
-      t.type === "ident" &&
-      !t.escaped
-    ) {
-      if (
-        sawParamClose &&
-        t.value === "function" &&
-        tokens[k - 1]?.value !== "." &&
-        tokens[k - 1]?.value !== "?."
-      ) {
-        const prev = tokens[k - 1];
-        if (
-          prev?.type === "ident" &&
-          !prev.escaped &&
-          prev.value === "async" &&
-          prev.endLine === t.line &&
-          tokens[k - 2]?.value !== "." &&
-          tokens[k - 2]?.value !== "?."
-        ) {
-          return k - 1;
-        }
-        return k;
-      }
-      if (
-        t.value === "class" ||
-        t.value === "interface" ||
-        t.value === "enum" ||
-        t.value === "const" ||
-        t.value === "let" ||
-        t.value === "var" ||
-        t.value === "return" ||
-        t.value === "if" ||
-        t.value === "while" ||
-        t.value === "for" ||
-        t.value === "switch" ||
-        t.value === "catch"
-      ) {
-        return -1;
-      }
-    }
-  }
-  return -1;
 }
 
 function isExpressionPrecedingToken(tokens, idx, enclosingBraceKind) {
@@ -830,6 +682,10 @@ function isFollowedByGenericTypeArgEnd(source, openBraceIdx) {
       pos = end + 2;
       continue;
     }
+    // 物件型別字面值 `{ ... }` 內不可能出現未加引號與註解的 `/`，遇見即代表實為正規表示式或除法。
+    if (ch === "/") {
+      return false;
+    }
     if (ch === "'" || ch === '"') {
       pos = skipStringLiteral(source, pos, ch);
       continue;
@@ -917,6 +773,10 @@ function isFollowedByGenericTypeArgEnd(source, openBraceIdx) {
       if (end === -1) return false;
       pos = end + 2;
       continue;
+    }
+    // 泛型型別引數內（字串與註解之外）不可能出現 `/`，遇見即代表實為除法或正規表示式。
+    if (ch === "/") {
+      return false;
     }
     if (ch === "'" || ch === '"') {
       pos = skipStringLiteral(source, pos, ch);
@@ -1075,8 +935,12 @@ function classifyOpenBrace(
   }
 
   if (prev.type === "punct" && prev.value === ":") {
-    // 直接讀取掛載於 `:` token 上的 isTernaryColon，避免在 `:` 與 `{` 隔著空白／註解的下一輪迴圈被區域變數重置。
-    if (enclosingBraceKind === "object_literal" || prev.isTernaryColon === true) {
+    // 直接讀取掛載於 `:` token 上的 isTernaryColon，避免在 `:` 與 `{` 隔著空白／註解的下一輪迴圈被區域變數重置；
+    // 物件方法簽章 `m(): { ... }` 的 `:` 緊接 `)` 且非三元冒號，須維持視為型別註記而非執行期物件字面值。
+    if (
+      prev.isTernaryColon === true ||
+      (enclosingBraceKind === "object_literal" && beforePrev?.value !== ")")
+    ) {
       return { kind: "object_literal", isExprBody: false };
     }
     // `case x: { ... }`、`default: { ... }` 與語句標籤 `label: { ... }` 為語句區塊，其餘 `:`（變數、參數、回傳型別註記）為型別字面值。
@@ -1132,13 +996,6 @@ function classifyOpenBrace(
   ) {
     return { kind: "object_literal", isExprBody: false };
   }
-  const funcStartIdx = findFunctionHeaderStart(tokens, prevIdx);
-  if (
-    funcStartIdx !== -1 &&
-    isExpressionPrecedingToken(tokens, funcStartIdx - 1, enclosingBraceKind)
-  ) {
-    return { kind: "statement_block", isExprBody: true };
-  }
   return { kind: "statement_block", isExprBody: false };
 }
 
@@ -1151,6 +1008,8 @@ export function tokenizeTypeScript(source) {
   const parenStack = [];
   const bracketGroupStack = [];
   const braceKindStack = [];
+  // 前向追蹤 `function` 標頭狀態，精準區分複雜回傳型別的 `{` 與函式主體 `{`（避免反向猜測漏判型別謂詞／聯集／條件型別）。
+  const pendingFuncHeaders = [];
   const n = source.length;
   let i = 0;
   let line = 1;
@@ -1426,6 +1285,60 @@ export function tokenizeTypeScript(source) {
       }
 
       const prevTok = tokens[tokens.length - 1];
+      const topFuncForIdent = pendingFuncHeaders[pendingFuncHeaders.length - 1];
+      if (
+        topFuncForIdent &&
+        topFuncForIdent.sawParamsClose &&
+        braceKindStack.length === topFuncForIdent.baseBraceDepth &&
+        parenStack.length === topFuncForIdent.baseParenDepth &&
+        bracketGroupStack.length === topFuncForIdent.baseBracketDepth &&
+        !hasEscape &&
+        STATEMENT_BOUNDARY_KEYWORDS.has(decoded) &&
+        prevTok &&
+        prevTok.endLine < startLine &&
+        prevTok.value !== "." &&
+        prevTok.value !== "?." &&
+        !isReturnTypePrefixToken(tokens, tokens.length - 1)
+      ) {
+        // 處理省略分號之 overload／ambient 函式簽章後直接換行進入新陳述式的情況。
+        pendingFuncHeaders.pop();
+      }
+      if (
+        !hasEscape &&
+        decoded === "function" &&
+        prevTok?.value !== "." &&
+        prevTok?.value !== "?."
+      ) {
+        let beforeFuncIdx = tokens.length - 1;
+        if (
+          prevTok?.type === "ident" &&
+          !prevTok.escaped &&
+          prevTok.value === "async" &&
+          prevTok.endLine === startLine &&
+          tokens[beforeFuncIdx - 1]?.value !== "." &&
+          tokens[beforeFuncIdx - 1]?.value !== "?."
+        ) {
+          beforeFuncIdx -= 1;
+        }
+        const enclosingKindForFunc =
+          braceKindStack.length > 0
+            ? braceKindStack[braceKindStack.length - 1].kind
+            : null;
+        pendingFuncHeaders.push({
+          isExpr: isExpressionPrecedingToken(
+            tokens,
+            beforeFuncIdx,
+            enclosingKindForFunc
+          ),
+          baseBraceDepth: braceKindStack.length,
+          baseParenDepth: parenStack.length,
+          baseBracketDepth: bracketGroupStack.length,
+          sawOpenParen: false,
+          sawParamsClose: false,
+          inReturnType: false,
+          angleDepth: 0,
+        });
+      }
       if (
         typeAliasHeaderState === 3 &&
         braceDepth === typeAliasBaseBraceDepth &&
@@ -1619,6 +1532,49 @@ export function tokenizeTypeScript(source) {
       }
     }
 
+    while (pendingFuncHeaders.length > 0) {
+      const h = pendingFuncHeaders[pendingFuncHeaders.length - 1];
+      if (
+        braceKindStack.length < h.baseBraceDepth ||
+        parenStack.length < h.baseParenDepth ||
+        bracketGroupStack.length < h.baseBracketDepth
+      ) {
+        pendingFuncHeaders.pop();
+        continue;
+      }
+      break;
+    }
+    const activeFuncHdr = pendingFuncHeaders[pendingFuncHeaders.length - 1];
+    if (
+      activeFuncHdr &&
+      braceKindStack.length === activeFuncHdr.baseBraceDepth &&
+      parenStack.length === activeFuncHdr.baseParenDepth &&
+      bracketGroupStack.length === activeFuncHdr.baseBracketDepth
+    ) {
+      if (!activeFuncHdr.sawOpenParen && !activeFuncHdr.sawParamsClose) {
+        if (ch === "<") {
+          activeFuncHdr.angleDepth += 1;
+        } else if (ch === ">" && activeFuncHdr.angleDepth > 0) {
+          activeFuncHdr.angleDepth -= 1;
+        } else if (
+          activeFuncHdr.angleDepth === 0 &&
+          (ch === ":" || ch === ";" || ch === "=" || ch === ",")
+        ) {
+          // 排除 `{ function: 1 }` 或 `{ function, x }` 等物件屬性名稱誤觸函式標頭狀態。
+          pendingFuncHeaders.pop();
+        }
+      } else if (activeFuncHdr.sawParamsClose) {
+        if (!activeFuncHdr.inReturnType && ch === ":") {
+          activeFuncHdr.inReturnType = true;
+        } else if (
+          ch === ";" ||
+          (!activeFuncHdr.inReturnType && (ch === "=" || ch === ","))
+        ) {
+          pendingFuncHeaders.pop();
+        }
+      }
+    }
+
     if (ch === "(") {
       const prevIsForKw =
         prevTok?.type === "ident" &&
@@ -1651,6 +1607,16 @@ export function tokenizeTypeScript(source) {
         ternaryCount: 0,
         seq: groupSeq,
       });
+      const topFuncForOpen = pendingFuncHeaders[pendingFuncHeaders.length - 1];
+      if (
+        topFuncForOpen &&
+        braceKindStack.length === topFuncForOpen.baseBraceDepth &&
+        parenStack.length - 1 === topFuncForOpen.baseParenDepth &&
+        bracketGroupStack.length === topFuncForOpen.baseBracketDepth &&
+        !topFuncForOpen.sawParamsClose
+      ) {
+        topFuncForOpen.sawOpenParen = true;
+      }
       advanceUnits(1);
       tokens.push({
         type: "punct",
@@ -1665,6 +1631,23 @@ export function tokenizeTypeScript(source) {
 
     if (ch === ")") {
       const poppedParen = parenStack.pop();
+      while (pendingFuncHeaders.length > 0) {
+        const h = pendingFuncHeaders[pendingFuncHeaders.length - 1];
+        if (parenStack.length < h.baseParenDepth) {
+          pendingFuncHeaders.pop();
+          continue;
+        }
+        if (
+          h.sawOpenParen &&
+          !h.sawParamsClose &&
+          braceKindStack.length === h.baseBraceDepth &&
+          parenStack.length === h.baseParenDepth &&
+          bracketGroupStack.length === h.baseBracketDepth
+        ) {
+          h.sawParamsClose = true;
+        }
+        break;
+      }
       if (
         typeAliasHeaderState !== 0 &&
         parenStack.length < typeAliasBaseParenDepth
@@ -1702,6 +1685,13 @@ export function tokenizeTypeScript(source) {
 
     if (ch === "]") {
       bracketGroupStack.pop();
+      while (
+        pendingFuncHeaders.length > 0 &&
+        bracketGroupStack.length <
+          pendingFuncHeaders[pendingFuncHeaders.length - 1].baseBracketDepth
+      ) {
+        pendingFuncHeaders.pop();
+      }
       if (
         typeAliasHeaderState !== 0 &&
         bracketGroupStack.length < typeAliasBaseBracketDepth
@@ -1726,13 +1716,46 @@ export function tokenizeTypeScript(source) {
         braceKindStack.length > 0
           ? braceKindStack[braceKindStack.length - 1].kind
           : null;
-      const braceInfo = classifyOpenBrace(
-        tokens,
-        enclosingKind,
-        typeAliasHeaderState === 3,
-        source,
-        startIdx
-      );
+      let braceInfo = null;
+      const topFuncForBrace = pendingFuncHeaders[pendingFuncHeaders.length - 1];
+      if (topFuncForBrace && topFuncForBrace.sawParamsClose) {
+        const atBaseDepth =
+          braceKindStack.length === topFuncForBrace.baseBraceDepth &&
+          parenStack.length === topFuncForBrace.baseParenDepth &&
+          bracketGroupStack.length === topFuncForBrace.baseBracketDepth;
+        if (
+          topFuncForBrace.inReturnType &&
+          braceKindStack.length >= topFuncForBrace.baseBraceDepth &&
+          (parenStack.length > topFuncForBrace.baseParenDepth ||
+            bracketGroupStack.length > topFuncForBrace.baseBracketDepth)
+        ) {
+          // 回傳型別括號／元組內的 `{`（如 `(): ({ a: number })`）優先視為型別主體，避免受外層物件語境影響。
+          braceInfo = { kind: "type_body", isExprBody: false };
+        } else if (atBaseDepth) {
+          if (
+            topFuncForBrace.inReturnType &&
+            isReturnTypePrefixToken(tokens, tokens.length - 1)
+          ) {
+            // 位於型別前綴 token（含條件型別之 `?` 與 `:`）後的 `{` 為回傳型別字面值，必須優先於 `object_literal` 與三元冒號判斷。
+            braceInfo = { kind: "type_body", isExprBody: false };
+          } else {
+            pendingFuncHeaders.pop();
+            braceInfo = {
+              kind: "statement_block",
+              isExprBody: topFuncForBrace.isExpr,
+            };
+          }
+        }
+      }
+      if (braceInfo === null) {
+        braceInfo = classifyOpenBrace(
+          tokens,
+          enclosingKind,
+          typeAliasHeaderState === 3,
+          source,
+          startIdx
+        );
+      }
       braceDepth += 1;
       groupSeq += 1;
       braceKindStack.push({
@@ -1764,6 +1787,13 @@ export function tokenizeTypeScript(source) {
         typeAliasAngleDepth = 0;
       }
       const poppedBrace = braceKindStack.pop();
+      while (
+        pendingFuncHeaders.length > 0 &&
+        braceKindStack.length <
+          pendingFuncHeaders[pendingFuncHeaders.length - 1].baseBraceDepth
+      ) {
+        pendingFuncHeaders.pop();
+      }
       const closesNonExprBlock =
         poppedBrace !== undefined &&
         poppedBrace.kind !== "object_literal" &&

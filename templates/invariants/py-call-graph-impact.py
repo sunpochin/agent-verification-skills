@@ -1282,7 +1282,8 @@ def _analyze_workspace(
             dirnames[:] = kept_dirs
 
             for fname in sorted(filenames):
-                if not fname.endswith(".py"):
+                # 統一轉小寫比對副檔名，避免 `.PY` 檔案在目錄掃描時被略過。
+                if not fname.lower().endswith(".py"):
                     continue
                 fpath = root_path / fname
                 if fpath.is_symlink():

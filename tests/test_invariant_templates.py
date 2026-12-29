@@ -754,6 +754,87 @@ class TsNoTypeAssertionsTemplateTests(unittest.TestCase):
                 "const f = function(): (x: number) => { a: number } { return (x) => ({ a: x }); } as Foo;\n",
                 [("no-type-assertion", 1)],
             ),
+            (
+                "func_expr_in_obj_literal_return_type",
+                "const o = { a: function(): { x: number } { return { x: 1 }; } as any };\n",
+                [("no-type-assertion", 1)],
+            ),
+            (
+                "func_expr_type_predicate_return",
+                "const f = function(x: unknown): x is { a: number } { return true; } as any;\n",
+                [("no-type-assertion", 1)],
+            ),
+            (
+                "func_expr_asserts_predicate_return",
+                "const f = function(x: unknown): asserts x is { a: number } {} as any;\n",
+                [("no-type-assertion", 1)],
+            ),
+            (
+                "func_expr_union_return",
+                'const f = function(): string | { a: number } { return "x"; } as any;\n',
+                [("no-type-assertion", 1)],
+            ),
+            (
+                "func_expr_intersection_return",
+                "const f = function(): { a: 1 } & { b: 2 } { return { a: 1, b: 2 }; } as any;\n",
+                [("no-type-assertion", 1)],
+            ),
+            (
+                "func_expr_paren_object_return",
+                "const f = function(): ({ a: number }) { return { a: 1 }; } as any;\n",
+                [("no-type-assertion", 1)],
+            ),
+            (
+                "func_expr_keyof_object_return",
+                'const f = function(): keyof { a: number } { return "a"; } as any;\n',
+                [("no-type-assertion", 1)],
+            ),
+            (
+                "func_expr_conditional_return",
+                "const f = function<T>(): T extends string ? { a: 1 } : { b: 2 } { return { a: 1 }; } as any;\n",
+                [("no-type-assertion", 1)],
+            ),
+            (
+                "func_expr_generic_return",
+                "const f = function(): Map<string, { a: number }> { return new Map(); } as any;\n",
+                [("no-type-assertion", 1)],
+            ),
+            (
+                "func_expr_readonly_array_return",
+                "const f = function(): readonly { a: number }[] { return []; } as any;\n",
+                [("no-type-assertion", 1)],
+            ),
+            (
+                "func_expr_conditional_extends_obj_in_obj",
+                "const o = { a: function<T>(): T extends { x: 1 } ? { a: 1 } : { b: 2 } { return { a: 1 }; } as any };\n",
+                [("no-type-assertion", 1)],
+            ),
+            (
+                "func_expr_generic_default_type_param",
+                'const f = function<T = { a: 1 }, U = string>(x: T): { y: T; u: U } { return { y: x, u: "" }; } as any;\n',
+                [("no-type-assertion", 1)],
+            ),
+            (
+                "func_expr_mapped_return_plus_outer_as",
+                "const o = { a: function<T>(): { [K in keyof T as string]: number } { return {}; } as any };\n",
+                [("no-type-assertion", 1)],
+            ),
+            (
+                "obj_prop_ternary_paren_value_as",
+                "const o = { k: cond ? (foo()) : { a: 1 } as any };\n",
+                [("no-type-assertion", 1)],
+            ),
+            ("relational_lt_regex_obj_as", "const x = a < { re: /}>/ } as any;\n", [("no-type-assertion", 1)]),
+            (
+                "relational_lt_regex_obj_div_as",
+                "const x = a < { re: /}>/ } / (y as any) / 2;\n",
+                [("no-type-assertion", 1)],
+            ),
+            (
+                "relational_lt_comma_div_as",
+                "const x = f(a < { b: 1 }, c / d > e) as any;\n",
+                [("no-type-assertion", 1)],
+            ),
             ("class_expr_with_as_method", "const C = class { as() {} } as any;\n", [("no-type-assertion", 1)]),
             (
                 "class_expr_extends_generic",
@@ -782,6 +863,21 @@ class TsNoTypeAssertionsTemplateTests(unittest.TestCase):
         clean_cases = [
             ("generic_mapped", "type T = Foo<{ [K in keyof U as string]: 1 }>;\n"),
             ("generic_map_arrow", "type M = Map<{ [K in keyof U as string]: 1 }, (x: number) => void>;\n"),
+            ("generic_block_comment_slash", "type T = Foo<{ a: string /* a/b */ }>;\n"),
+            ("generic_map_block_comment_slash", "type M = Map<{ a: string /* a/b */ }, string /* c/d */>;\n"),
+            ("func_decl_obj_return_regex", "function foo(): { a: number } { return { a: 1 }; }\n/x as any/.test(s);\n"),
+            (
+                "func_overload_obj_return_regex",
+                "function foo(): { a: number };\nfunction foo() { return { a: 1 }; }\n/x as any/.test(s);\n",
+            ),
+            (
+                "func_asi_overload_before_const",
+                "declare function foo(): { a: number }\nconst x = { a: 1 };\n",
+            ),
+            (
+                "obj_method_mapped_return_type",
+                "const o = { m(): { [K in keyof T as string]: number } { return {}; } };\n",
+            ),
             ("export_default_decl_regex", "export default function() {}\n/foo as any/.test(s);\n"),
             ("class_decl_regex", "class C {}\n/foo as any/.test(s);\n"),
         ]
@@ -1710,6 +1806,72 @@ class TsPureCoreBoundaryTemplateTests(unittest.TestCase):
                 ["forbidden-global"],
             ),
             (
+                "func_expr_in_obj_literal_ret_div",
+                'export const o = { a: function(): { x: number } { return { x: 1 }; } / fetch("https://evil.com") / 2 };\n',
+                (),
+                ["forbidden-global"],
+            ),
+            (
+                "func_expr_type_predicate_ret_div",
+                'export const f = function(x: unknown): x is { a: number } { return true; } / fetch("https://evil.com") / 2;\n',
+                (),
+                ["forbidden-global"],
+            ),
+            (
+                "func_expr_asserts_predicate_ret_div",
+                'export const f = function(x: unknown): asserts x is { a: number } {} / fetch("https://evil.com") / 2;\n',
+                (),
+                ["forbidden-global"],
+            ),
+            (
+                "func_expr_union_ret_div",
+                'export const f = function(): string | { a: number } { return "x"; } / fetch("https://evil.com") / 2;\n',
+                (),
+                ["forbidden-global"],
+            ),
+            (
+                "func_expr_intersection_ret_div",
+                'export const f = function(): { a: 1 } & { b: 2 } { return { a: 1, b: 2 }; } / fetch("https://evil.com") / 2;\n',
+                (),
+                ["forbidden-global"],
+            ),
+            (
+                "func_expr_paren_obj_ret_div",
+                'export const f = function(): ({ a: number }) { return { a: 1 }; } / fetch("https://evil.com") / 2;\n',
+                (),
+                ["forbidden-global"],
+            ),
+            (
+                "func_expr_keyof_obj_ret_div",
+                'export const f = function(): keyof { a: number } { return "a"; } / fetch("https://evil.com") / 2;\n',
+                (),
+                ["forbidden-global"],
+            ),
+            (
+                "func_expr_conditional_ret_div",
+                'export const f = function<T>(): T extends string ? { a: 1 } : { b: 2 } { return { a: 1 }; } / fetch("https://evil.com") / 2;\n',
+                (),
+                ["forbidden-global"],
+            ),
+            (
+                "func_expr_generic_ret_div",
+                'export const f = function(): Map<string, { a: number }> { return new Map(); } / fetch("https://evil.com") / 2;\n',
+                (),
+                ["forbidden-global"],
+            ),
+            (
+                "func_expr_readonly_array_ret_div",
+                'export const f = function(): readonly { a: number }[] { return []; } / fetch("https://evil.com") / 2;\n',
+                (),
+                ["forbidden-global"],
+            ),
+            (
+                "relational_lt_regex_obj_div",
+                'export const x = a < { re: /}>/ } / fetch("https://evil.com") / 2;\n',
+                (),
+                ["forbidden-global"],
+            ),
+            (
                 "class_expr_div",
                 'export const C = class { m() {} } / fetch("https://evil.com") / 2;\n',
                 (),
@@ -1767,6 +1929,54 @@ class TsPureCoreBoundaryTemplateTests(unittest.TestCase):
                 ("--no-defaults", "--forbidden-globals", "import.meta"),
                 ["forbidden-global"],
             ),
+            (
+                "meta_explicit_env",
+                "export const e = import.meta.env;\n",
+                ("--no-defaults", "--forbidden-globals", "import.meta"),
+                ["forbidden-global"],
+            ),
+            (
+                "meta_explicit_url",
+                "export const u = import.meta.url;\n",
+                ("--no-defaults", "--forbidden-globals", "import.meta"),
+                ["forbidden-global"],
+            ),
+            (
+                "meta_explicit_require_call",
+                'export const r = import.meta.require("./helper");\n',
+                ("--no-defaults", "--forbidden-globals", "import.meta"),
+                ["forbidden-global"],
+            ),
+            (
+                "meta_explicit_require_ref",
+                "export const r = import.meta.require;\n",
+                ("--no-defaults", "--forbidden-globals", "import.meta"),
+                ["forbidden-global"],
+            ),
+            (
+                "meta_env_exact_rule",
+                "export const e = import.meta.env;\n",
+                ("--no-defaults", "--forbidden-globals", "import.meta.env"),
+                ["forbidden-global"],
+            ),
+            (
+                "meta_env_secret_rule",
+                "export const s = import.meta.env.SECRET;\n",
+                ("--no-defaults", "--forbidden-globals", "import.meta.env"),
+                ["forbidden-global"],
+            ),
+            (
+                "meta_member_mode_url",
+                "export const u = import.meta.url;\n",
+                ("--no-defaults", "--forbidden-globals", "import.meta."),
+                ["forbidden-global"],
+            ),
+            (
+                "meta_bracket_req_explicit_import_meta",
+                'export const fs = import.meta["require"]("node:fs");\n',
+                ("--no-defaults", "--forbidden-globals", "import.meta", "--forbidden-imports", "node:fs"),
+                ["forbidden-global", "forbidden-import"],
+            ),
         ]
         for name, src, extra_args, expected_rules in cases:
             d = self.workdir / name
@@ -1805,6 +2015,37 @@ class TsPureCoreBoundaryTemplateTests(unittest.TestCase):
                 (),
             ),
             ("generic_map_clean", "export const m = new Map<{ a: number }, string>();\n", ()),
+            ("generic_block_comment_slash_clean", "export type T = Foo<{ a: string /* a/b */ }>;\n", ()),
+            (
+                "func_decl_obj_return_regex_clean",
+                'export function foo(): { a: number } { return { a: 1 }; }\nconst r = /fetch("https://evil.com")/;\n',
+                (),
+            ),
+            (
+                "func_overload_obj_return_regex_clean",
+                'export function foo(): { a: number };\nexport function foo() { return { a: 1 }; }\nconst r = /fetch("https://evil.com")/;\n',
+                (),
+            ),
+            (
+                "obj_method_mapped_return_clean",
+                "export const o = { m(): { [K in keyof T as string]: number } { return {}; } };\n",
+                (),
+            ),
+            (
+                "meta_url_not_blocked_by_env_rule",
+                "export const u = import.meta.url;\n",
+                ("--no-defaults", "--forbidden-globals", "import.meta.env"),
+            ),
+            (
+                "meta_bare_not_blocked_by_member_rule",
+                "export const m = import.meta;\n",
+                ("--no-defaults", "--forbidden-globals", "import.meta."),
+            ),
+            (
+                "meta_ref_not_blocked_by_call_rule",
+                "export const r = import.meta.require;\n",
+                ("--no-defaults", "--forbidden-globals", "import.meta.require("),
+            ),
         ]
         for name, src, extra_args in clean_cases:
             d = self.workdir / name
@@ -1815,6 +2056,37 @@ class TsPureCoreBoundaryTemplateTests(unittest.TestCase):
             assert_valid_json_report(
                 self, payload, expected_invariant="ts-pure-core-boundary", expected_ok=True
             )
+
+        # 驗證大寫副檔名 `.TS`／`.TSX`／`.MJS` 在目錄掃描與 stripKnownSourceExt 規則比對中皆不會繞過邊界檢查。
+        upper_dir = self.workdir / "upper_pure_ext"
+        upper_dir.mkdir()
+        (upper_dir / "A.TS").write_text('export const a = fetch("https://evil.com");\n', encoding="utf-8")
+        (upper_dir / "B.TSX").write_text('export const b = fetch("https://evil.com");\n', encoding="utf-8")
+        (upper_dir / "C.MJS").write_text('export const c = fetch("https://evil.com");\n', encoding="utf-8")
+        upper_proc, upper_payload = self.run_checker("--pure-dir", str(upper_dir))
+        self.assertEqual(upper_proc.returncode, 1, upper_proc.stdout + upper_proc.stderr)
+        upper_violations = assert_valid_json_report(
+            self, upper_payload, expected_invariant="ts-pure-core-boundary", expected_ok=False
+        )
+        self.assertEqual(len(upper_violations), 3)
+        self.assertEqual(upper_payload["checkedFiles"], 3)
+
+        strip_ext_dir = self.workdir / "upper_strip_ext"
+        strip_ext_dir.mkdir()
+        (strip_ext_dir / "secret.ts").write_text("export const s = 1;\n", encoding="utf-8")
+        (strip_ext_dir / "entry.TS").write_text('import { s } from "./secret.TS";\nexport const v = s;\n', encoding="utf-8")
+        strip_proc, strip_payload = self.run_checker(
+            "--pure-dir",
+            str(strip_ext_dir),
+            "--no-defaults",
+            "--forbidden-imports",
+            "./secret.ts",
+        )
+        self.assertEqual(strip_proc.returncode, 1, strip_proc.stdout + strip_proc.stderr)
+        strip_violations = assert_valid_json_report(
+            self, strip_payload, expected_invariant="ts-pure-core-boundary", expected_ok=False
+        )
+        self.assertEqual([v["rule"] for v in strip_violations], ["forbidden-import"])
 
 
 class PyImportBoundaryTemplateTests(unittest.TestCase):
@@ -2627,6 +2899,16 @@ class PyImportBoundaryTemplateTests(unittest.TestCase):
         assert_valid_json_report(
             self, ok_payload, expected_invariant="py-import-boundary", expected_ok=True
         )
+
+    def test_scans_uppercase_py_extension_in_pure_dir(self) -> None:
+        upper_py = self.pure_dir / "UPPER.PY"
+        upper_py.write_text("import os\n", encoding="utf-8")
+        proc, payload = self.run_cli("--pure-dir", str(self.pure_dir))
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        violations = assert_valid_json_report(
+            self, payload, expected_invariant="py-import-boundary", expected_ok=False
+        )
+        self.assertEqual([v["rule"] for v in violations], ["forbidden-import"])
 
 
 class PyCallGraphImpactTemplateTests(unittest.TestCase):
@@ -3902,6 +4184,24 @@ class PyCallGraphImpactTemplateTests(unittest.TestCase):
             violations,
         )
         self.assertIn("billing.mod.missing", violations[0]["message"])
+
+    def test_scans_uppercase_py_extension_in_scan_dir(self) -> None:
+        (self.src_dir / "billing" / "mod.py").write_text("def existing() -> None:\n    pass\n", encoding="utf-8")
+        upper_mod = self.src_dir / "billing" / "UPPER_CALLER.PY"
+        upper_mod.write_text(
+            "from unittest.mock import patch\n"
+            "def f():\n"
+            '    with patch("billing.mod.missing"):\n'
+            "        pass\n",
+            encoding="utf-8",
+        )
+        proc, payload = self.run_cli("--scan-dir", str(self.src_dir))
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        violations = assert_valid_json_report(
+            self, payload, expected_invariant="py-call-graph-impact", expected_ok=False
+        )
+        self.assertIn("billing.UPPER_CALLER", payload["callGraph"]["indexedModules"])
+        self.assertEqual([v["rule"] for v in violations], ["stale-mock-target"])
 
 
 @unittest.skipUnless(NODE_BIN is not None, "Node.js >= 18 is required to execute run-invariants.mjs")

@@ -1423,7 +1423,8 @@ def collect_python_targets(
                 if candidate_file.is_symlink():
                     reject_symlink(candidate_file)
                     continue
-                if candidate_file.suffix == ".py":
+                # 統一轉小寫比對副檔名，避免 `.PY` 檔案在大小寫不敏感環境漏掃。
+                if candidate_file.suffix.lower() == ".py":
                     targets.append((candidate_file, pure_dir))
 
     for pure_file in pure_files:
