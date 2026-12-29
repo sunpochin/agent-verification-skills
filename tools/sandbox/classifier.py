@@ -1057,9 +1057,27 @@ def _tokenize_segment(segment: str) -> list[str]:
         return segment.split()
 
 
+MAX_ENV_S_EXPANSIONS = 4
+
+
+def _env_split_has_cmd_or_nested(split_tokens: Sequence[str]) -> bool:
+    """判斷 env -S 展開結果是否包含後續子命令或下一層 -S/--split-string（而非僅有純旗標或 FOO=bar 賦值）。"""
+    return any(
+        t == "--split-string"
+        or t.startswith("--split-string=")
+        or (t.startswith("-") and not t.startswith("--") and "S" in t[1:])
+        or (
+            not t.startswith("-")
+            and not ("=" in t and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", t.split("=", 1)[0]))
+        )
+        for t in split_tokens
+    )
+
+
 def _unwrap_prefixes(tokens: list[str]) -> list[str]:
     """剝除 shell 控制關鍵字、env（含 -S）、sudo、exec、timeout、nice 與前導賦值，還原真實命令。"""
     cur = list(tokens)
+    env_s_expansions = 0
     while cur:
         # 剝除群組／複合敘述前綴（如 !、if、then、do、else、elif、{、(）。
         if cur[0] in SHELL_COMPOUND_PREFIXES:
@@ -1096,11 +1114,11 @@ def _unwrap_prefixes(tokens: list[str]) -> list[str]:
                 if tok.startswith("--split-string="):
                     expanded_split = _tokenize_segment(tok.split("=", 1)[1]) + cur[idx + 1 :]
                     break
-                if tok in {"-u", "--unset", "-C", "--chdir"} and idx + 1 < len(cur):
+                if tok in {"-u", "--unset", "-C", "--chdir", "-a", "--argv0", "-P"} and idx + 1 < len(cur):
                     idx += 2
                     continue
                 if tok.startswith("-") and not tok.startswith("--") and len(tok) > 1:
-                    # 逐字掃描合併短旗標（如 -vS 'rm -rf /'、-iS 'rm -rf /'、-uPATH）。
+                    # 逐字掃描合併短旗標（如 -vS 'rm -rf /'、-iS 'rm -rf /'、-uPATH、-aharmless）。
                     j = 1
                     consumed_next = False
                     while j < len(tok):
@@ -1111,7 +1129,7 @@ def _unwrap_prefixes(tokens: list[str]) -> list[str]:
                             elif idx + 1 < len(cur):
                                 expanded_split = _tokenize_segment(cur[idx + 1]) + cur[idx + 2 :]
                             break
-                        if flag_ch in {"u", "C"}:
+                        if flag_ch in {"u", "C", "a", "P"}:
                             if j + 1 == len(tok) and idx + 1 < len(cur):
                                 consumed_next = True
                             break
@@ -1128,22 +1146,15 @@ def _unwrap_prefixes(tokens: list[str]) -> list[str]:
                     continue
                 break
             if expanded_split:
-                has_cmd_or_nested_split = any(
-                    t == "--split-string"
-                    or t.startswith("--split-string=")
-                    or (t.startswith("-") and not t.startswith("--") and "S" in t[1:])
-                    or (
-                        not t.startswith("-")
-                        and not (
-                            "=" in t and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", t.split("=", 1)[0])
-                        )
-                    )
-                    for t in expanded_split
-                )
-                if not has_cmd_or_nested_split:
+                if not _env_split_has_cmd_or_nested(expanded_split):
                     # 展開結果僅含旗標或變數賦值（如 env -S 'FOO=i'、env -S'-i'）時保留 env，避免脫去 env 後漏檢 SANDBOX-CRED-ENV-DUMP。
                     break
-                cur = expanded_split
+                if env_s_expansions >= MAX_ENV_S_EXPANSIONS:
+                    # 超過有界展開次數時保留未展開的 env -S 讓下游以 SANDBOX-BYPASS-NESTING-DEPTH fail-closed 阻擋。
+                    break
+                env_s_expansions += 1
+                # 將展開出的 token 接回 env 後方，使下一輪迴圈繼續剝除展開字串前導的 -i / -u PATH / -- 等 env 旗標。
+                cur = ["env", *expanded_split]
                 continue
             if idx < len(cur):
                 cur = cur[idx:]
@@ -1941,6 +1952,7 @@ def _check_segment_tokens(
     # _unwrap_prefixes 已將「後方接續真實指令」的 env 剝除，因此保留下來的 env（排除 -i/--help/--version）皆屬傾印環境變數。
     # 逐字解析短旗標並於值選項（u/C/S/a/P）後停止，避免 env -uapi 或 env -C/tmp/in 將選項值中的 'i' 誤判為 -i。
     env_cleared_or_meta = False
+    unexpanded_env_split = False
     if cmd == "env":
         e_idx = 0
         while e_idx < len(args):
@@ -1949,7 +1961,20 @@ def _check_segment_tokens(
                 break
             if tok in {"--ignore-environment", "--help", "--version"}:
                 env_cleared_or_meta = True
-                break
+                e_idx += 1
+                continue
+            if tok == "--split-string" and e_idx + 1 < len(args):
+                if _env_split_has_cmd_or_nested(_tokenize_segment(args[e_idx + 1]) + list(args[e_idx + 2 :])):
+                    unexpanded_env_split = True
+                    break
+                e_idx += 2
+                continue
+            if tok.startswith("--split-string="):
+                if _env_split_has_cmd_or_nested(_tokenize_segment(tok.split("=", 1)[1]) + list(args[e_idx + 1 :])):
+                    unexpanded_env_split = True
+                    break
+                e_idx += 1
+                continue
             if tok in {"--unset", "--chdir", "--split-string", "--argv0"}:
                 e_idx += 2
                 continue
@@ -1961,16 +1986,39 @@ def _check_segment_tokens(
                 for j, flag_ch in enumerate(tok[1:], start=1):
                     if flag_ch == "i":
                         env_cleared_or_meta = True
-                        break
-                    if flag_ch in {"u", "C", "S", "a", "P"}:
+                    elif flag_ch == "S":
+                        rem = (
+                            _tokenize_segment(tok[j + 1 :]) + list(args[e_idx + 1 :])
+                            if j + 1 < len(tok)
+                            else (_tokenize_segment(args[e_idx + 1]) + list(args[e_idx + 2 :]) if e_idx + 1 < len(args) else [])
+                        )
+                        if _env_split_has_cmd_or_nested(rem):
+                            unexpanded_env_split = True
                         consumed_next = j + 1 == len(tok)
                         break
-                if env_cleared_or_meta:
+                    elif flag_ch in {"u", "C", "a", "P"}:
+                        consumed_next = j + 1 == len(tok)
+                        break
+                if unexpanded_env_split:
                     break
                 e_idx += 2 if consumed_next else 1
                 continue
             break
-    if cmd == "printenv" or (cmd == "env" and not env_cleared_or_meta):
+    if unexpanded_env_split:
+        _add_finding(
+            findings,
+            seen,
+            RiskFinding(
+                rule_id="SANDBOX-BYPASS-NESTING-DEPTH",
+                category="indirect_execution_bypass",
+                severity="critical",
+                summary=f"Nested env -S / --split-string expansion depth exceeds cap ({MAX_ENV_S_EXPANSIONS}); failing closed.",
+                os_control="bwrap:no-shell-argv + seatbelt:deny-default",
+                remediation="Invoke explicit argv without deeply nested env -S wrappers.",
+                matched_segment=raw_segment,
+            ),
+        )
+    if cmd == "printenv" or (cmd == "env" and not env_cleared_or_meta and not unexpanded_env_split):
         _add_finding(
             findings,
             seen,

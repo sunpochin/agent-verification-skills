@@ -477,32 +477,46 @@ def generate_seatbelt_profile(policy: SandboxPolicy) -> str:
 def _path_is_inside(candidate: str, root: str) -> bool:
     cand_cf = candidate.casefold()
     root_cf = root.casefold()
+    if cand_cf != "/":
+        cand_cf = cand_cf.rstrip("/")
+    if root_cf != "/":
+        root_cf = root_cf.rstrip("/")
     if cand_cf == root_cf:
         return True
-    prefix = "/" if root_cf == "/" else root_cf.rstrip("/") + "/"
+    prefix = "/" if root_cf == "/" else root_cf + "/"
     return cand_cf.startswith(prefix)
 
 
-def _resolve_mounted_secret_target(candidate: Path, mounted_roots: Sequence[str]) -> tuple[str, bool]:
-    """解析敏感路徑／符號連結真實目標，拒絕跳出掛載根目錄或指向掛載根本身（防範 ln -s . .env 將整座工作區以 tmpfs 抹空之 DoS）。"""
+def _resolve_mounted_secret_targets(candidate: Path, mounted_roots: Sequence[str]) -> tuple[tuple[str, ...], bool]:
+    """解析敏感路徑／符號連結真實目標，拒絕跳出掛載根或指向掛載根本身，並投影回所有對應之容器掛載路徑（涵蓋 Linux usr-merge 雙重 bind mount 與 macOS /etc -> /private/etc）。"""
     candidate_posix = candidate.as_posix()
     try:
         resolved = candidate.resolve(strict=True)
+        # 直接使用 stat() 而非 Path.is_dir()，避免權限錯誤 (EACCES) 被靜默吞掉而誤判成一般檔案。
+        resolved_st = resolved.stat()
     except OSError as exc:
         raise ValueError(
             f"Secret path or symlink {candidate_posix!r} inside sandbox roots cannot be resolved safely"
         ) from exc
 
     resolved_posix = resolved.as_posix()
+    active_root_pairs: list[tuple[str, str]] = []
     resolved_roots: list[str] = []
     for root in mounted_roots:
         root_path = Path(root)
         try:
-            norm_root = root_path.resolve().as_posix() if root_path.exists() else root
-        except OSError:
+            root_path.stat()
+            root_exists = True
+            norm_root = root_path.resolve(strict=True).as_posix()
+        except FileNotFoundError:
+            root_exists = False
             norm_root = root
+        except OSError as exc:
+            raise ValueError(f"Mounted sandbox root {root!r} cannot be resolved safely") from exc
         if norm_root not in resolved_roots:
             resolved_roots.append(norm_root)
+        if root_exists and (root, norm_root) not in active_root_pairs:
+            active_root_pairs.append((root, norm_root))
 
     if not any(_path_is_inside(resolved_posix, root) for root in resolved_roots):
         raise ValueError(
@@ -512,7 +526,32 @@ def _resolve_mounted_secret_target(candidate: Path, mounted_roots: Sequence[str]
         raise ValueError(
             f"Secret symlink {candidate_posix!r} resolves to mounted sandbox root ({resolved_posix!r})"
         )
-    return resolved_posix, resolved.is_dir()
+
+    # Linux usr-merge 下 /bin 與 /usr/bin 在 bwrap 內是兩顆獨立的 vfsmount；必須對每個涵蓋同一宿主真實路徑的掛載根同步產生遮罩路徑。
+    target_parts = [part for part in resolved_posix.split("/") if part]
+    container_targets: list[str] = []
+    for mount_root, norm_root in active_root_pairs:
+        root_parts = [part for part in norm_root.split("/") if part]
+        if len(target_parts) > len(root_parts) and all(
+            tp.casefold() == rp.casefold() for tp, rp in zip(target_parts, root_parts)
+        ):
+            rel_tail = "/".join(target_parts[len(root_parts) :])
+            mount_base = "" if mount_root == "/" else mount_root.rstrip("/")
+            mapped_target = f"{mount_base}/{rel_tail}"
+            if mapped_target not in container_targets:
+                container_targets.append(mapped_target)
+
+    if not container_targets:
+        raise ValueError(
+            f"Secret path or symlink {candidate_posix!r} does not map into any active mounted sandbox root"
+        )
+    return tuple(container_targets), stat.S_ISDIR(resolved_st.st_mode)
+
+
+def _resolve_mounted_secret_target(candidate: Path, mounted_roots: Sequence[str]) -> tuple[str, bool]:
+    """回傳單一主要遮罩目標路徑與是否為目錄，供相容呼叫端使用。"""
+    targets, is_dir = _resolve_mounted_secret_targets(candidate, mounted_roots)
+    return targets[0], is_dir
 
 
 def _discover_workspace_secret_masks(
@@ -535,11 +574,11 @@ def _discover_workspace_secret_masks(
         if not any(re.match(pattern, entry_posix, re.IGNORECASE) for pattern in DEFAULT_SECRET_FILENAME_PATTERNS):
             continue
         if entry.is_symlink():
-            target_posix, is_dir = _resolve_mounted_secret_target(entry, mounted_roots)
+            target_paths, is_dir = _resolve_mounted_secret_targets(entry, mounted_roots)
             if is_dir:
-                secret_dirs.append(target_posix)
+                secret_dirs.extend(target_paths)
             else:
-                secret_files.append(target_posix)
+                secret_files.extend(target_paths)
             continue
         if entry.is_dir():
             secret_dirs.append(entry_posix)
@@ -634,54 +673,76 @@ def generate_bwrap_argv(
 
     # 在所有掛載點之後套用敏感路徑遮罩：對既有目錄用 --tmpfs、對既有一般檔案用 --ro-bind /dev/null，
     # 避免對一般檔案套 --tmpfs 觸發 ENOTDIR，也避免在宿主機為不存在路徑建立殘留目錄。
-    mounted_roots = (policy.workspace,) + policy.read_only_paths + policy.writable_paths
+    # 將使用者掛載根與 BWRAP_SYSTEM_RO_BINDS 分離追蹤，既能遮罩 /etc/ssl/private 等系統子路徑，又禁止工作區內惡意 symlink 跨界遮罩系統執行檔造成 DoS。
+    user_mounted_roots = (policy.workspace,) + policy.read_only_paths + policy.writable_paths
+    system_ro_roots = tuple(sys_path for sys_path, _ in BWRAP_SYSTEM_RO_BINDS)
     workspace_exists_on_host = Path(policy.workspace).exists()
     masked_dirs: set[str] = set()
     masked_files: set[str] = set()
 
     explicit_denied_set = set(policy.denied_secret_paths)
     for secret_path in policy.effective_denied_secret_paths():
-        if not any(_path_is_inside(secret_path, root) for root in mounted_roots):
+        # 若敏感路徑等於或涵蓋任何系統唯讀綁定根（如 /etc、/usr、/bin、/etc/ssl），bwrap 無法整座移除系統執行環境，須與 Landlock 一致 fail-closed 拒絕。
+        overlapping_sys_ro = next(
+            (sys_ro for sys_ro in system_ro_roots if _path_is_inside(sys_ro, secret_path)),
+            None,
+        )
+        if overlapping_sys_ro is not None:
+            raise ValueError(
+                f"bwrap cannot deny broad system path {secret_path!r} overlapping required read-only system bind "
+                f"{overlapping_sys_ro!r}; deny a specific subpath inside {overlapping_sys_ro!r} instead"
+            )
+
+        in_user_mount = any(_path_is_inside(secret_path, root) for root in user_mounted_roots)
+        in_system_ro = any(_path_is_inside(secret_path, root) for root in system_ro_roots)
+        if not in_user_mount and not in_system_ro:
             continue
+
+        if in_user_mount and in_system_ro:
+            allowed_target_roots: Sequence[str] = user_mounted_roots + system_ro_roots
+        elif in_user_mount:
+            allowed_target_roots = user_mounted_roots
+        else:
+            allowed_target_roots = system_ro_roots
+
         candidate = Path(secret_path)
         try:
             st = candidate.lstat()
-        except OSError:
-            if not workspace_exists_on_host and any(_path_is_inside(secret_path, wroot) for wroot in writable_roots):
+        except FileNotFoundError as exc:
+            if (
+                not workspace_exists_on_host
+                and not in_system_ro
+                and in_user_mount
+                and not any(Path(uroot).exists() for uroot in user_mounted_roots if _path_is_inside(secret_path, uroot))
+            ):
                 if _looks_like_secret_file(secret_path):
                     masked_files.add(secret_path)
                 else:
                     masked_dirs.add(secret_path)
-            elif (
-                workspace_exists_on_host
-                and secret_path in explicit_denied_set
-                and any(_path_is_inside(secret_path, wroot) for wroot in writable_roots)
-            ):
-                # 顯式拒絕路徑位於可寫宿主掛載內卻不存在時，必須 fail-closed，避免沙盒內自行建立該敏感檔落到宿主磁碟。
+                continue
+            if secret_path in explicit_denied_set:
+                # 顯式拒絕路徑位於已掛載的可寫根或唯讀根（含 BWRAP_SYSTEM_RO_BINDS）內卻不存在時必須 fail-closed：
+                # 可寫根內若略過會讓沙盒自行建立敏感檔落到宿主磁碟；唯讀根（如 --ro-bind /usr /usr）內 bwrap 無法動態建立新掛載點，且靜默略過會遮蔽拼字錯誤或啟動競態。
                 raise ValueError(
-                    f"Explicitly denied secret path {secret_path!r} does not exist under writable mount; "
-                    "create an empty placeholder on the host or remove it from denied_secret_paths"
-                )
+                    f"Explicitly denied secret path {secret_path!r} does not exist under mounted sandbox root; "
+                    "verify the path exists on the host or remove it from denied_secret_paths"
+                ) from exc
             continue
+        except OSError as exc:
+            # 父目錄無權限探查 (EACCES)、符號連結迴圈 (ELOOP) 或非目錄元件 (ENOTDIR) 時不可靜默略過遮罩。
+            raise ValueError(
+                f"Secret path {secret_path!r} inside mounted sandbox root cannot be inspected safely"
+            ) from exc
 
-        if stat.S_ISLNK(st.st_mode):
-            # 顯式敏感路徑若為符號連結，須嚴格驗證目標仍在掛載根之內且非根本身，拒絕外部連結、斷裂連結或指向 '.' 之 DoS。
-            target_posix, target_is_dir = _resolve_mounted_secret_target(candidate, mounted_roots)
-            if target_is_dir:
-                masked_dirs.add(target_posix)
-            else:
-                masked_files.add(target_posix)
-            continue
-
-        # 同步防範中繼父目錄含符號連結而跳出掛載根邊界。
-        target_posix, target_is_dir = _resolve_mounted_secret_target(candidate, mounted_roots)
-        if target_is_dir or stat.S_ISDIR(st.st_mode):
-            masked_dirs.add(target_posix)
+        # 同時防範末端或中繼父目錄含符號連結跳出所屬掛載分區、斷裂連結或指向掛載根本身之 DoS。
+        target_paths, target_is_dir = _resolve_mounted_secret_targets(candidate, allowed_target_roots)
+        if target_is_dir or (not stat.S_ISLNK(st.st_mode) and stat.S_ISDIR(st.st_mode)):
+            masked_dirs.update(target_paths)
         else:
-            masked_files.add(target_posix)
+            masked_files.update(target_paths)
 
     if discover_workspace_secrets:
-        found_dirs, found_files = _discover_workspace_secret_masks(policy.workspace, mounted_roots)
+        found_dirs, found_files = _discover_workspace_secret_masks(policy.workspace, user_mounted_roots)
         masked_dirs.update(found_dirs)
         masked_files.update(found_files)
 
