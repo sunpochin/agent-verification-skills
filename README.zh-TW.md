@@ -85,6 +85,21 @@ python3 -m unittest discover -s tests -v
 
 以上數據僅量測純本地決定論驗證邏輯，不含真實 LLM 推論、token 成本、GitHub 實際合併或 IDE hook 執行。
 
+### 3. `token-tax` — 唯讀 Token 稅分析器與層級化基準測試
+
+`scripts/token_tax_audit.py` 提供純標準函式庫、唯讀且零路徑外洩的 `AGENTS.md` 與 `SKILL.md` 分析工具，可檢查 YAML 多行純量、UTF-8 CJK 位元組差異、符號連結略過與宿主單次讀取上限截斷風險；`benchmarks/token-tax/` 則以 100% 合成資料比較單體載入與三種分層策略（含義務導向路由）：
+
+| 指標 | 單體載入 | 義務導向分層路由 |
+| --- | ---: | ---: |
+| 1 回合（`1` 次按需載入） | 26,283 B（`6,080` 估算 tok） | 5,308 B（`-79.8%`） |
+| 10 回合保守重送（`3` 次載入） | 262,830 B（`60,798` 估算 tok） | 79,119 B（`-69.9%`） |
+| 30 回合保守重送（`6` 次載入） | 788,490 B（`182,393` 估算 tok） | 411,618 B（`-47.8%`；單次注入 `-92.0%`） |
+| 核心與對抗紅線保留 | — | **12/12**（`0` 靜默遺漏） |
+| 跨切面語意義務路由 | — | **4/4**（對照純表面路由 `0/4`） |
+| 單點故障注入攔截 | — | **6/6**（`100.0%`） |
+
+詳見[說明文件](benchmarks/token-tax/README.md)與[基準報告](benchmarks/token-tax/REPORT.md)。以上 token 與視窗占比為模型估算值（`chars/4`、`bytes/4` 與 CJK 加權），非真實 BPE tokenizer 或線上 LLM 實測。
+
 ## 參與貢獻與授權
 
 歡迎閱讀 [貢獻指南（CONTRIBUTING.md）](CONTRIBUTING.md) 並從 `good first issue` 入手。授權為 [MIT](LICENSE)，來源紀錄見 [NOTICE.md](NOTICE.md) 與 [provenance.json](provenance.json)。

@@ -182,7 +182,7 @@
       "human_interventions": 0,
       "commands": [
         {
-          "cmd": "node benchmarks/live-eval/cdp_driver.mjs --url http://127.0.0.1/<port>/app.html",
+          "cmd": "playwright-eval --url http://127.0.0.1:<port>/app.html",
           "role": "browser_eval",
           "exit_code": 0,
           "started_at": "2026-12-28T11:12:45Z",

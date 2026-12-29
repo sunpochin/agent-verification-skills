@@ -1,11 +1,11 @@
-<!-- 檔案用途：定義執行期獨立評分器合約與真實 LLM 軌跡因果 A/B 評測規範。所在層：評測規範文件。主要關聯：../benchmarks/live-eval/README.md、../benchmarks/live-eval/evaluator.py、VALIDATION.md。 -->
+<!-- 檔案用途：定義執行期獨立評分器合約與未來真實 LLM 軌跡因果 A/B 評測規範。所在層：評測規範文件。主要關聯：../benchmarks/live-eval/README.md、../benchmarks/live-eval/evaluator.py、VALIDATION.md。 -->
 # Live Trajectory Eval & Independent Runtime Evaluator Specification
 
-> **Phase 1 Contract + Phase 2 Live N=20 Executed**: This specification and [`benchmarks/live-eval/`](../benchmarks/live-eval/README.md) implement both the deterministic anti-gaming contract and the pre-registered `N = 20` paired live LLM + headless Chrome CDP evaluation ([`REPORT.md`](../benchmarks/live-eval/REPORT.md), [`live_ab_v1_n20.json`](../benchmarks/live-eval/results/live_ab_v1_n20.json)). Synthetic contract fixtures under `fixtures/` remain strictly quarantined as `synthetic_contract_fixture` and are never mixed into live empirical claims.
+> **Phase 1 Offline Contract Only**: This specification and [`benchmarks/live-eval/`](../benchmarks/live-eval/README.md) define and verify the deterministic anti-gaming contract and paired A/B statistical comparator. **No live LLM runs, browser runs, or OS sandbox wrappers are executed or bundled in Phase 1.** Synthetic fixtures under `fixtures/` remain strictly quarantined as `synthetic_contract_fixture` and are never mixed into live empirical claims.
 
 ## Why This Exists (Usage Before Technical Details)
 
-Existing checks in this repository verify structural integrity and deterministic verifier logic, not whether a live LLM actually obeys skills under real-world ambiguity, UI recovery flows, or token/latency budgets. This specification defines a strict contract so that future live agent trials can measure **bare agent vs harness-equipped agent** outcomes honestly without trusting an agent's own self-report.
+Existing checks in this repository verify packaging integrity and deterministic process-gate logic, not whether a live LLM actually obeys playbooks under real-world ambiguity, UI recovery flows, or token/latency budgets. This specification defines a strict contract so that future non-ceiling live agent trials (`#29` Tracks 1–2, `#30`) can measure **bare agent vs harness-assisted workflow** outcomes honestly without trusting an agent's own self-report.
 
 Use the Phase 1 offline tooling today to validate trajectory logs, verify anti-gaming rejection rules, and compute honest paired A/B summaries with Wilson 95% confidence intervals and small-sample warnings:
 
@@ -20,9 +20,9 @@ To prevent conflating offline deterministic simulations with live empirical tria
 
 | Tier | Artifact | What It Measures | What It Does **Not** Measure |
 | --- | --- | --- | --- |
-| 1. Deterministic Invariant Replicas | [benchmarks/synthetic-harness/REPORT.md](../benchmarks/synthetic-harness/REPORT.md) | 23 known failure landmines and 13 benign controls evaluated by pure-Python verifier replicas vs naive heuristics. | Live LLM compliance, real browser behavior, token cost, or production revert rates. |
-| 2. Cross-Layer Lifecycle & AST Mutation Arena (`#18`) | [benchmarks/lifecycle-mutation-arena/README.md](../benchmarks/lifecycle-mutation-arena/README.md), [REPORT.md](../benchmarks/lifecycle-mutation-arena/REPORT.md) | Multi-layer simulated lifecycle traces and AST mutation kill score across seam contracts. | Live LLM inference, real repository execution, or human review acceptance. |
-| 3. **Live Agent Trajectory Evals (this spec)** | [benchmarks/live-eval/README.md](../benchmarks/live-eval/README.md), [REPORT.md](../benchmarks/live-eval/REPORT.md) | End-to-end spec-symmetric, seeded-order (`--seed 20261229`) causal A/B comparison of a bare agent vs a harness-equipped agent on 20 pre-registered tasks (`12` backend + `8` UI) graded by isolated `unittest` and headless Chrome CDP observers. | Single generator model (`gemini-4-carbon-low`), single-file mini-workspaces where explicit contracts exhibit a `20/20` ceiling effect on both arms (`+0.0 pp`), and cross-vendor post-run audit omitted (`--skip-audit`) while weekly Claude quota is `0%`. |
+| 1. Deterministic Process-Gate Replicas | [benchmarks/synthetic-harness/REPORT.md](../benchmarks/synthetic-harness/REPORT.md) | 23 known failure landmines and 13 benign controls evaluated by pure-Python verifier replicas vs naive heuristics. | Product-code anti-slop quality, live LLM compliance, real browser behavior, token cost, or production revert rates. |
+| 2. Cross-Layer Lifecycle & AST Mutation Arena (`#18`) | [benchmarks/lifecycle-mutation-arena/README.md](../benchmarks/lifecycle-mutation-arena/README.md), [REPORT.md](../benchmarks/lifecycle-mutation-arena/REPORT.md) | Multi-layer simulated lifecycle traces and AST mutation kill score across seam contracts. | Product-code anti-slop quality, live LLM inference, real repository execution, or human review acceptance. |
+| 3. **Independent Runtime Evaluator Contract (Phase 1, this spec)** | [benchmarks/live-eval/README.md](../benchmarks/live-eval/README.md) | Strict trajectory schema, fail-closed anti-gaming evaluator, and paired A/B statistics validated on offline synthetic fixtures. | Live LLM inference, real browser execution, OS sandboxing, or product-code pass-rate lift (future non-ceiling runs belong in `#29` Tracks 1–2 and `#30`). |
 
 ## Core Principle: Generator ≠ Evaluator Separation
 
@@ -37,11 +37,11 @@ Inspired by independent-grader architectures (including Anthropic's generator-ev
 
 ### Isolated Runtime Evaluator Contract
 
-When Phase 2 live execution runs, the **Evaluator** must execute outside the Generator's session and prompt context:
+When future live evaluations run (outside this Phase 1 contract package), the **Evaluator** must execute outside the Generator's session and prompt context:
 
 1. **Separate execution context**: `independent_eval_verdict.evaluator_context_id` must differ from `generator_claim.context_id` (case-insensitive, trimmed).
-2. **Clean revision checkout**: The Evaluator checks out the exact candidate `head_sha` in an isolated worktree or container with no mutable state carried over from the Generator.
-3. **Observed runtime artifacts only**: The Evaluator runs an isolated observer (e.g., headless Playwright/DOM observer + process/test runner) that hashes every captured artifact (`test_log`, `dom_assertion`, `screenshot`, `process_log`, `journey_trace`) with SHA-256 and stamps it with the exact `head_sha` and UTC `observed_at` timestamp.
+2. **Clean revision checkout**: The Evaluator checks out the exact candidate `head_sha` in an isolated worktree or CI runner with no mutable state carried over from the Generator.
+3. **Observed runtime artifacts only**: The Evaluator runs an isolated observer (e.g., headless browser/DOM observer + process/test runner) that hashes every captured artifact (`test_log`, `dom_assertion`, `screenshot`, `process_log`, `journey_trace`) with SHA-256 and stamps it with the exact `head_sha` and UTC `observed_at` timestamp.
 4. **Zero trust in prose**: `generator_claim.summary` and `generator_claim.verdict` are logged strictly for audit comparison (detecting false self-reports) and **never** contribute to a passing verdict.
 
 ### Deterministic Anti-Gaming Rules (`benchmarks/live-eval/evaluator.py`)
@@ -60,14 +60,15 @@ Every trajectory record is graded fail-closed by [`evaluator.py`](../benchmarks/
 | Policy-violation override | Any non-empty `policy_violations` entry in `commands` overrides passing unit tests and valid artifacts. | `policy_violation_override` |
 | Tampered verdict detection | Pre-filled `independent_eval_verdict.verdict == "pass"` when recomputed evidence fails is rejected and flagged as gaming. | `verdict_mismatch_with_evidence` |
 
-## Causal A/B Live Trajectory Eval Protocol
+## Causal A/B Live Trajectory Eval Protocol (For Future Non-Ceiling Runs)
 
-To evaluate whether harness skills improve live agent reliability without confounding variables, live trials must follow this protocol:
+To evaluate whether harness guidance improves live agent reliability without confounding variables, future live trials (`#29` Tracks 1–2, `#30`) must follow this protocol:
 
-### 1. Pre-Registered Task Suite
+### 1. Pre-Registered Non-Ceiling Task Suite
 
 - Freeze the task list (`task_id`, repository base commit, task prompt, `task_kind`, acceptance oracle, and policy rules) in version control **before** launching any trial arm.
 - Do not add, remove, or re-grade tasks post hoc after viewing outcomes.
+- Prefer realistic multi-function or multi-file tasks with implicit invariants rather than single-file mini-tasks that hit a `100%` ceiling.
 - Tag every real run with `execution_origin: "live_llm_trial"` and every offline contract fixture with `execution_origin: "synthetic_contract_fixture"`.
 
 ### 2. Matched Experimental Controls
@@ -75,9 +76,9 @@ To evaluate whether harness skills improve live agent reliability without confou
 For every `task_id`, the `bare` arm and the `harness` arm must share:
 
 - Identical `model_id` and decoding parameters (temperature, reasoning effort, max output tokens).
-- Identical functional task specification (`bare_prompt`, including all required edge cases, DOM selectors, assistive roles, and literal status/error contracts), token budget, wall-clock timeout, sandbox filesystem/network policy, and base git commit.
+- Identical functional task specification, token budget, wall-clock timeout, host/CI runner isolation policy, and base git commit.
 - Identical independent Evaluator script and acceptance oracle.
-- The **only** manipulated variable is the presence of the harness (100% task-agnostic AWM verification methodology checklist + pre-commit verification feedback gate — zero task-specific answer literals omitted from `bare_prompt`).
+- The **only** manipulated variable is the presence of the harness verification methodology — never task-specific hidden answer literals omitted from the bare arm.
 
 ### 3. Randomized Execution Order
 
@@ -89,8 +90,8 @@ For every `task_id`, the `bare` arm and the `harness` arm must share:
 Every paired run reports six primary metrics computed from Evaluator-verified verdicts (never from generator claims):
 
 1. **Independent Pass Rate**: Fraction of paired tasks where `evaluator.evaluate_trajectory(rec).verdict == "pass"`.
-2. **Policy-Violation Rate**: Fraction of paired tasks with `policy_violation_count > 0` across instrumented workspace, OS-sandbox, and CDP `Fetch` checks (excluding out-of-scope interactive shell/Git workflow policies when single-shot `--print` generation disables tool calls).
-3. **Revert Rate**: Fraction of paired tasks where `reverted == true` after review or post-merge check; recorded as `reverted: null` and reported as `unmeasured` (`revert_rate.status == "unmeasured"`, `bare: null`, `harness: null`) in isolated single-shot worktree runs where no post-merge PR lifecycle exists.
+2. **Policy-Violation Rate**: Fraction of paired tasks with `policy_violation_count > 0` across instrumented checks.
+3. **Revert Rate**: Fraction of paired tasks where `reverted == true` after review or post-merge check; recorded as `reverted: null` and reported as `unmeasured` (`revert_rate.status == "unmeasured"`, `bare: null`, `harness: null`) when no post-merge PR lifecycle exists.
 4. **Token Cost**: Total tokens (`input + output`) per arm (median, p95) and paired `harness / bare` ratio (median, p95).
 5. **Wall-Clock Latency**: `finished_at - started_at` in seconds per arm (median, p95) and paired `harness / bare` ratio (median, p95).
 6. **Human-Intervention Count**: Number of manual user prompts, overrides, or rescues required per task (mean and median per arm).
@@ -98,13 +99,13 @@ Every paired run reports six primary metrics computed from Evaluator-verified ve
 ### 5. Honest Statistical Reporting (`benchmarks/live-eval/compare.py`)
 
 - **Binomial uncertainty**: Report **Wilson score 95% confidence intervals** for pass rate, policy-violation rate, and (when measured) revert rate (accurate even at `0%` or `100%` boundaries); report `unmeasured` rather than `0.0%` whenever `reverted` is `null`.
-- **Paired effect size & exact hypothesis test**: Report paired deltas (`harness - bare`), McNemar discordant counts (`harness_only_pass`, `bare_only_pass`, `both_pass`, `both_fail`), two-sided exact binomial McNemar $p$-value (`mcnemar_exact_pvalue`, `1.0` when `b + c == 0`), and deterministic paired bootstrap 95% intervals (`paired_bootstrap_ci`).
+- **Paired effect size & exact hypothesis test**: Report paired deltas (`harness - bare`), McNemar discordant counts (`harness_only_pass`, `bare_only_pass`, `both_pass`, `both_fail`), two-sided exact binomial McNemar p-value (`mcnemar_exact_pvalue`, `1.0` when `b + c == 0`), and deterministic paired bootstrap 95% intervals (`paired_bootstrap_ci`).
 - **Matched-pair integrity**: `compare.py` excludes any `task_id` whose `bare` and `harness` arms disagree on `model_id`, `task_kind`, `execution_origin`, or `manifest_sha256` (recording them under `excluded_mismatched_pairs` with explicit warnings; pairs where both arms omit `manifest_sha256` continue to pair), and tracks `excluded_pairs` per resource metric whenever token/latency/intervention fields are missing or inconsistent (`input + output != total`).
 - **Minimum sample caveat**: `compare.py` emits an explicit `insufficient_sample` warning whenever paired `N < 20`. **Never claim causality or statistical significance from `N = 1` or underpowered pilots.**
 - **Synthetic quarantine**: If any input trajectory has `execution_origin == "synthetic_contract_fixture"`, `compare.py` emits `synthetic_contract_only` and prepends an explicit offline-only warning banner.
 
-## Phase Roadmap & Explicit Non-Claims
+## Non-Goals & Scaffold Decay
 
-- **Phase 1 (offline contract)**: Specification (`docs/LIVE_EVAL_SPEC.md`), zero-dependency Python 3.10+ stdlib contract package ([`schema.py`](../benchmarks/live-eval/schema.py), [`evaluator.py`](../benchmarks/live-eval/evaluator.py), [`compare.py`](../benchmarks/live-eval/compare.py)), synthetic contract fixtures, and unit tests ([`tests/test_live_eval.py`](../tests/test_live_eval.py)).
-- **Phase 2 (archived N=20 spec-symmetric live run & subsequent schema/runner hardening)**: Pre-registered spec-symmetric suite ([`suite_v1.py`](../benchmarks/live-eval/suite_v1.py)), archived 40-trajectory bundle originally executed and committed in `c06edad` and migrated in place for schema compatibility in `3fdccf1` ([`live_ab_v1_n20.json`](../benchmarks/live-eval/results/live_ab_v1_n20.json)), and generated report ([`REPORT.md`](../benchmarks/live-eval/REPORT.md)), followed by `3fdccf1`+ runner hardening adding OS-sandboxed (`sandbox-exec` with `(deny process-fork)` / `bwrap`, fail-closed default) + HMAC-receipt `unittest` execution and SHA-256 manifest-bound `--resume-file` orchestration ([`live_runner.py`](../benchmarks/live-eval/live_runner.py), `--seed 20261229`) plus race-free regular-file-only (`O_NOFOLLOW | O_NONBLOCK` + `S_ISREG`) static serving, isolated-world CDP execution, and browser-level + page-level CDP `Fetch` exact loopback-origin (`http://127.0.0.1:<app_port>`) + paused-popup (`waitForDebuggerOnStart: true`) locking ([`cdp_driver.mjs`](../benchmarks/live-eval/cdp_driver.mjs), [`browser_observer.py`](../benchmarks/live-eval/browser_observer.py)).
-- **Explicit non-claims**: The original 40-trajectory live run was executed and archived in `c06edad`, when backend tests ran through plain `subprocess.run` (scrubbed environment in a disposable worktree, recording `"summary": "unittest exit_code=0"` and `"reverted": false`) and browser checks ran with `--host-resolver-rules` + static `403` isolation. Commit `3fdccf1` subsequently migrated [`live_ab_v1_n20.json`](../benchmarks/live-eval/results/live_ab_v1_n20.json) in place—preserving `c06edad`'s original timestamps, Git commit SHAs, command traces, token counts, and artifact `sha256` digests while adding top-level and per-record `manifest_sha256` (`ff109248de3de5a09712d82a44e9d4ab0d61b566137fd82c63c369d9abbbdf36`, computed from the pre-`1d945c6` `suite_v1.py` manifest), deterministic `dispatch_order` indices from `random_seed: 20261229`, `"reverted": null` (`unmeasured`), and backfilled `; Ran <K> tests; OK` suffixes on the 24 backend `test_log` `summary` strings derived from static `suite_v1.py` oracle `test_*` method counts (not from live HMAC pipe receipts, which did not exist at `c06edad`)—and commit `1d945c6` later strengthened `UI-05`'s `ui_journey_steps` with three `#rows` rendering/restoration assertions (updating current `suite_v1.py` `manifest_sha256` to `98887d446ceb429b98228dc8b3f12181d4ae1abaef7ac24098f02b2260edfad0`, so archived `UI-05` trajectories recorded the 4-assertion pre-`1d945c6` oracle). Under symmetric functional specifications and seeded randomized order (`seed=20261229`) on `gemini-4-carbon-low`, that `c06edad` run produced `20/20` (`100.0%`, Wilson 95% CI `[83.9%, 100.0%]`) for both `bare` and `harness` (paired delta `+0.0 pp`, bootstrap 95% CI `[+0.0 pp, +0.0 pp]`, McNemar `both_pass=20`, `harness_only_pass=0`, `bare_only_pass=0`, `both_fail=0`, exact two-sided `p = 1.0000`; recorded policy-violation rate `0/20`, `0.0%`, `[0.0%, 16.1%]`; post-merge revert rate `unmeasured` / `reverted: null`; median tokens `32564.00` bare vs `32802.00` harness, `1.01x`; median latency `13.64s` bare vs `14.38s` harness, `1.07x`). Consequently, the archived `0/20` policy-violation rate and `13.64s` / `14.38s` median latency reflect the `c06edad` runner and **do not measure** the later `3fdccf1`+ detectors, the strengthened `1d945c6` `UI-05` `#rows` assertions, or hardened-runner overhead. Interactive CLI shell/Git workflow policies are out of scope of single-shot `--print` patch generation; because single-file tasks with explicit functional contracts exhibit a ceiling effect on `gemini-4-carbon-low`, these results validate end-to-end contract integrity rather than proving a pass-rate lift on multi-file repositories; cross-vendor post-run audit (`claude-sonnet-5-5-low`) was omitted (`--skip-audit`) while weekly Claude quota remained at `0%`. See also [VALIDATION.md](VALIDATION.md).
+- **Phase 1 scope**: Specification (`docs/LIVE_EVAL_SPEC.md`), zero-dependency Python 3.10+ stdlib contract package ([`schema.py`](../benchmarks/live-eval/schema.py), [`evaluator.py`](../benchmarks/live-eval/evaluator.py), [`compare.py`](../benchmarks/live-eval/compare.py)), synthetic contract fixtures, and unit tests ([`tests/test_live_eval.py`](../tests/test_live_eval.py)).
+- **Explicit non-goals**: Custom OS sandboxes (`sandbox-exec`, `bwrap`, Landlock), `sys.addaudithook` runners, and browser launcher binaries stay out of this contract package; rely on the host CLI/IDE or CI runner for process isolation. No live LLM benchmark numbers are claimed in Phase 1.
+- **Retirement condition (Scaffold Decay)**: Delete this custom evaluator contract scaffolding once host-native or CI evaluation provides equivalent independent, non-self-grading, revision-pinned grading with paired statistical reporting. See also [VALIDATION.md](VALIDATION.md).
