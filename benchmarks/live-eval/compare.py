@@ -205,9 +205,9 @@ def summarize_ab(
             continue
         bare_rec = arms_map["bare"][0]
         harness_rec = arms_map["harness"][0]
-        # 因果 A/B 要求配對組在 model_id、task_kind 與 execution_origin 三項對照條件完全一致，否則排除該對。
+        # 因果 A/B 要求配對組在 model_id、task_kind、execution_origin 與 manifest_sha256 四項對照條件完全一致，否則排除該對。
         mismatched_fields: list[str] = []
-        for field in ("model_id", "task_kind", "execution_origin"):
+        for field in ("model_id", "task_kind", "execution_origin", "manifest_sha256"):
             if bare_rec.get(field) != harness_rec.get(field):
                 mismatched_fields.append(field)
         if mismatched_fields:

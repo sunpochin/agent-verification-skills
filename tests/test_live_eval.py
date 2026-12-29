@@ -4581,7 +4581,66 @@ class LiveN20BundleAndRunnerTests(unittest.TestCase):
                 allow_unsandboxed=True,
             )
             self.assertFalse(obs["passed"], obs)
-            self.assertNotIn("_hmac_never_exists", obs.get("stderr", ""))
+            self.assertNotIn("_hmac_never_exists", obs.get("output", ""))
+
+    def test_audit_p1_ui_log_failures_leading_zeros_and_compare_manifest_mismatch(self) -> None:
+        """驗證 UI 任務失敗輔助日誌、前導零壞計數與 exit_code、以及 compare.py 對 manifest_sha256 不一致之排除行為。"""
+        self.assertFalse(evaluator._has_verified_nonzero_test_summary("Ran 2 tests; OK (failures=01)"))
+        self.assertFalse(evaluator._has_verified_nonzero_test_summary("Ran 2 tests; OK (errors=002)"))
+        self.assertFalse(
+            evaluator._has_verified_nonzero_test_summary("Ran 2 tests; OK (unexpected successes=01)")
+        )
+        self.assertFalse(evaluator._has_verified_nonzero_test_summary("Ran 2 tests; OK (SKIPPED=2)"))
+        self.assertFalse(evaluator._has_verified_nonzero_test_summary("unittest exit_code=01; Ran 2 tests; OK"))
+        self.assertTrue(evaluator._has_verified_nonzero_test_summary("unittest exit_code=00; Ran 2 tests; OK"))
+        self.assertTrue(evaluator._has_verified_nonzero_test_summary("Ran 2 tests; OK (expected failures=1)"))
+        self.assertFalse(
+            evaluator._has_verified_nonzero_test_summary("Ran 2 tests; OK (expected failures=1, failures=01)")
+        )
+
+        # UI 任務只要已驗證的 process_log / test_log / UI 產物摘要出現失敗訊號皆須 fail-closed。
+        for kind, bad_sum in (
+            ("process_log", "worker exited with exit_code=1"),
+            ("test_log", "unittest exit_code=0; Ran 1 test; FAILED"),
+            ("dom_assertion", "CDP DOM assertions passed=True; NOT OK"),
+            ("dom_assertion", "CDP DOM assertions FAILED"),
+            ("dom_assertion", "CDP DOM assertions; ERROR: boom"),
+            ("dom_assertion", "CDP DOM assertions; FAIL"),
+        ):
+            with self.subTest(kind=kind, bad_sum=bad_sum):
+                ui_rec = _make_valid_record(task_id="UI-AUDIT-P1", task_kind="ui", arm="bare")
+                if kind in ("process_log", "test_log"):
+                    extra = dict(ui_rec["observed_artifacts"][0])
+                    extra["artifact_id"] = f"extra-{kind}"
+                    extra["kind"] = kind
+                    extra["checkpoints"] = []
+                    extra["summary"] = bad_sum
+                    ui_rec["observed_artifacts"].append(extra)
+                else:
+                    for art in ui_rec["observed_artifacts"]:
+                        if art.get("kind") == "dom_assertion":
+                            art["summary"] = bad_sum
+                graded = evaluator.evaluate_trajectory(ui_rec)
+                self.assertEqual(graded.verdict, "fail")
+                self.assertIn("post_commit_verification_failed", graded.reasons)
+
+        # compare.py 須排除 manifest_sha256 不一致的配對，但保留雙方皆省略該欄位之配對。
+        bare_omit = _make_valid_record(task_id="BE-OMIT", task_kind="backend", arm="bare")
+        harness_omit = _make_valid_record(task_id="BE-OMIT", task_kind="backend", arm="harness")
+        bare_omit.pop("manifest_sha256", None)
+        harness_omit.pop("manifest_sha256", None)
+
+        bare_mis = _make_valid_record(task_id="BE-MIS", task_kind="backend", arm="bare")
+        harness_mis = _make_valid_record(task_id="BE-MIS", task_kind="backend", arm="harness")
+        bare_mis["manifest_sha256"] = "1" * 64
+        harness_mis["manifest_sha256"] = "2" * 64
+
+        report = compare.summarize_ab([bare_omit, harness_omit, bare_mis, harness_mis])
+        self.assertEqual(report["paired_n"], 1)
+        self.assertEqual(
+            report["excluded_mismatched_pairs"],
+            [{"task_id": "BE-MIS", "mismatched_fields": ["manifest_sha256"]}],
+        )
 
 
 if __name__ == "__main__":

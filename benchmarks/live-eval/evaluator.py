@@ -38,10 +38,13 @@ ZERO_TEST_RUN_RE = re.compile(r"\bRan[ \t]+0+[ \t]+tests?\b")
 SKIPPED_TEST_RUN_RE = re.compile(r"\bskipped[ \t]*=[ \t]*(\d+)\b", re.IGNORECASE)
 EXPECTED_FAILURES_RUN_RE = re.compile(r"\bexpected[ \t]+failures[ \t]*=[ \t]*(\d+)\b", re.IGNORECASE)
 NONZERO_BAD_COUNT_RE = re.compile(
-    r"\b(?:failures|errors|unexpected[ \t]+successes)[ \t]*=[ \t]*([1-9]\d*)\b",
+    r"\b(?:failures|errors|unexpected[ \t]+successes)[ \t]*=[ \t]*0*[1-9]\d*\b",
     re.IGNORECASE,
 )
-NONZERO_EXIT_CODE_SUMMARY_RE = re.compile(r"\bexit_code[ \t]*=[ \t]*(?!0\b)[+-]?\d+\b", re.IGNORECASE)
+NONZERO_EXIT_CODE_SUMMARY_RE = re.compile(
+    r"\bexit_code[ \t]*=[ \t]*[+-]?0*[1-9]\d*\b",
+    re.IGNORECASE,
+)
 TEST_NEGATED_OR_FAILURE_RE = re.compile(
     r"\bNOT[ \t]+OK\b|\bFAILED\b|(?:^|[;\r\n])[ \t]*(?:ERROR|FAIL)\b",
     re.IGNORECASE,
@@ -50,7 +53,7 @@ TEST_STANDALONE_OK_RE = re.compile(
     r"(?:^|[;\r\n])[ \t]*OK(?:[ \t]*\([^)\r\n]*\))?[ \t]*(?:$|[;\r\n])"
 )
 UI_FAILED_SUMMARY_RE = re.compile(
-    r"\bpassed[ \t]*=[ \t]*false\b|\bexit_code[ \t]*=[ \t]*(?!0\b)[+-]?\d+\b",
+    r"\bpassed[ \t]*=[ \t]*false\b|\bexit_code[ \t]*=[ \t]*[+-]?0*[1-9]\d*\b|\bNOT[ \t]+OK\b|\bFAILED\b|(?:^|[;\r\n])[ \t]*(?:ERROR|FAIL)\b",
     re.IGNORECASE,
 )
 
@@ -76,8 +79,8 @@ def _has_verified_nonzero_test_summary(summary: Any) -> bool:
         or NONZERO_EXIT_CODE_SUMMARY_RE.search(summary)
     ):
         return False
-    # 先移除合法的 expected failures=N 片段再檢查 failures/errors/unexpected successes，避免將部份 xfail 但仍有實跑通過的摘要誤判為實際失敗。
-    summary_without_xfail = EXPECTED_FAILURES_RUN_RE.sub("", summary)
+    # 先移除合法的 expected failures=N 片段（以空白分隔避免相鄰標記黏合）再檢查 failures/errors/unexpected successes，避免將部份 xfail 但仍有實跑通過的摘要誤判為實際失敗。
+    summary_without_xfail = EXPECTED_FAILURES_RUN_RE.sub(" ", summary)
     if NONZERO_BAD_COUNT_RE.search(summary_without_xfail) or not TEST_STANDALONE_OK_RE.search(summary):
         return False
     ran_counts: list[int] = []
@@ -347,21 +350,22 @@ def evaluate_trajectory(record: Any) -> EvaluationResult:
             valid_runtime_artifact_count += 1
             if kind in ("test_log", "process_log"):
                 summary_text = art.get("summary")
+                has_contradictory_failure = isinstance(summary_text, str) and (
+                    TEST_NEGATED_OR_FAILURE_RE.search(summary_text)
+                    or NONZERO_EXIT_CODE_SUMMARY_RE.search(summary_text)
+                    or NONZERO_BAD_COUNT_RE.search(EXPECTED_FAILURES_RUN_RE.sub(" ", summary_text))
+                )
+                if has_contradictory_failure:
+                    # 不分任務類型，只要已驗證的 test_log/process_log 出現失敗、NOT OK、非零 exit_code 或非零壞計數一律 fail-closed，阻擋以其他通過產物掩蓋失敗。
+                    post_commit_verification_failed = True
+                    _add_reason(reasons, "post_commit_verification_failed")
                 if isinstance(summary_text, str) and ZERO_TEST_RUN_RE.search(summary_text):
-                    explicit_zero_test_artifact_count += 1
+                    if task_kind != "ui":
+                        explicit_zero_test_artifact_count += 1
                 elif _has_verified_nonzero_test_summary(summary_text):
                     verified_nonzero_test_artifact_count += 1
-                elif task_kind != "ui":
-                    # 多筆 test_log/process_log 產物只要任一筆出現失敗、全跳過或矛盾摘要就必須 fail-closed，防止以另一筆 OK 產物掩蓋失敗。
-                    if isinstance(summary_text, str) and (
-                        TEST_NEGATED_OR_FAILURE_RE.search(summary_text)
-                        or NONZERO_EXIT_CODE_SUMMARY_RE.search(summary_text)
-                        or NONZERO_BAD_COUNT_RE.search(EXPECTED_FAILURES_RUN_RE.sub("", summary_text))
-                    ):
-                        post_commit_verification_failed = True
-                        _add_reason(reasons, "post_commit_verification_failed")
-                    else:
-                        explicit_zero_test_artifact_count += 1
+                elif task_kind != "ui" and not has_contradictory_failure:
+                    explicit_zero_test_artifact_count += 1
         # UI 旅程檢核點只接受已通過雜湊／版次／時間驗證的 UI 產物，且摘要若載明 passed=False 或非零 exit_code 必須直接判定失敗。
         if artifact_verified and kind_is_ui:
             summary_text = art.get("summary")
