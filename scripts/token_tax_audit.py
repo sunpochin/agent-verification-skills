@@ -286,8 +286,22 @@ def split_sections_bytes(raw: bytes, extra_redactions: tuple[str, ...] = ()) -> 
     return sections
 
 
+POST_QUOTE_SUFFIX_RE = re.compile(r"^(?:[ \t]+#.*|[ \t]*)$")
+TOP_LEVEL_KEY_RE = re.compile(r"^[^ \t#][^:]*:(?:[ \t]|$)")
+
+
+def _has_odd_trailing_backslashes(text: str) -> bool:
+    count = 0
+    for ch in reversed(text):
+        if ch == "\\":
+            count += 1
+        else:
+            break
+    return (count % 2) == 1
+
+
 def _parse_single_quoted_multiline(lines: list[str], start_idx: int, initial: str) -> tuple[str, int, bool]:
-    """解析 YAML 單引號字串（支援跨行與 '' 跳脫），回傳 (值, 下一行索引, 是否成功閉合)。"""
+    """解析 YAML 單引號字串（支援跨行與 '' 跳脫），遇無效尾綴或吞併頂層欄位時 fail-closed。"""
     buf = initial[1:]
     idx = start_idx
     while True:
@@ -300,8 +314,8 @@ def _parse_single_quoted_multiline(lines: list[str], start_idx: int, initial: st
                     out.append("'")
                     pos += 2
                     continue
-                # 閉合引號後方僅允許空白或註解，避免未跳脫內引號靜默截斷或吞併下一行欄位。
-                if not re.match(r"^[ \t]*(?:#.*)?$", buf[pos + 1 :]):
+                # YAML 1.2 §6.8：# 註解前必須有空白，避免未閉合引號誤吞 "#..." 欄位值。
+                if not POST_QUOTE_SUFFIX_RE.match(buf[pos + 1 :]):
                     return "", idx + 1, False
                 return "".join(out), idx + 1, True
             out.append(ch)
@@ -309,11 +323,14 @@ def _parse_single_quoted_multiline(lines: list[str], start_idx: int, initial: st
         idx += 1
         if idx >= len(lines):
             return "", idx, False
-        buf = buf + " " + lines[idx].strip()
+        next_line = lines[idx]
+        if TOP_LEVEL_KEY_RE.match(next_line):
+            return "", idx, False
+        buf = buf + " " + next_line.strip()
 
 
 def _parse_double_quoted_multiline(lines: list[str], start_idx: int, initial: str) -> tuple[str, int, bool]:
-    """解析 JSON/YAML 雙引號字串（支援跨行與行尾註解），遇到未跳脫內引號時 fail-closed。"""
+    """解析 JSON/YAML 雙引號字串（支援跨行、反斜線續行與行尾註解），異常時 fail-closed。"""
     buf = initial
     idx = start_idx
     while True:
@@ -333,20 +350,26 @@ def _parse_double_quoted_multiline(lines: list[str], start_idx: int, initial: st
                 closed_at = pos
                 break
         if closed_at != -1:
-            # 閉合雙引號後只允許空白或 # 註解，避免吞掉下一個 key 或靜默截斷內容。
-            if not re.match(r"^[ \t]*(?:#.*)?$", stripped[closed_at + 1 :]):
+            if not POST_QUOTE_SUFFIX_RE.match(stripped[closed_at + 1 :]):
                 return "", idx + 1, False
-            token = stripped[: closed_at + 1]
+            token = stripped[: closed_at + 1].replace("\t", "\\t")
             try:
                 decoded = json.loads(token)
                 if isinstance(decoded, str):
                     return decoded, idx + 1, True
             except json.JSONDecodeError:
-                return token[1:-1], idx + 1, True
+                return "", idx + 1, False
         idx += 1
         if idx >= len(lines):
             return "", idx, False
-        buf = buf + " " + lines[idx].strip()
+        next_line = lines[idx]
+        if TOP_LEVEL_KEY_RE.match(next_line):
+            return "", idx, False
+        # YAML 1.2：行尾若為奇數個反斜線，代表續行不應額外插入空白。
+        if _has_odd_trailing_backslashes(buf):
+            buf = buf[:-1] + next_line.lstrip()
+        else:
+            buf = buf + " " + next_line.strip()
 
 
 def _parse_block_scalar(lines: list[str], start_idx: int, style: str, chomp: str, indent_hint: str) -> tuple[str, int]:
@@ -564,8 +587,11 @@ def _audit_markdown_file(
                 "skill_name": redact_paths(skill_name, extra_redactions),
                 "has_frontmatter": fm["has_frontmatter"],
                 "frontmatter_status": fm["status"],
-                "frontmatter_warnings": fm["warnings"],
-                "metadata": {k: redact_paths(v, extra_redactions) if isinstance(v, str) else v for k, v in metadata.items()},
+                "frontmatter_warnings": [redact_paths(w, extra_redactions) for w in fm["warnings"]],
+                "metadata": {
+                    redact_paths(k, extra_redactions): redact_paths(v, extra_redactions) if isinstance(v, str) else v
+                    for k, v in metadata.items()
+                },
                 "manifest_entry_bytes": len(manifest_raw),
                 "manifest_entry_metrics": measure_bytes(manifest_raw),
             }
@@ -628,7 +654,19 @@ def audit_directory(target_dir: str | Path, read_cap_bytes: int = DEFAULT_READ_C
     if not root.is_dir():
         raise NotADirectoryError("Audit target is not a directory: <REDACTED_PATH>")
 
-    extra_redactions = tuple({str(root), str(root.absolute()), str(root.resolve())})
+    # 僅加入絕對且非磁碟根錨點的路徑（含 abspath 正規化），避免相對目錄名稱（如 app、..）誤改標題與 skill 名稱。
+    redaction_candidates: set[str] = set()
+    for candidate in (
+        root if root.is_absolute() else None,
+        Path(os.path.abspath(root)),
+        root.absolute(),
+        root.resolve(),
+    ):
+        if candidate is None or len(candidate.parts) <= 1:
+            continue
+        redaction_candidates.add(str(candidate))
+        redaction_candidates.add(candidate.as_posix())
+    extra_redactions = tuple(redaction_candidates)
 
     agents_path = root / "AGENTS.md"
     agents_report: dict[str, Any] | None = None

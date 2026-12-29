@@ -383,5 +383,61 @@ class TokenTaxAuditTests(unittest.TestCase):
             self.assertFalse(ok_rep)
             self.assertIn("report-drift-detected", errs_rep)
 
+
+    def test_relative_target_dir_does_not_corrupt_headings_or_names(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = Path(tmp) / "app"
+            skill_dir = app_dir / "skills" / "app-helper"
+            skill_dir.mkdir(parents=True)
+            (app_dir / "AGENTS.md").write_text("# Web application wrapper rules\n", encoding="utf-8")
+            (skill_dir / "SKILL.md").write_text(
+                '---\nname: "app-helper"\ndescription: "Check app wrapper"\n---\n# Body\n',
+                encoding="utf-8",
+            )
+            proc = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "scripts" / "token_tax_audit.py"), "--audit", "app", "--json"],
+                cwd=tmp,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            report = json.loads(proc.stdout)
+            self.assertEqual(report["agents_md"]["sections"][0]["heading"], "Web application wrapper rules")
+            self.assertEqual(report["skills"][0]["skill_name"], "app-helper")
+            self.assertNotIn(tmp, proc.stdout)
+
+    def test_frontmatter_backslash_continuation_and_hash_key_fail_closed(self) -> None:
+        cont = (
+            "---\n"
+            'name: "cont-skill"\n'
+            'description: "Say \\"hello\\" \\\n'
+            '  world\t!"\n'
+            "---\n"
+        )
+        parsed = tta.parse_frontmatter(cont)
+        self.assertTrue(parsed["has_frontmatter"])
+        self.assertEqual(parsed["metadata"]["description"], 'Say "hello" world\t!')
+
+        swallow_hash = '---\nname: "broken\ntag: "#security"\n---\n'
+        self.assertFalse(tta.parse_frontmatter(swallow_hash)["has_frontmatter"])
+
+        swallow_single = "---\nname: 'broken\ntag: '#security'\n---\n"
+        self.assertFalse(tta.parse_frontmatter(swallow_single)["has_frontmatter"])
+
+    def test_frontmatter_keys_and_warnings_are_redacted(self) -> None:
+        fake_key = "/" + "Users" + "/alice_fm_secret/config"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            skill_dir = root / "skills" / "fm-redact"
+            skill_dir.mkdir(parents=True)
+            (skill_dir / "SKILL.md").write_text(
+                f'---\nname: "fm-redact"\n{fake_key}: "ok"\n{fake_key}: "dup"\n---\n# Body\n',
+                encoding="utf-8",
+            )
+            report = tta.audit_directory(root)
+            serialized = json.dumps(report, ensure_ascii=False)
+            self.assertNotIn("alice_fm_secret", serialized)
+
 if __name__ == "__main__":
     unittest.main()
