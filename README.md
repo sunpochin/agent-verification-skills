@@ -79,6 +79,21 @@ Separately from the 36-case synthetic harness above, an offline stdlib-only stat
 
 These numbers measure deterministic local Python replicas only — not live LLM inference, token cost, real GitHub merges, or IDE hook execution. See [Lifecycle & Mutation Arena Guide](benchmarks/lifecycle-mutation-arena/README.md) and [Latest Arena Report](benchmarks/lifecycle-mutation-arena/REPORT.md).
 
+## Read-Only Token-Tax Analyzer & Layering Benchmark
+
+`scripts/token_tax_audit.py` is a pure-stdlib, read-only analyzer that measures `AGENTS.md` and `SKILL.md` frontmatter footprints (with path redaction, symlink skipping, YAML multiline scalar parsing, UTF-8 CJK divergence, and host read-cap truncation checks). A companion 100% synthetic benchmark in `benchmarks/token-tax/` compares monolithic eager loading against compact-index, surface-only, and obligation-aware layered routing across `1`, `10`, and `30` turns:
+
+| Metric | Monolithic | Obligation-Aware Layered |
+| --- | ---: | ---: |
+| 1-turn total (`1` load) | 26,283 B (`6,080` est. tok) | 5,308 B (`-79.8%`) |
+| 10-turn conservative (`3` loads) | 262,830 B (`60,798` est. tok) | 79,119 B (`-69.9%`) |
+| 30-turn conservative (`6` loads) | 788,490 B (`182,393` est. tok) | 411,618 B (`-47.8%`; once-injected `-92.0%`) |
+| Core & adversarial redlines | — | **12/12** (`0` silent drops) |
+| Cross-cutting semantic obligations | — | **4/4** (vs. `0/4` surface-only) |
+| Single-site fault injections caught | — | **6/6** (`100.0%`) |
+
+These figures separate **measured** byte/char/gate results from **modeled** token (`chars/4`, `bytes/4`, CJK-weighted) and window-headroom estimates; they do not measure real BPE tokenization or live LLM recall. See [Token-Tax Guide](benchmarks/token-tax/README.md) and [Report](benchmarks/token-tax/REPORT.md).
+
 ## Contributing
 
 Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request, and check open [`good first issue`](https://github.com/sunpochin/agent-verification-skills/labels/good%20first%20issue) tasks for well-scoped starter improvements.
