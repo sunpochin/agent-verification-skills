@@ -17,6 +17,7 @@ try:
     from .policy import (
         DEFAULT_SECRET_DIRECTORY_PATTERNS,
         DEFAULT_SECRET_FILENAME_PATTERNS,
+        SANDBOX_HOME_DIR,
         PolicyValidationError,
         SandboxPolicy,
         _is_benign_dotenv_or_ca_path,
@@ -31,6 +32,7 @@ except ImportError:  # 支援直接執行 tools/sandbox/profile_generator.py。
     from policy import (
         DEFAULT_SECRET_DIRECTORY_PATTERNS,
         DEFAULT_SECRET_FILENAME_PATTERNS,
+        SANDBOX_HOME_DIR,
         PolicyValidationError,
         SandboxPolicy,
         _is_benign_dotenv_or_ca_path,
@@ -583,19 +585,18 @@ def generate_bwrap_argv(
         argv.extend([flag, sys_path, sys_path])
 
     argv.extend(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"])
-    if policy.temp_dir != "/tmp":
-        argv.extend(["--tmpfs", policy.temp_dir])
 
-    # 在 tmpfs 建立空沙盒家目錄，避免工具寫入快取時需要觸碰真實宿主 $HOME。
-    sandbox_home = "/tmp/sandbox-home"
+    # 在 /tmp tmpfs 之後立刻建立空沙盒家目錄；policy.py 已保證後續掛載點不與其重疊。
+    sandbox_home = SANDBOX_HOME_DIR
     argv.extend(["--dir", sandbox_home])
 
     # 區分獨立唯讀路徑與「嵌套在可寫根目錄內」的唯讀路徑（如 /ws/.git），
-    # 後者必須在 --bind workspace 之後才 --ro-bind，否則會被上層可寫掛載覆蓋成可寫。
+    # 後者必須在可寫掛載與 temp_dir tmpfs 之後才 --ro-bind，否則會被上層覆蓋。
     writable_roots = (policy.workspace, policy.temp_dir) + policy.writable_paths
-    outer_ro_paths = [
-        p for p in policy.read_only_paths if not any(_path_is_inside(p, wroot) for wroot in writable_roots)
-    ]
+    outer_ro_paths = sorted(
+        (p for p in policy.read_only_paths if not any(_path_is_inside(p, wroot) for wroot in writable_roots)),
+        key=lambda item: (item.count("/"), item),
+    )
     nested_ro_paths = sorted(
         (p for p in policy.read_only_paths if any(_path_is_inside(p, wroot) for wroot in writable_roots)),
         key=lambda item: (item.count("/"), item),
@@ -604,9 +605,29 @@ def generate_bwrap_argv(
     for ro_path in outer_ro_paths:
         argv.extend(["--ro-bind", ro_path, ro_path])
 
-    argv.extend(["--bind", policy.workspace, policy.workspace])
+    # 依 Linux 掛載樹包含關係決定 temp_dir tmpfs 時機：
+    # - 若 temp_dir 不在 workspace / writable_paths / read_only_paths 內（例如 temp_dir=/tmp/scratch、ws=/tmp/scratch/app），先掛 tmpfs；
+    # - 若 temp_dir 嚴格位於上述掛載根內（例如 ws=/opt/ws、temp_dir=/opt/ws/.tmp），必須排在外層 --bind / --ro-bind 之後，
+    #   並與 bind 掛載依路徑深度排序，確保暫存 tmpfs 不被父層 --bind 蓋掉且更深層的 writable_paths 仍能疊在上方。
+    mount_roots_excluding_temp = (policy.workspace,) + policy.writable_paths + policy.read_only_paths
+    temp_is_nested = policy.temp_dir != "/tmp" and any(
+        _path_is_inside(policy.temp_dir, root) and policy.temp_dir.casefold() != root.casefold()
+        for root in mount_roots_excluding_temp
+    )
+    if policy.temp_dir != "/tmp" and not temp_is_nested:
+        argv.extend(["--tmpfs", policy.temp_dir])
+
+    overlay_mounts: list[tuple[str, list[str]]] = [
+        (policy.workspace, ["--bind", policy.workspace, policy.workspace]),
+    ]
     for rw_path in policy.writable_paths:
-        argv.extend(["--bind", rw_path, rw_path])
+        overlay_mounts.append((rw_path, ["--bind", rw_path, rw_path]))
+    if temp_is_nested:
+        overlay_mounts.append((policy.temp_dir, ["--tmpfs", policy.temp_dir]))
+
+    # 依路徑深度與字典序穩定排序，確保父層掛載先於子層疊加（policy.py 已拒絕完全相同的路徑）。
+    for _, mount_args in sorted(overlay_mounts, key=lambda item: (item[0].count("/"), item[0])):
+        argv.extend(mount_args)
 
     for ro_path in nested_ro_paths:
         argv.extend(["--ro-bind", ro_path, ro_path])

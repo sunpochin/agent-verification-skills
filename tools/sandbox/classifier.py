@@ -55,11 +55,12 @@ BENIGN_CA_OR_DOTENV_RE = re.compile(
 )
 
 # 常見環境變數敏感命名，用於識別 printenv / echo $SECRET / 內嵌腳本讀取憑證。
+# 允許 SECRET/TOKEN 等詞根後再接 _KEY/_VALUE 等後綴，避免漏掉 $SECRET_KEY 與 ${AWS_SECRET_KEY}。
 SECRET_ENV_NAME_RE = re.compile(
     r"\b(?:AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|GITHUB_TOKEN|GH_TOKEN|"
     r"OPENAI_API_KEY|ANTHROPIC_API_KEY|SUPABASE_SERVICE_ROLE_KEY|DATABASE_URL|"
     r"POSTGRES_PASSWORD|PGPASSWORD|VERCEL_TOKEN|NPM_TOKEN|STRIPE_SECRET_KEY|"
-    r"[A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|API_KEY|CREDENTIALS))\b"
+    r"[A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|API_KEY|CREDENTIALS)(?:_[A-Z0-9_]+)?)\b"
 )
 
 # 危險 SQL 破壞語句（僅阻擋明確破壞 DDL/DML，放行 SELECT / EXPLAIN / SHOW）。
@@ -283,44 +284,315 @@ def _strip_shell_line_continuations(command: str) -> str:
     return "".join(out)
 
 
+_VAR_ASSIGN_PREFIX_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def _has_even_trailing_backslashes(text: str, pos: int) -> bool:
+    """檢查 index=pos 之前連續反斜線是否為偶數，確保不會誤剝除 \\;、\\) 或 \\}。"""
+    count = 0
+    k = pos - 1
+    while k >= 0 and text[k] == "\\":
+        count += 1
+        k -= 1
+    return count % 2 == 0
+
+
+class _ScopeTracker:
+    """線性追蹤未引號子殼層括號與 case ... in ... esac 狀態，避免模式結尾 ')' 提前閉合 $(...)。"""
+
+    def __init__(self, initial_scopes: Sequence[str] = ()) -> None:
+        self.scopes: list[str] = list(initial_scopes)
+        self.cmd_pos: bool = True
+        self.word_buf: list[str] = []
+        self.word_active: bool = False
+        self.word_has_meta: bool = False
+
+    def feed_word_char(self, ch: str, *, is_meta: bool = False) -> None:
+        self.word_active = True
+        if is_meta:
+            self.word_has_meta = True
+        elif not self.word_has_meta:
+            self.word_buf.append(ch)
+
+    def finish_word(self) -> None:
+        if not self.word_active:
+            return
+        tok = "".join(self.word_buf)
+        has_meta = self.word_has_meta
+        self.word_buf.clear()
+        self.word_active = False
+        self.word_has_meta = False
+
+        top = self.scopes[-1] if self.scopes else None
+        if top == "case_subject_wait":
+            self.scopes[-1] = "case_subject_ready"
+            self.cmd_pos = False
+            return
+        if top == "case_subject_ready":
+            if not has_meta and tok == "in":
+                self.scopes[-1] = "case_pattern"
+                self.cmd_pos = True
+            return
+        if top == "case_pattern":
+            if not has_meta and tok == "esac":
+                self.scopes.pop()
+                self.cmd_pos = False
+            return
+        if top == "case_body" and self.cmd_pos and not has_meta and tok == "esac":
+            self.scopes.pop()
+            self.cmd_pos = False
+            return
+        if self.cmd_pos and not has_meta:
+            if tok == "case":
+                self.scopes.append("case_subject_wait")
+                self.cmd_pos = False
+                return
+            if tok in SHELL_COMPOUND_PREFIXES or _VAR_ASSIGN_PREFIX_RE.match(tok):
+                return
+        self.cmd_pos = False
+
+    def in_paren(self) -> bool:
+        return "paren" in self.scopes
+
+    def top(self) -> str | None:
+        return self.scopes[-1] if self.scopes else None
+
+
+def _unquoted_delim_info(text: str, open_ch: str, close_ch: str) -> tuple[bool, int, int]:
+    """檢查未引號括號是否整段包覆 text（考慮引號、跳脫與 case 模式 ')'），並回傳開閉計數。"""
+    n = len(text)
+    if n == 0:
+        return False, 0, 0
+    in_single = False
+    in_double = False
+    escape = False
+    open_count = 0
+    close_count = 0
+    depth = 0
+    wraps = text[0] == open_ch and text[-1] == close_ch and _has_even_trailing_backslashes(text, n - 1)
+    tracker = _ScopeTracker() if open_ch == "(" else None
+    i = 0
+    while i < n:
+        ch = text[i]
+        if escape:
+            if tracker is not None:
+                tracker.feed_word_char(ch, is_meta=True)
+            escape = False
+            i += 1
+            continue
+        if ch == "\\" and not in_single:
+            if tracker is not None:
+                tracker.feed_word_char(ch, is_meta=True)
+            escape = True
+            i += 1
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            if tracker is not None:
+                tracker.feed_word_char(ch, is_meta=True)
+            i += 1
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            if tracker is not None:
+                tracker.feed_word_char(ch, is_meta=True)
+            i += 1
+            continue
+        if not in_single and not in_double:
+            if tracker is not None:
+                if ch.isspace():
+                    tracker.finish_word()
+                    i += 1
+                    continue
+                if tracker.top() == "case_body" and text[i : i + 3] == ";;&":
+                    tracker.finish_word()
+                    tracker.scopes[-1] = "case_pattern"
+                    tracker.cmd_pos = True
+                    i += 3
+                    continue
+                if tracker.top() == "case_body" and text[i : i + 2] in {";;", ";&"}:
+                    tracker.finish_word()
+                    tracker.scopes[-1] = "case_pattern"
+                    tracker.cmd_pos = True
+                    i += 2
+                    continue
+                if ch == open_ch:
+                    tracker.finish_word()
+                    is_sub = i > 0 and text[i - 1] in "$<>"
+                    # case 模式可選的前導 '('（如 (x)）不計入子殼層深度，避免誤判配對。
+                    if tracker.top() == "case_pattern" and not is_sub:
+                        i += 1
+                        continue
+                    tracker.scopes.append("paren")
+                    tracker.cmd_pos = True
+                    open_count += 1
+                    depth += 1
+                    i += 1
+                    continue
+                if ch == close_ch:
+                    tracker.finish_word()
+                    if tracker.top() == "case_pattern":
+                        tracker.scopes[-1] = "case_body"
+                        tracker.cmd_pos = True
+                        i += 1
+                        continue
+                    close_count += 1
+                    if tracker.top() == "paren":
+                        tracker.scopes.pop()
+                    depth -= 1
+                    if wraps and depth == 0 and i != n - 1:
+                        wraps = False
+                    elif wraps and depth < 0:
+                        wraps = False
+                    i += 1
+                    continue
+                if ch in {"|", ";", "&"}:
+                    tracker.finish_word()
+                    tracker.cmd_pos = True
+                    i += 1
+                    continue
+                tracker.feed_word_char(ch)
+                i += 1
+                continue
+            if ch == open_ch:
+                open_count += 1
+                depth += 1
+            elif ch == close_ch:
+                close_count += 1
+                depth -= 1
+                if wraps and depth == 0 and i != n - 1:
+                    wraps = False
+                elif wraps and depth < 0:
+                    wraps = False
+        elif tracker is not None:
+            tracker.feed_word_char(ch, is_meta=True)
+        i += 1
+    if wraps and depth != 0:
+        wraps = False
+    return wraps, open_count, close_count
+
+
+def _scan_balanced_paren_end(segment: str, start_idx: int) -> tuple[int, bool]:
+    """從 '(' 之後的 start_idx 開始掃描至對應 ')'，同時處理引號、跳脫、巢狀 '(' 與 case 模式 ')'。"""
+    n = len(segment)
+    j = start_idx
+    inner_sq = False
+    inner_dq = False
+    inner_esc = False
+    tracker = _ScopeTracker(initial_scopes=("paren",))
+    while j < n and tracker.in_paren():
+        c2 = segment[j]
+        if inner_esc:
+            tracker.feed_word_char(c2, is_meta=True)
+            inner_esc = False
+        elif c2 == "\\" and not inner_sq:
+            tracker.feed_word_char(c2, is_meta=True)
+            inner_esc = True
+        elif c2 == "'" and not inner_dq:
+            inner_sq = not inner_sq
+            tracker.feed_word_char(c2, is_meta=True)
+        elif c2 == '"' and not inner_sq:
+            inner_dq = not inner_dq
+            tracker.feed_word_char(c2, is_meta=True)
+        elif not inner_sq and not inner_dq:
+            if c2.isspace():
+                tracker.finish_word()
+            elif tracker.top() == "case_body" and segment[j : j + 3] == ";;&":
+                tracker.finish_word()
+                tracker.scopes[-1] = "case_pattern"
+                tracker.cmd_pos = True
+                j += 3
+                continue
+            elif tracker.top() == "case_body" and segment[j : j + 2] in {";;", ";&"}:
+                tracker.finish_word()
+                tracker.scopes[-1] = "case_pattern"
+                tracker.cmd_pos = True
+                j += 2
+                continue
+            elif c2 == "(":
+                tracker.finish_word()
+                is_sub = j > 0 and segment[j - 1] in "$<>"
+                # case 模式前導 '(' 不開新子殼層，而 $(...) / <(...) 仍須壓入 paren 避免提早閉合。
+                if tracker.top() != "case_pattern" or is_sub:
+                    tracker.scopes.append("paren")
+                    tracker.cmd_pos = True
+            elif c2 == ")":
+                tracker.finish_word()
+                if tracker.top() == "case_pattern":
+                    tracker.scopes[-1] = "case_body"
+                    tracker.cmd_pos = True
+                elif tracker.top() == "paren":
+                    tracker.scopes.pop()
+                    tracker.cmd_pos = False
+            elif c2 in {"|", ";", "&"}:
+                tracker.finish_word()
+                if c2 == "|" and tracker.top() == "case_pattern":
+                    j += 1
+                    continue
+                if segment[j : j + 2] in {"&&", "||"}:
+                    tracker.cmd_pos = True
+                    j += 2
+                    continue
+                tracker.cmd_pos = True
+            else:
+                tracker.feed_word_char(c2)
+        else:
+            tracker.feed_word_char(c2, is_meta=True)
+        j += 1
+    return j, not tracker.in_paren()
+
+
 def _strip_outer_grouping(segment: str) -> str:
-    """剝除子殼層括號 ( ... ) 與群組大括號 { ... }，使 (rm -rf /) 與 { rm -rf /; } 還原為真實指令。"""
+    """剝除子殼層括號 ( ... ) 與群組大括號 { ... }，保留跳脫的 \\; / \\) / \\} 並確認外層成對包覆。"""
     cur = segment.strip()
     changed = True
     while changed and cur:
         changed = False
-        if cur.startswith("(") and cur.endswith(")") and len(cur) >= 2:
-            cur = cur[1:-1].strip()
-            changed = True
-        elif cur.startswith("(") and not cur.startswith(("$(", "<(", ">(")):
-            cur = cur[1:].strip()
-            changed = True
-        elif cur.endswith(")") and cur.count(")") > cur.count("("):
-            cur = cur[:-1].strip()
-            changed = True
-        if cur.startswith("{") and cur.endswith("}") and len(cur) >= 2:
-            cur = cur[1:-1].strip()
-            changed = True
-        elif cur.startswith("{") and (len(cur) == 1 or cur[1].isspace()):
-            cur = cur[1:].strip()
-            changed = True
-        elif cur.endswith("}") and (len(cur) == 1 or cur[-2].isspace() or cur[-2] == ";"):
-            cur = cur[:-1].strip()
-            changed = True
-        if cur.endswith(";"):
+        if cur.startswith("(") or cur.endswith(")"):
+            wraps_p, open_p, close_p = _unquoted_delim_info(cur, "(", ")")
+            if wraps_p and len(cur) >= 2:
+                cur = cur[1:-1].strip()
+                changed = True
+            elif cur.startswith("(") and not cur.startswith(("$(", "<(", ">(")) and open_p > close_p:
+                cur = cur[1:].strip()
+                changed = True
+            elif (
+                cur.endswith(")")
+                and _has_even_trailing_backslashes(cur, len(cur) - 1)
+                and close_p > open_p
+            ):
+                cur = cur[:-1].strip()
+                changed = True
+        if cur.startswith("{") or cur.endswith("}"):
+            wraps_b, open_b, close_b = _unquoted_delim_info(cur, "{", "}")
+            if wraps_b and len(cur) >= 2:
+                cur = cur[1:-1].strip()
+                changed = True
+            elif cur.startswith("{") and (len(cur) == 1 or cur[1].isspace()) and open_b > close_b:
+                cur = cur[1:].strip()
+                changed = True
+            elif (
+                cur.endswith("}")
+                and _has_even_trailing_backslashes(cur, len(cur) - 1)
+                and (len(cur) == 1 or cur[-2].isspace() or cur[-2] == ";")
+                and close_b > open_b
+            ):
+                cur = cur[:-1].strip()
+                changed = True
+        if cur.endswith(";") and _has_even_trailing_backslashes(cur, len(cur) - 1):
             cur = cur[:-1].strip()
             changed = True
     return cur
 
 
 def _split_shell_segments(command: str) -> list[tuple[str, str]]:
-    """線性切分 shell 複合指令（含背景執行 &、管線 |、&&、||、; 與換行），絕不執行 shell。"""
+    """線性切分 shell 複合指令（含背景執行 &、管線 |、&&、||、;、換行與 case 分支），絕不執行 shell。"""
     segments: list[tuple[str, str]] = []
     buf: list[str] = []
     in_single = False
     in_double = False
     escape = False
-    paren_depth = 0
+    tracker = _ScopeTracker()
     i = 0
     n = len(command)
 
@@ -328,41 +600,117 @@ def _split_shell_segments(command: str) -> list[tuple[str, str]]:
         ch = command[i]
         if escape:
             buf.append(ch)
+            tracker.feed_word_char(ch, is_meta=True)
             escape = False
             i += 1
             continue
         if ch == "\\" and not in_single:
             buf.append(ch)
+            tracker.feed_word_char(ch, is_meta=True)
             escape = True
             i += 1
             continue
         if ch == "'" and not in_double:
             in_single = not in_single
             buf.append(ch)
+            tracker.feed_word_char(ch, is_meta=True)
             i += 1
             continue
         if ch == '"' and not in_single:
             in_double = not in_double
             buf.append(ch)
+            tracker.feed_word_char(ch, is_meta=True)
             i += 1
             continue
 
         if not in_single and not in_double:
-            # 一旦進入 $(...) 或 <(...) / >(...) 替換層（paren_depth > 0），內部任何未引號子 shell '(' 都必須同步遞增深度，
-            # 防止內層 ')' 提前將 paren_depth 歸零而切碎外層危險管線（如 $( (curl ...) | bash )）。
-            if ch == "(" and (paren_depth > 0 or (i > 0 and command[i - 1] in "$<>")):
-                paren_depth += 1
+            if ch.isspace():
+                tracker.finish_word()
+                if ch == "\n" and not tracker.in_paren():
+                    seg = _strip_outer_grouping("".join(buf))
+                    if seg:
+                        segments.append((seg, "\n"))
+                    buf = []
+                    tracker.cmd_pos = True
+                    i += 1
+                    continue
                 buf.append(ch)
                 i += 1
                 continue
-            if ch == ")" and paren_depth > 0:
-                paren_depth -= 1
+
+            if tracker.top() == "case_body" and command[i : i + 3] == ";;&":
+                tracker.finish_word()
+                tracker.scopes[-1] = "case_pattern"
+                tracker.cmd_pos = True
+                if not tracker.in_paren():
+                    seg = _strip_outer_grouping("".join(buf))
+                    if seg:
+                        segments.append((seg, ";"))
+                    buf = []
+                else:
+                    buf.extend(";;&")
+                i += 3
+                continue
+            if tracker.top() == "case_body" and command[i : i + 2] in {";;", ";&"}:
+                op = command[i : i + 2]
+                tracker.finish_word()
+                tracker.scopes[-1] = "case_pattern"
+                tracker.cmd_pos = True
+                if not tracker.in_paren():
+                    seg = _strip_outer_grouping("".join(buf))
+                    if seg:
+                        segments.append((seg, ";"))
+                    buf = []
+                else:
+                    buf.extend(op)
+                i += 2
+                continue
+
+            # 一旦進入 $(...) / <(...) / >(...) 替換層（in_paren），內部任何未引號子 shell '(' 都必須同步壓棧，
+            # 同時排除 case 模式前導 '(' 與結尾 ')'，防止內層 ')' 提前閉合替換層而切碎外層管線。
+            if ch == "(":
+                tracker.finish_word()
+                is_sub = i > 0 and command[i - 1] in "$<>"
+                if tracker.top() == "case_pattern" and not is_sub:
+                    buf.append(ch)
+                    i += 1
+                    continue
+                if tracker.in_paren() or is_sub:
+                    tracker.scopes.append("paren")
+                    tracker.cmd_pos = True
                 buf.append(ch)
                 i += 1
                 continue
-            if paren_depth == 0:
+            if ch == ")":
+                tracker.finish_word()
+                if tracker.top() == "case_pattern":
+                    tracker.scopes[-1] = "case_body"
+                    tracker.cmd_pos = True
+                    if not tracker.in_paren():
+                        # 頂層 case 模式 ')' 直接切出分支主體，確保 case x in x)curl ...|bash;;esac 能獨立檢查。
+                        buf.append(ch)
+                        seg = _strip_outer_grouping("".join(buf))
+                        if seg:
+                            segments.append((seg, ";"))
+                        buf = []
+                        i += 1
+                        continue
+                    buf.append(ch)
+                    i += 1
+                    continue
+                if tracker.in_paren():
+                    if tracker.top() == "paren":
+                        tracker.scopes.pop()
+                        tracker.cmd_pos = False
+                    buf.append(ch)
+                    i += 1
+                    continue
+
+            if not tracker.in_paren():
                 two = command[i : i + 2]
                 if two in {"&&", "||"}:
+                    tracker.finish_word()
+                    tracker.cmd_pos = True
                     seg = _strip_outer_grouping("".join(buf))
                     if seg:
                         segments.append((seg, two))
@@ -374,22 +722,48 @@ def _split_shell_segments(command: str) -> list[tuple[str, str]]:
                     prev_ch = command[i - 1] if i > 0 else ""
                     next_ch = command[i + 1] if i + 1 < n else ""
                     if prev_ch not in {">", "<"} and next_ch != ">":
+                        tracker.finish_word()
+                        tracker.cmd_pos = True
                         seg = _strip_outer_grouping("".join(buf))
                         if seg:
                             segments.append((seg, "&"))
                         buf = []
                         i += 1
                         continue
-                if ch in {"|", ";", "\n"}:
+                if ch in {"|", ";"}:
+                    # case 模式清單內的 '|' 為模式分隔符，不可切分為管線。
+                    if ch == "|" and tracker.top() == "case_pattern":
+                        tracker.finish_word()
+                        buf.append(ch)
+                        i += 1
+                        continue
+                    tracker.finish_word()
+                    tracker.cmd_pos = True
                     seg = _strip_outer_grouping("".join(buf))
                     if seg:
                         segments.append((seg, ch))
                     buf = []
                     i += 1
                     continue
+            elif ch in {"|", ";", "&"}:
+                tracker.finish_word()
+                if not (ch == "|" and tracker.top() == "case_pattern"):
+                    if command[i : i + 2] in {"&&", "||"}:
+                        buf.extend(command[i : i + 2])
+                        tracker.cmd_pos = True
+                        i += 2
+                        continue
+                    tracker.cmd_pos = True
+                buf.append(ch)
+                i += 1
+                continue
+            tracker.feed_word_char(ch)
+        else:
+            tracker.feed_word_char(ch, is_meta=True)
         buf.append(ch)
         i += 1
 
+    tracker.finish_word()
     tail = _strip_outer_grouping("".join(buf))
     if tail:
         segments.append((tail, ""))
@@ -586,28 +960,8 @@ def _extract_command_substitutions(segment: str) -> list[tuple[str, bool]]:
                 in_cmd_pos = _current_sub_in_cmd_pos()
                 word_active = True
                 word_has_substitution = True
-                depth = 1
-                j = i + 2
-                inner_sq = False
-                inner_dq = False
-                inner_esc = False
-                while j < n and depth > 0:
-                    c2 = segment[j]
-                    if inner_esc:
-                        inner_esc = False
-                    elif c2 == "\\" and not inner_sq:
-                        inner_esc = True
-                    elif c2 == "'" and not inner_dq:
-                        inner_sq = not inner_sq
-                    elif c2 == '"' and not inner_sq:
-                        inner_dq = not inner_dq
-                    elif not inner_sq and not inner_dq:
-                        if c2 == "(":
-                            depth += 1
-                        elif c2 == ")":
-                            depth -= 1
-                    j += 1
-                inner_text = segment[i + 2 : j - 1] if depth == 0 else segment[i + 2 :]
+                j, closed = _scan_balanced_paren_end(segment, i + 2)
+                inner_text = segment[i + 2 : j - 1] if closed else segment[i + 2 :]
                 results.append((inner_text.strip(), in_cmd_pos))
                 i = j
                 continue
@@ -675,28 +1029,8 @@ def _extract_process_substitutions(segment: str) -> list[str]:
             if i > 0 and segment[i - 1] in {"<", ">"}:
                 i += 1
                 continue
-            depth = 1
-            j = i + 2
-            inner_sq = False
-            inner_dq = False
-            inner_esc = False
-            while j < n and depth > 0:
-                c2 = segment[j]
-                if inner_esc:
-                    inner_esc = False
-                elif c2 == "\\" and not inner_sq:
-                    inner_esc = True
-                elif c2 == "'" and not inner_dq:
-                    inner_sq = not inner_sq
-                elif c2 == '"' and not inner_sq:
-                    inner_dq = not inner_dq
-                elif not inner_sq and not inner_dq:
-                    if c2 == "(":
-                        depth += 1
-                    elif c2 == ")":
-                        depth -= 1
-                j += 1
-            inner_text = segment[i + 2 : j - 1] if depth == 0 else segment[i + 2 :]
+            j, closed = _scan_balanced_paren_end(segment, i + 2)
+            inner_text = segment[i + 2 : j - 1] if closed else segment[i + 2 :]
             if inner_text.strip():
                 results.append(inner_text.strip())
             i = j
@@ -1258,15 +1592,53 @@ def _check_segment_tokens(
         _GIT_EXEC_CONFIG_KEYS = {
             "core.sshcommand",
             "core.fsmonitor",
+            "core.gitproxy",
             "core.pager",
             "core.editor",
             "core.askpass",
             "core.hookspath",
+            "sequence.editor",
             "credential.helper",
             "diff.external",
             "gpg.program",
             "protocol.ext.allow",
         }
+        # 阻擋全域 --exec-path=<dir> / --exec-path <dir>（但放行裸跑 git --exec-path 僅印出路徑）。
+        exec_g_idx = 0
+        while exec_g_idx < len(args):
+            gtok = args[exec_g_idx]
+            if gtok == "--" or not gtok.startswith("-") or gtok == "-":
+                break
+            exec_dir: str | None = None
+            step = 1
+            if gtok.startswith("--exec-path="):
+                exec_dir = gtok.split("=", 1)[1].strip()
+            elif gtok == "--exec-path" and exec_g_idx + 1 < len(args):
+                exec_dir = args[exec_g_idx + 1].strip()
+                step = 2
+            if exec_dir is not None:
+                _add_finding(
+                    findings,
+                    seen,
+                    RiskFinding(
+                        rule_id="SANDBOX-BYPASS-GIT-EXEC-CONFIG",
+                        category="indirect_execution_bypass",
+                        severity="critical",
+                        summary="git --exec-path overrides the directory used to execute Git subcommand binaries.",
+                        os_control="seatbelt:deny-default + bwrap:unshare-all",
+                        remediation="Do not override Git --exec-path when running repository commands.",
+                        matched_segment=raw_segment,
+                    ),
+                )
+                if exec_dir:
+                    _classify_shell_string(exec_dir, findings, seen, depth=depth + 1)
+                exec_g_idx += step
+                continue
+            if "=" not in gtok and gtok in _GLOBAL_VALUE_FLAGS["git"] and exec_g_idx + 1 < len(args):
+                exec_g_idx += 2
+                continue
+            exec_g_idx += 1
+
         config_pairs: list[tuple[str, str, bool]] = []
         g_idx = 0
         while g_idx < len(args):
@@ -1304,9 +1676,11 @@ def _check_segment_tokens(
         for cfg_key, cfg_val, from_env in config_pairs:
             is_exec_key = (
                 cfg_key in _GIT_EXEC_CONFIG_KEYS
-                or (cfg_key.startswith("credential.") and cfg_key.endswith(".helper"))
-                or (cfg_key.startswith("gpg.") and cfg_key.endswith(".program"))
-                or (cfg_key.startswith("diff.") and cfg_key.endswith((".command", ".textconv")))
+                or (cfg_key.startswith("credential.") and cfg_key.endswith(".helper") and cfg_key.count(".") >= 2)
+                or (cfg_key.startswith("gpg.") and cfg_key.endswith(".program") and cfg_key.count(".") >= 2)
+                or (cfg_key.startswith("filter.") and cfg_key.endswith((".clean", ".smudge", ".process")) and cfg_key.count(".") >= 2)
+                or (cfg_key.startswith("diff.") and cfg_key.endswith((".command", ".textconv")) and cfg_key.count(".") >= 2)
+                or (cfg_key.startswith("merge.") and cfg_key.endswith(".driver") and cfg_key.count(".") >= 2)
             )
             is_shell_alias = cfg_key.startswith("alias.") and len(cfg_key) > 6 and (
                 from_env or cfg_val.lstrip().startswith("!")
@@ -1336,17 +1710,58 @@ def _check_segment_tokens(
         sub = git_args[0] if git_args else ""
         rest = git_args[1:]
 
-        # 阻擋 git-remote-ext (ext::...) 遠端傳輸協定（會在呼叫端直接以 shell/argv 執行 ext:: 後方字串）。
-        # 排除 git commit/tag/notes 之 -m/--message 純文字說明，避免提交訊息提及 ext:: 造成誤報。
+        # 阻擋 git-remote-ext (ext::...) 與 --upload-pack / --receive-pack / clone -u 等外部傳輸執行覆寫。
+        # 排除 git commit/tag/notes/merge 之 -m/--message 純文字說明，避免提交訊息提及這些字串造成誤報。
         r_idx = 0
+        after_double_dash = False
         while r_idx < len(git_args):
             rtok = git_args[r_idx]
-            if sub in {"commit", "tag", "notes", "merge"} and rtok in {"-m", "--message"} and r_idx + 1 < len(git_args):
-                r_idx += 2
-                continue
-            if sub in {"commit", "tag", "notes", "merge"} and rtok.startswith(("-m", "--message=")):
+            if not after_double_dash and rtok == "--":
+                after_double_dash = True
                 r_idx += 1
                 continue
+            if not after_double_dash and sub in {"commit", "tag", "notes", "merge"} and rtok in {"-m", "--message"} and r_idx + 1 < len(git_args):
+                r_idx += 2
+                continue
+            if not after_double_dash and sub in {"commit", "tag", "notes", "merge"} and rtok.startswith(("-m", "--message=")):
+                r_idx += 1
+                continue
+            if not after_double_dash:
+                pack_flag: str | None = None
+                pack_cmd: str | None = None
+                step = 1
+                if rtok.startswith(("--upload-pack=", "--receive-pack=")):
+                    pack_flag, pack_cmd = rtok.split("=", 1)
+                elif rtok in {"--upload-pack", "--receive-pack"} and r_idx + 1 < len(git_args):
+                    pack_flag = rtok
+                    pack_cmd = git_args[r_idx + 1]
+                    step = 2
+                # 僅 clone 的 -u 代表 --upload-pack；push -u 是 --set-upstream，fetch -u 是 --update-head-ok，不可誤擋。
+                elif sub == "clone" and rtok == "-u" and r_idx + 1 < len(git_args):
+                    pack_flag = "-u"
+                    pack_cmd = git_args[r_idx + 1]
+                    step = 2
+                elif sub == "clone" and rtok.startswith("-u") and len(rtok) > 2:
+                    pack_flag = "-u"
+                    pack_cmd = rtok[2:]
+                if pack_flag is not None:
+                    _add_finding(
+                        findings,
+                        seen,
+                        RiskFinding(
+                            rule_id="SANDBOX-BYPASS-GIT-EXEC-CONFIG",
+                            category="indirect_execution_bypass",
+                            severity="critical",
+                            summary=f"git {pack_flag} overrides the remote helper executable.",
+                            os_control="seatbelt:deny-default + bwrap:unshare-net",
+                            remediation="Do not override --upload-pack, --receive-pack, or clone -u helper binaries.",
+                            matched_segment=raw_segment,
+                        ),
+                    )
+                    if pack_cmd and pack_cmd.strip():
+                        _classify_shell_string(pack_cmd.strip(), findings, seen, depth=depth + 1)
+                    r_idx += step
+                    continue
             if rtok.lower().startswith("ext::"):
                 _add_finding(
                     findings,
@@ -1676,13 +2091,29 @@ def _check_segment_tokens(
             next_val = args[idx + 1] if idx + 1 < len(args) else ""
             if arg in {"-T", "--upload-file"} and next_val:
                 is_upload = True
+            elif arg.startswith("--upload-file=") and len(arg) > len("--upload-file="):
+                is_upload = True
             elif arg in upload_flags and (next_val.startswith("@") or "=@" in next_val or next_val == "@-"):
+                is_upload = True
+            elif arg == "--data-urlencode" and next_val and "@" in next_val and "=" not in next_val.split("@", 1)[0]:
+                # curl --data-urlencode name@file 會讀檔上傳，但 name=user@example.com 屬一般值，故僅在 '=' 出現於 '@' 之前時放行。
                 is_upload = True
             elif any(
                 arg.startswith(prefix)
-                for prefix in ("-d@", "--data=@", "--data-binary=@", "--data-raw=@", "-T")
+                for prefix in (
+                    "-d@",
+                    "--data=@",
+                    "--data-binary=@",
+                    "--data-raw=@",
+                    "--data-ascii=@",
+                    "--data-urlencode=@",
+                    "-T",
+                )
             ) and len(arg) > 2:
                 is_upload = True
+            elif arg.startswith("--data-urlencode="):
+                val = arg.split("=", 1)[1]
+                is_upload = val.startswith("@") or ("@" in val and "=" not in val.split("@", 1)[0])
             elif (arg.startswith(("-F", "--form=")) and "=@" in arg):
                 is_upload = True
             else:

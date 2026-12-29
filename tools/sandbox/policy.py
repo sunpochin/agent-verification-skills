@@ -61,6 +61,8 @@ FORBIDDEN_READ_ONLY_ROOTS = frozenset(
 _FORBIDDEN_WORKSPACE_ROOTS_CF = frozenset(p.casefold() for p in FORBIDDEN_WORKSPACE_ROOTS)
 _FORBIDDEN_READ_ONLY_ROOTS_CF = frozenset(p.casefold() for p in FORBIDDEN_READ_ONLY_ROOTS)
 _SHARED_TMP_ROOTS_CF = frozenset({"/tmp", "/private/tmp"})
+# Linux bwrap 在 /tmp tmpfs 內建立的隔離家目錄；所有掛載點不可與其重疊以免覆寫或外洩。
+SANDBOX_HOME_DIR = "/tmp/sandbox-home"
 
 # 預設必須阻擋讀取與寫入的敏感目錄與檔案（相對於家目錄或工作區）。
 DEFAULT_HOME_SECRET_SUBPATHS: tuple[str, ...] = (
@@ -364,6 +366,11 @@ def _raw_casefold_within_or_equal(p_cf: str, par_cf: str) -> bool:
     return p_cf.startswith(prefix)
 
 
+def _same_canonical_path(path_a: str, path_b: str) -> bool:
+    """比較兩條路徑在大小寫摺疊與 Darwin /private 別名正規化後是否指向同一位置。"""
+    return _canonical_darwin_path_cf(path_a.casefold()) == _canonical_darwin_path_cf(path_b.casefold())
+
+
 def _is_path_within_or_equal(path: str, parent: str) -> bool:
     # 同時以原始 casefold 與 Darwin /private/{tmp,var,etc} 正規化後之 casefold 檢查包含關係：
     # 既保留 /private 對 /private/var/... 的原始父子判定，也封堵 /private/etc/shadow、/private/var/run/containerd/... 與 /var/root <-> /private/var/root 別名盲區。
@@ -660,8 +667,16 @@ def validate_policy_dict(
     def _is_home_or_ancestor(path: str) -> bool:
         return any(_is_path_within_or_equal(hdir, path) for hdir in home_targets)
 
+    def _overlaps_sandbox_home(path: str) -> bool:
+        # 雙向比對 /tmp/sandbox-home（含 /private/tmp 別名），避免子路徑被覆蓋或上層掛載遮蔽隔離家目錄。
+        return _is_path_within_or_equal(path, SANDBOX_HOME_DIR) or _is_path_within_or_equal(
+            SANDBOX_HOME_DIR, path
+        )
+
     if _is_home_or_ancestor(candidate.workspace):
         errors.append("workspace: must not equal or contain home_dir")
+    elif _overlaps_sandbox_home(candidate.workspace):
+        errors.append("workspace: must not collide with or contain /tmp/sandbox-home")
     if _path_overlaps_secret(candidate.workspace, system_and_home_secrets, bidirectional=True) or _path_overlaps_secret(
         candidate.workspace, candidate.denied_secret_paths, bidirectional=False
     ):
@@ -669,6 +684,10 @@ def validate_policy_dict(
 
     if _is_home_or_ancestor(candidate.temp_dir):
         errors.append("temp_dir: must not equal or contain home_dir")
+    elif _is_path_within_or_equal(candidate.temp_dir, SANDBOX_HOME_DIR):
+        errors.append("temp_dir: must not collide with /tmp/sandbox-home")
+    elif _same_canonical_path(candidate.temp_dir, candidate.workspace):
+        errors.append("temp_dir: must not equal workspace")
     elif _path_overlaps_secret(candidate.temp_dir, system_and_home_secrets, bidirectional=True) or _path_overlaps_secret(
         candidate.temp_dir, candidate.denied_secret_paths, bidirectional=False
     ):
@@ -677,6 +696,10 @@ def validate_policy_dict(
     for idx, p in enumerate(candidate.read_only_paths):
         if p.casefold() in _FORBIDDEN_READ_ONLY_ROOTS_CF or _is_home_or_ancestor(p):
             errors.append(f"read_only_paths[{idx}]: forbidden broad root or home_dir")
+        elif _overlaps_sandbox_home(p):
+            errors.append(f"read_only_paths[{idx}]: must not collide with or contain /tmp/sandbox-home")
+        elif _same_canonical_path(p, candidate.temp_dir):
+            errors.append(f"read_only_paths[{idx}]: must not equal temp_dir")
         elif _path_overlaps_secret(p, system_and_home_secrets, bidirectional=True) or _path_overlaps_secret(
             p, candidate.denied_secret_paths, bidirectional=False
         ):
@@ -687,6 +710,10 @@ def validate_policy_dict(
             errors.append(f"writable_paths[{idx}]: must be a dedicated subdirectory, not shared /tmp")
         elif _is_home_or_ancestor(p):
             errors.append(f"writable_paths[{idx}]: must not equal or contain home_dir")
+        elif _overlaps_sandbox_home(p):
+            errors.append(f"writable_paths[{idx}]: must not collide with or contain /tmp/sandbox-home")
+        elif _same_canonical_path(p, candidate.temp_dir):
+            errors.append(f"writable_paths[{idx}]: must not equal temp_dir")
         elif _path_overlaps_secret(p, system_and_home_secrets, bidirectional=True) or _path_overlaps_secret(
             p, candidate.denied_secret_paths, bidirectional=False
         ):
@@ -695,6 +722,8 @@ def validate_policy_dict(
     if candidate.proxy_socket is not None:
         if _is_home_or_ancestor(candidate.proxy_socket):
             errors.append("proxy_socket: must not equal or contain home_dir")
+        elif _is_path_within_or_equal(candidate.proxy_socket, SANDBOX_HOME_DIR):
+            errors.append("proxy_socket: must not collide with /tmp/sandbox-home")
         elif (
             _is_privileged_socket_path(candidate.proxy_socket)
             or _path_overlaps_secret(candidate.proxy_socket, system_and_home_secrets, bidirectional=True)
