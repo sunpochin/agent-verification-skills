@@ -78,6 +78,10 @@ REMEDIATION_SYMLINK = (
     "artifacts outside the checked source tree; invariant scanners never dereference symlinks."
 )
 
+REMEDIATION_UNREADABLE = (
+    "Ensure target Python files are readable before verifying call-graph impact."
+)
+
 REMEDIATION_SYNTAX = (
     "Fix the Python syntax or file encoding error in the target module so `ast.parse` can build "
     "a complete static call graph without executing code."
@@ -137,6 +141,9 @@ class CallableSignature:
         required_kwonly: frozenset[str],
         has_varkw: bool,
         skip_arity_check: bool,
+        is_method: bool = False,
+        is_classmethod: bool = False,
+        is_staticmethod: bool = False,
     ) -> None:
         self.qualname = qualname
         self.module = module
@@ -151,6 +158,36 @@ class CallableSignature:
         self.required_kwonly = required_kwonly
         self.has_varkw = has_varkw
         self.skip_arity_check = skip_arity_check
+        self.is_method = is_method
+        self.is_classmethod = is_classmethod
+        self.is_staticmethod = is_staticmethod
+
+    def with_bound_receiver(self) -> CallableSignature:
+        """回傳綁定首個接收者參數（self/cls）後的新簽章，供實例呼叫或 @classmethod 驗證使用。"""
+        posonly = self.posonly_names
+        pos_or_kw = self.pos_or_kw_names
+        if posonly:
+            posonly = posonly[1:]
+        elif pos_or_kw:
+            pos_or_kw = pos_or_kw[1:]
+        return CallableSignature(
+            qualname=self.qualname,
+            module=self.module,
+            file_rel=self.file_rel,
+            line=self.line,
+            column=self.column,
+            posonly_names=posonly,
+            pos_or_kw_names=pos_or_kw,
+            required_positional=max(0, self.required_positional - 1),
+            has_varargs=self.has_varargs,
+            kwonly_names=self.kwonly_names,
+            required_kwonly=self.required_kwonly,
+            has_varkw=self.has_varkw,
+            skip_arity_check=self.skip_arity_check,
+            is_method=False,
+            is_classmethod=self.is_classmethod,
+            is_staticmethod=self.is_staticmethod,
+        )
 
     @property
     def max_positional(self) -> int | None:
@@ -180,11 +217,13 @@ class ModuleInfo:
         self.tree = tree
         self.defined_names: set[str] = set()
         self.class_Exported_attrs: dict[str, set[str]] = {}
+        self.class_bases: dict[str, list[ast.expr]] = {}
         self.signatures: dict[str, list[CallableSignature]] = {}
         self.overload_signatures: dict[str, list[CallableSignature]] = {}
         self.import_modules: dict[str, str] = {}
         self.from_imports: dict[str, tuple[str, str, int, int]] = {}
         self.has_dynamic_exports = False
+        self.has_future_annotations = False
 
 
 def _display_rel(path: Path, base: Path) -> str:
@@ -194,17 +233,49 @@ def _display_rel(path: Path, base: Path) -> str:
         return path.as_posix()
 
 
+def _is_platform_symlink_prefix(path: Path) -> bool:
+    # macOS 系統將 /var、/tmp、/etc 設為指向 private/* 的符號連結；不應把系統根前綴誤判為使用者目標內的符號連結。
+    if sys.platform != "darwin":
+        return False
+    if path not in (Path("/var"), Path("/tmp"), Path("/etc")):
+        return False
+    try:
+        target = os.readlink(path)
+    except OSError:
+        return False
+    return target in (f"private/{path.name}", f"/private/{path.name}")
+
+
 def _has_symlink_component_under_base(raw_arg: str, base_dir: Path) -> bool:
-    """僅檢查使用者傳入之相對路徑在 base_dir 下的各層級是否含符號連結，避免在 macOS 向上攀升誤觸系統 /var -> /private/var。"""
+    """檢查使用者傳入目標路徑中的使用者可控層級是否含符號連結，同時保留 macOS /var -> /private/var 等平台前綴例外。"""
     rel = Path(raw_arg)
-    if rel.is_absolute():
-        return rel.is_symlink()
-    cursor = base_dir
-    for part in rel.parts:
+    if not rel.is_absolute():
+        cursor = base_dir
+        for part in rel.parts:
+            if part in ("", "."):
+                continue
+            cursor = cursor / part
+            if part == "..":
+                continue
+            if cursor.is_symlink():
+                return True
+        return False
+
+    parts = rel.parts
+    if not parts:
+        return False
+    cursor = Path(parts[0])
+    # 逐層檢查絕對路徑的使用者供應元件（不先 resolve，避免工作區外或中間祖先符號連結繞過拒絕檢查）。
+    for idx, part in enumerate(parts[1:], start=1):
         if part in ("", "."):
             continue
         cursor = cursor / part
+        if part == "..":
+            continue
+        is_final = idx == len(parts) - 1
         if cursor.is_symlink():
+            if not is_final and _is_platform_symlink_prefix(cursor):
+                continue
             return True
     return False
 
@@ -267,6 +338,7 @@ def _build_callable_signature(
     file_rel: str,
     is_method: bool,
     check_decorated: bool,
+    strip_receiver: bool = False,
 ) -> tuple[CallableSignature, bool]:
     dec_names = [_decorator_short_name(d) for d in node.decorator_list]
     is_overload = "overload" in dec_names
@@ -284,16 +356,12 @@ def _build_callable_signature(
     num_defaults = len(node.args.defaults)
     required_total = total_pos - num_defaults
 
-    # 實例方法與 @classmethod 在外部透過實例或類別呼叫時會自動綁定首個 self/cls 參數。
-    strip_receiver = is_method and not is_staticmethod
+    # 僅在建立建構子簽章（C(...)）時預先剝除 self；方法本身保留原始簽章，於呼叫點依是否綁定接收者決定是否剝除。
     if strip_receiver:
         if posonly:
             posonly = posonly[1:]
         elif pos_or_kw:
             pos_or_kw = pos_or_kw[1:]
-        else:
-            # 函式宣告為 def m(*args) 時仍可接收 self，但不強迫額外位置參數。
-            pass
         required_total = max(0, required_total - 1)
 
     kwonly_names = tuple(arg.arg for arg in node.args.kwonlyargs)
@@ -316,6 +384,9 @@ def _build_callable_signature(
         required_kwonly=frozenset(required_kwonly),
         has_varkw=node.args.kwarg is not None,
         skip_arity_check=skip_arity,
+        is_method=is_method,
+        is_classmethod=is_classmethod,
+        is_staticmethod=is_staticmethod,
     )
     return sig, is_overload
 
@@ -330,65 +401,185 @@ def _collect_assigned_names(target: ast.expr, out: set[str]) -> None:
         _collect_assigned_names(target.value, out)
 
 
+def _collect_match_pattern_names(pattern: ast.AST, out: set[str]) -> None:
+    for node in ast.walk(pattern):
+        name = getattr(node, "name", None)
+        if isinstance(name, str) and name:
+            out.add(name)
+        rest = getattr(node, "rest", None)
+        if isinstance(rest, str) and rest:
+            out.add(rest)
+
+
 def _index_module(mod_info: ModuleInfo, *, check_decorated: bool) -> None:
-    for stmt in mod_info.tree.body:
-        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            mod_info.defined_names.add(stmt.name)
-            if stmt.name == "__getattr__":
-                mod_info.has_dynamic_exports = True
-            sig, is_ov = _build_callable_signature(
-                stmt,
-                module_name=mod_info.module_name,
-                qualname=stmt.name,
-                file_rel=mod_info.file_rel,
-                is_method=False,
-                check_decorated=check_decorated,
-            )
-            bucket = mod_info.overload_signatures if is_ov else mod_info.signatures
-            bucket.setdefault(stmt.name, []).append(sig)
-        elif isinstance(stmt, ast.ClassDef):
-            mod_info.defined_names.add(stmt.name)
-            cls_attrs: set[str] = set()
-            has_custom_new_or_init = False
-            has_bases = len(stmt.bases) > 0
-            cls_decs = [_decorator_short_name(d) for d in stmt.decorator_list]
-            has_cls_dec = len(cls_decs) > 0
-            for item in stmt.body:
-                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    cls_attrs.add(item.name)
-                    qual = f"{stmt.name}.{item.name}"
-                    sig, is_ov = _build_callable_signature(
-                        item,
-                        module_name=mod_info.module_name,
-                        qualname=qual,
-                        file_rel=mod_info.file_rel,
-                        is_method=True,
-                        check_decorated=check_decorated,
-                    )
-                    bucket = mod_info.overload_signatures if is_ov else mod_info.signatures
-                    bucket.setdefault(qual, []).append(sig)
-                    if item.name in {"__init__", "__new__"}:
-                        has_custom_new_or_init = True
-                        if item.name == "__init__" and not has_cls_dec:
-                            ctor_sig, ctor_ov = _build_callable_signature(
-                                item,
-                                module_name=mod_info.module_name,
-                                qualname=stmt.name,
-                                file_rel=mod_info.file_rel,
-                                is_method=True,
-                                check_decorated=check_decorated,
-                            )
-                            ctor_bucket = mod_info.overload_signatures if ctor_ov else mod_info.signatures
-                            ctor_bucket.setdefault(stmt.name, []).append(ctor_sig)
-                elif isinstance(item, ast.Assign):
-                    for tgt in item.targets:
-                        _collect_assigned_names(tgt, cls_attrs)
-                elif isinstance(item, ast.AnnAssign):
-                    _collect_assigned_names(item.target, cls_attrs)
-            if not has_custom_new_or_init and not has_bases and not has_cls_dec:
-                # 無基底類別、無裝飾器且未自訂 __init__/__new__ 的純類別建構子不接受任何位置或關鍵字參數。
-                mod_info.signatures.setdefault(stmt.name, []).append(
-                    CallableSignature(
+    pending_overloads: set[str] = set()
+    try_star_type = getattr(ast, "TryStar", None)
+    match_type = getattr(ast, "Match", None)
+
+    def record_sig(
+        bucket_key: str,
+        sig: CallableSignature,
+        *,
+        is_overload: bool,
+        in_conditional: bool,
+        branch_defined_impls: set[str],
+    ) -> None:
+        if is_overload:
+            mod_info.overload_signatures.setdefault(bucket_key, []).append(sig)
+            pending_overloads.add(bucket_key)
+            return
+        if not in_conditional:
+            # 非條件式重新定義會覆寫先前的實作簽章；僅在緊接於 @overload 之後時保留既有 overload 群組。
+            if bucket_key in pending_overloads:
+                pending_overloads.discard(bucket_key)
+            else:
+                mod_info.overload_signatures.pop(bucket_key, None)
+            mod_info.signatures[bucket_key] = [sig]
+            return
+        if bucket_key in branch_defined_impls:
+            mod_info.signatures[bucket_key][-1] = sig
+        else:
+            branch_defined_impls.add(bucket_key)
+            mod_info.signatures.setdefault(bucket_key, []).append(sig)
+
+    def index_class_stmts(
+        stmts: list[ast.stmt],
+        *,
+        cls_name: str,
+        has_cls_dec: bool,
+        cls_attrs: set[str],
+        in_conditional: bool,
+        has_custom_new_or_init: list[bool],
+    ) -> None:
+        branch_defined_impls: set[str] = set()
+        for item in stmts:
+            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                cls_attrs.add(item.name)
+                qual = f"{cls_name}.{item.name}"
+                sig, is_ov = _build_callable_signature(
+                    item,
+                    module_name=mod_info.module_name,
+                    qualname=qual,
+                    file_rel=mod_info.file_rel,
+                    is_method=True,
+                    check_decorated=check_decorated,
+                )
+                record_sig(
+                    qual,
+                    sig,
+                    is_overload=is_ov,
+                    in_conditional=in_conditional,
+                    branch_defined_impls=branch_defined_impls,
+                )
+                if item.name in {"__init__", "__new__"}:
+                    has_custom_new_or_init[0] = True
+                    if item.name == "__init__" and not has_cls_dec:
+                        ctor_sig, ctor_ov = _build_callable_signature(
+                            item,
+                            module_name=mod_info.module_name,
+                            qualname=cls_name,
+                            file_rel=mod_info.file_rel,
+                            is_method=False,
+                            check_decorated=check_decorated,
+                            strip_receiver=True,
+                        )
+                        record_sig(
+                            cls_name,
+                            ctor_sig,
+                            is_overload=ctor_ov,
+                            in_conditional=in_conditional,
+                            branch_defined_impls=branch_defined_impls,
+                        )
+            elif isinstance(item, ast.Assign):
+                for tgt in item.targets:
+                    _collect_assigned_names(tgt, cls_attrs)
+            elif isinstance(item, ast.AnnAssign):
+                _collect_assigned_names(item.target, cls_attrs)
+            elif isinstance(item, ast.AugAssign):
+                _collect_assigned_names(item.target, cls_attrs)
+            elif isinstance(item, ast.If):
+                index_class_stmts(item.body, cls_name=cls_name, has_cls_dec=has_cls_dec, cls_attrs=cls_attrs, in_conditional=True, has_custom_new_or_init=has_custom_new_or_init)
+                index_class_stmts(item.orelse, cls_name=cls_name, has_cls_dec=has_cls_dec, cls_attrs=cls_attrs, in_conditional=True, has_custom_new_or_init=has_custom_new_or_init)
+            elif isinstance(item, ast.Try) or (try_star_type is not None and isinstance(item, try_star_type)):
+                index_class_stmts(item.body, cls_name=cls_name, has_cls_dec=has_cls_dec, cls_attrs=cls_attrs, in_conditional=True, has_custom_new_or_init=has_custom_new_or_init)
+                for handler in item.handlers:
+                    if handler.name:
+                        cls_attrs.add(handler.name)
+                    index_class_stmts(handler.body, cls_name=cls_name, has_cls_dec=has_cls_dec, cls_attrs=cls_attrs, in_conditional=True, has_custom_new_or_init=has_custom_new_or_init)
+                index_class_stmts(item.orelse, cls_name=cls_name, has_cls_dec=has_cls_dec, cls_attrs=cls_attrs, in_conditional=True, has_custom_new_or_init=has_custom_new_or_init)
+                index_class_stmts(item.finalbody, cls_name=cls_name, has_cls_dec=has_cls_dec, cls_attrs=cls_attrs, in_conditional=True, has_custom_new_or_init=has_custom_new_or_init)
+            elif isinstance(item, (ast.With, ast.AsyncWith)):
+                for witem in item.items:
+                    if witem.optional_vars is not None:
+                        _collect_assigned_names(witem.optional_vars, cls_attrs)
+                index_class_stmts(item.body, cls_name=cls_name, has_cls_dec=has_cls_dec, cls_attrs=cls_attrs, in_conditional=in_conditional, has_custom_new_or_init=has_custom_new_or_init)
+            elif isinstance(item, (ast.For, ast.AsyncFor)):
+                _collect_assigned_names(item.target, cls_attrs)
+                index_class_stmts(item.body, cls_name=cls_name, has_cls_dec=has_cls_dec, cls_attrs=cls_attrs, in_conditional=True, has_custom_new_or_init=has_custom_new_or_init)
+                index_class_stmts(item.orelse, cls_name=cls_name, has_cls_dec=has_cls_dec, cls_attrs=cls_attrs, in_conditional=True, has_custom_new_or_init=has_custom_new_or_init)
+            elif isinstance(item, ast.While):
+                index_class_stmts(item.body, cls_name=cls_name, has_cls_dec=has_cls_dec, cls_attrs=cls_attrs, in_conditional=True, has_custom_new_or_init=has_custom_new_or_init)
+                index_class_stmts(item.orelse, cls_name=cls_name, has_cls_dec=has_cls_dec, cls_attrs=cls_attrs, in_conditional=True, has_custom_new_or_init=has_custom_new_or_init)
+            elif match_type is not None and isinstance(item, match_type):
+                for case in item.cases:
+                    _collect_match_pattern_names(case.pattern, cls_attrs)
+                    index_class_stmts(case.body, cls_name=cls_name, has_cls_dec=has_cls_dec, cls_attrs=cls_attrs, in_conditional=True, has_custom_new_or_init=has_custom_new_or_init)
+
+    def index_module_stmts(stmts: list[ast.stmt], *, in_conditional: bool) -> None:
+        branch_defined_impls: set[str] = set()
+        for stmt in stmts:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                mod_info.defined_names.add(stmt.name)
+                if stmt.name == "__getattr__":
+                    mod_info.has_dynamic_exports = True
+                sig, is_ov = _build_callable_signature(
+                    stmt,
+                    module_name=mod_info.module_name,
+                    qualname=stmt.name,
+                    file_rel=mod_info.file_rel,
+                    is_method=False,
+                    check_decorated=check_decorated,
+                )
+                record_sig(
+                    stmt.name,
+                    sig,
+                    is_overload=is_ov,
+                    in_conditional=in_conditional,
+                    branch_defined_impls=branch_defined_impls,
+                )
+            elif isinstance(stmt, ast.ClassDef):
+                mod_info.defined_names.add(stmt.name)
+                if not in_conditional:
+                    old_attrs = mod_info.class_Exported_attrs.get(stmt.name, set())
+                    for old_attr in old_attrs:
+                        old_qual = f"{stmt.name}.{old_attr}"
+                        mod_info.signatures.pop(old_qual, None)
+                        mod_info.overload_signatures.pop(old_qual, None)
+                        pending_overloads.discard(old_qual)
+                    mod_info.signatures.pop(stmt.name, None)
+                    mod_info.overload_signatures.pop(stmt.name, None)
+                    pending_overloads.discard(stmt.name)
+                    cls_attrs: set[str] = set()
+                    mod_info.class_bases[stmt.name] = list(stmt.bases)
+                else:
+                    cls_attrs = mod_info.class_Exported_attrs.setdefault(stmt.name, set())
+                    mod_info.class_bases.setdefault(stmt.name, []).extend(stmt.bases)
+
+                has_custom_new_or_init = [False]
+                has_bases = len(stmt.bases) > 0
+                cls_decs = [_decorator_short_name(d) for d in stmt.decorator_list]
+                has_cls_dec = len(cls_decs) > 0
+                index_class_stmts(
+                    stmt.body,
+                    cls_name=stmt.name,
+                    has_cls_dec=has_cls_dec,
+                    cls_attrs=cls_attrs,
+                    in_conditional=in_conditional,
+                    has_custom_new_or_init=has_custom_new_or_init,
+                )
+                if not has_custom_new_or_init[0] and not has_bases and not has_cls_dec:
+                    # 無基底類別、無裝飾器且未自訂 __init__/__new__ 的純類別建構子不接受任何位置或關鍵字參數。
+                    default_ctor = CallableSignature(
                         qualname=stmt.name,
                         module=mod_info.module_name,
                         file_rel=mod_info.file_rel,
@@ -403,43 +594,84 @@ def _index_module(mod_info: ModuleInfo, *, check_decorated: bool) -> None:
                         has_varkw=False,
                         skip_arity_check=False,
                     )
-                )
-            mod_info.class_Exported_attrs[stmt.name] = cls_attrs
-        elif isinstance(stmt, ast.Assign):
-            for tgt in stmt.targets:
-                _collect_assigned_names(tgt, mod_info.defined_names)
-        elif isinstance(stmt, ast.AnnAssign):
-            _collect_assigned_names(stmt.target, mod_info.defined_names)
-        elif isinstance(stmt, ast.Import):
-            for alias in stmt.names:
-                if alias.asname:
-                    mod_info.defined_names.add(alias.asname)
-                    mod_info.import_modules[alias.asname] = alias.name
-                else:
-                    top_name = alias.name.split(".")[0]
-                    mod_info.defined_names.add(top_name)
-                    mod_info.import_modules[top_name] = top_name
-        elif isinstance(stmt, ast.ImportFrom):
-            resolved_mod = _resolve_relative_module(
-                mod_info.module_name,
-                mod_info.is_package_init,
-                stmt.level,
-                stmt.module,
-            )
-            if resolved_mod is None:
-                continue
-            for alias in stmt.names:
-                if alias.name == "*":
-                    mod_info.has_dynamic_exports = True
+                    record_sig(
+                        stmt.name,
+                        default_ctor,
+                        is_overload=False,
+                        in_conditional=in_conditional,
+                        branch_defined_impls=branch_defined_impls,
+                    )
+                mod_info.class_Exported_attrs[stmt.name] = cls_attrs
+            elif isinstance(stmt, ast.Assign):
+                for tgt in stmt.targets:
+                    _collect_assigned_names(tgt, mod_info.defined_names)
+            elif isinstance(stmt, ast.AnnAssign):
+                _collect_assigned_names(stmt.target, mod_info.defined_names)
+            elif isinstance(stmt, ast.AugAssign):
+                _collect_assigned_names(stmt.target, mod_info.defined_names)
+            elif isinstance(stmt, ast.Import):
+                for alias in stmt.names:
+                    if alias.asname:
+                        mod_info.defined_names.add(alias.asname)
+                        mod_info.import_modules[alias.asname] = alias.name
+                    else:
+                        top_name = alias.name.split(".")[0]
+                        mod_info.defined_names.add(top_name)
+                        mod_info.import_modules[top_name] = top_name
+            elif isinstance(stmt, ast.ImportFrom):
+                if stmt.module == "__future__":
+                    if any(alias.name == "annotations" for alias in stmt.names):
+                        mod_info.has_future_annotations = True
                     continue
-                local_name = alias.asname or alias.name
-                mod_info.defined_names.add(local_name)
-                mod_info.from_imports[local_name] = (
-                    resolved_mod,
-                    alias.name,
-                    getattr(stmt, "lineno", 1),
-                    getattr(stmt, "col_offset", 0) + 1,
+                resolved_mod = _resolve_relative_module(
+                    mod_info.module_name,
+                    mod_info.is_package_init,
+                    stmt.level,
+                    stmt.module,
                 )
+                if resolved_mod is None:
+                    continue
+                for alias in stmt.names:
+                    if alias.name == "*":
+                        mod_info.has_dynamic_exports = True
+                        continue
+                    local_name = alias.asname or alias.name
+                    mod_info.defined_names.add(local_name)
+                    mod_info.from_imports[local_name] = (
+                        resolved_mod,
+                        alias.name,
+                        getattr(stmt, "lineno", 1),
+                        getattr(stmt, "col_offset", 0) + 1,
+                    )
+            elif isinstance(stmt, ast.If):
+                index_module_stmts(stmt.body, in_conditional=True)
+                index_module_stmts(stmt.orelse, in_conditional=True)
+            elif isinstance(stmt, ast.Try) or (try_star_type is not None and isinstance(stmt, try_star_type)):
+                index_module_stmts(stmt.body, in_conditional=True)
+                for handler in stmt.handlers:
+                    if handler.name:
+                        mod_info.defined_names.add(handler.name)
+                    index_module_stmts(handler.body, in_conditional=True)
+                index_module_stmts(stmt.orelse, in_conditional=True)
+                index_module_stmts(stmt.finalbody, in_conditional=True)
+            elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                for witem in stmt.items:
+                    if witem.optional_vars is not None:
+                        _collect_assigned_names(witem.optional_vars, mod_info.defined_names)
+                index_module_stmts(stmt.body, in_conditional=in_conditional)
+            elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+                _collect_assigned_names(stmt.target, mod_info.defined_names)
+                index_module_stmts(stmt.body, in_conditional=True)
+                index_module_stmts(stmt.orelse, in_conditional=True)
+            elif isinstance(stmt, ast.While):
+                index_module_stmts(stmt.body, in_conditional=True)
+                index_module_stmts(stmt.orelse, in_conditional=True)
+            elif match_type is not None and isinstance(stmt, match_type):
+                for case in stmt.cases:
+                    _collect_match_pattern_names(case.pattern, mod_info.defined_names)
+                    index_module_stmts(case.body, in_conditional=True)
+
+    index_module_stmts(mod_info.tree.body, in_conditional=False)
 
 
 def _resolve_exported_symbol(
@@ -490,8 +722,14 @@ def _resolve_exported_symbol(
 def _validate_call_against_single_sig(
     call_node: ast.Call,
     sig: CallableSignature,
+    *,
+    bind_receiver: bool = False,
 ) -> tuple[str, str, str] | None:
-    if sig.skip_arity_check:
+    effective_sig = sig
+    if sig.is_method and not sig.is_staticmethod and (sig.is_classmethod or bind_receiver):
+        effective_sig = sig.with_bound_receiver()
+
+    if effective_sig.skip_arity_check:
         return None
 
     has_star = any(isinstance(arg, ast.Starred) for arg in call_node.args)
@@ -499,126 +737,153 @@ def _validate_call_against_single_sig(
     has_kw_unpack = any(kw.arg is None for kw in call_node.keywords)
     explicit_kwargs = [kw.arg for kw in call_node.keywords if kw.arg is not None]
 
-    posonly_set = set(sig.posonly_names)
-    pos_or_kw_list = list(sig.pos_or_kw_names)
+    posonly_set = set(effective_sig.posonly_names)
+    pos_or_kw_list = list(effective_sig.pos_or_kw_names)
     pos_or_kw_set = set(pos_or_kw_list)
-    kwonly_set = set(sig.kwonly_names)
+    kwonly_set = set(effective_sig.kwonly_names)
     allowed_kw = pos_or_kw_set | kwonly_set
 
     for kw_name in explicit_kwargs:
-        if kw_name in posonly_set and not sig.has_varkw:
+        if kw_name in posonly_set and not effective_sig.has_varkw:
             return (
                 "unknown-keyword-argument",
-                f"Positional-only parameter `{kw_name}` of `{sig.module}.{sig.qualname}` cannot be passed as a keyword argument.",
+                f"Positional-only parameter `{kw_name}` of `{effective_sig.module}.{effective_sig.qualname}` cannot be passed as a keyword argument.",
                 REMEDIATION_KEYWORD,
             )
-        if not sig.has_varkw and kw_name not in allowed_kw:
+        if not effective_sig.has_varkw and kw_name not in allowed_kw:
             return (
                 "unknown-keyword-argument",
-                f"Call to `{sig.module}.{sig.qualname}` passes unexpected keyword argument `{kw_name}`.",
+                f"Call to `{effective_sig.module}.{effective_sig.qualname}` passes unexpected keyword argument `{kw_name}`.",
                 REMEDIATION_KEYWORD,
             )
 
-    max_pos = sig.max_positional
+    max_pos = effective_sig.max_positional
     if max_pos is not None and non_star_pos_count > max_pos:
         return (
             "call-arity-mismatch",
-            f"Call to `{sig.module}.{sig.qualname}` passes {non_star_pos_count} positional argument(s), exceeding maximum {max_pos}.",
+            f"Call to `{effective_sig.module}.{effective_sig.qualname}` passes {non_star_pos_count} positional argument(s), exceeding maximum {max_pos}.",
             REMEDIATION_ARITY,
         )
 
-    # 檢查位置參數與同名關鍵字參數重複傳入（例如 def f(a, b): f(1, a=2)）。
+    # 檢查位置參數與同名一般關鍵字參數重複傳入（即使簽章含 **kwargs，一般參數仍不可重複傳值；positional-only 搭配 **kwargs 則合法）。
     if not has_star:
-        bound_by_pos = set(list(sig.posonly_names)[:non_star_pos_count])
-        rem_after_posonly = max(0, non_star_pos_count - len(sig.posonly_names))
-        bound_by_pos.update(pos_or_kw_list[:rem_after_posonly])
+        rem_after_posonly = max(0, non_star_pos_count - len(effective_sig.posonly_names))
+        bound_by_pos = set(pos_or_kw_list[:rem_after_posonly])
         for kw_name in explicit_kwargs:
-            if kw_name in bound_by_pos and not sig.has_varkw:
+            if kw_name in bound_by_pos:
                 return (
                     "call-arity-mismatch",
-                    f"Call to `{sig.module}.{sig.qualname}` passes multiple values for parameter `{kw_name}`.",
+                    f"Call to `{effective_sig.module}.{effective_sig.qualname}` passes multiple values for parameter `{kw_name}`.",
                     REMEDIATION_ARITY,
                 )
 
     if not has_star and not has_kw_unpack:
         # 計算前 required_positional 個必填位置／一般參數是否皆由位置或同名關鍵字覆蓋。
-        all_pos_params = list(sig.posonly_names) + pos_or_kw_list
-        required_pos_params = all_pos_params[: sig.required_positional]
+        all_pos_params = list(effective_sig.posonly_names) + pos_or_kw_list
+        required_pos_params = all_pos_params[: effective_sig.required_positional]
         explicit_kw_set = set(explicit_kwargs)
         missing_pos: list[str] = []
         for idx, param_name in enumerate(required_pos_params):
             if idx < non_star_pos_count:
                 continue
-            if idx >= len(sig.posonly_names) and param_name in explicit_kw_set:
+            if idx >= len(effective_sig.posonly_names) and param_name in explicit_kw_set:
                 continue
             missing_pos.append(param_name)
         if missing_pos:
             joined = ", ".join(f"`{p}`" for p in missing_pos)
             return (
                 "call-arity-mismatch",
-                f"Call to `{sig.module}.{sig.qualname}` is missing required positional argument(s): {joined}.",
+                f"Call to `{effective_sig.module}.{effective_sig.qualname}` is missing required positional argument(s): {joined}.",
                 REMEDIATION_ARITY,
             )
 
     if not has_kw_unpack:
         explicit_kw_set = set(explicit_kwargs)
-        missing_kw = sorted(sig.required_kwonly - explicit_kw_set)
+        missing_kw = sorted(effective_sig.required_kwonly - explicit_kw_set)
         if missing_kw:
             joined = ", ".join(f"`{p}`" for p in missing_kw)
             return (
                 "missing-required-kwonly",
-                f"Call to `{sig.module}.{sig.qualname}` is missing required keyword-only argument(s): {joined}.",
+                f"Call to `{effective_sig.module}.{effective_sig.qualname}` is missing required keyword-only argument(s): {joined}.",
                 REMEDIATION_MISSING_KWONLY,
             )
 
     return None
 
 
-def _collect_local_scope_bindings(scope_node: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
-    """收集函式作用域內的參數與區域賦值名稱，避免區域變數遮蔽模組層級匯入時產生誤判。"""
-    bound: set[str] = set()
+def _collect_local_scope_bindings(
+    scope_node: ast.FunctionDef | ast.AsyncFunctionDef,
+    *,
+    module_name: str,
+    is_package_init: bool,
+) -> tuple[set[str], set[str], dict[str, str], dict[str, tuple[str, str]]]:
+    """收集函式作用域內的 global 宣告、區域遮蔽名稱與區域匯入綁定，避免跨作用域污染與錯殺合法呼叫。"""
+    globals_declared: set[str] = set()
+    non_import_locals: set[str] = set()
+    local_import_modules: dict[str, str] = {}
+    local_from_imports: dict[str, tuple[str, str]] = {}
+
     for arg in (
         list(scope_node.args.posonlyargs)
         + list(scope_node.args.args)
         + list(scope_node.args.kwonlyargs)
     ):
-        bound.add(arg.arg)
+        non_import_locals.add(arg.arg)
     if scope_node.args.vararg:
-        bound.add(scope_node.args.vararg.arg)
+        non_import_locals.add(scope_node.args.vararg.arg)
     if scope_node.args.kwarg:
-        bound.add(scope_node.args.kwarg.arg)
+        non_import_locals.add(scope_node.args.kwarg.arg)
 
-    stack: list[ast.AST] = list(scope_node.body)
+    stack: list[ast.AST] = list(reversed(scope_node.body))
     while stack:
         cur = stack.pop()
         if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            bound.add(cur.name)
+            non_import_locals.add(cur.name)
             continue
         if isinstance(cur, ast.Lambda):
             # 巢狀 lambda 內的參數與海象運算子（`:=`）屬於 lambda 自身作用域，不會綁定至外層函式。
             continue
-        if isinstance(cur, ast.Assign):
+        if isinstance(cur, ast.Global):
+            globals_declared.update(cur.names)
+        elif isinstance(cur, ast.Assign):
             for t in cur.targets:
-                _collect_assigned_names(t, bound)
+                _collect_assigned_names(t, non_import_locals)
         elif isinstance(cur, ast.AnnAssign):
-            _collect_assigned_names(cur.target, bound)
+            _collect_assigned_names(cur.target, non_import_locals)
         elif isinstance(cur, ast.NamedExpr):
-            _collect_assigned_names(cur.target, bound)
+            _collect_assigned_names(cur.target, non_import_locals)
         elif isinstance(cur, (ast.For, ast.AsyncFor)):
-            _collect_assigned_names(cur.target, bound)
+            _collect_assigned_names(cur.target, non_import_locals)
         elif isinstance(cur, (ast.With, ast.AsyncWith)):
             for item in cur.items:
                 if item.optional_vars is not None:
-                    _collect_assigned_names(item.optional_vars, bound)
+                    _collect_assigned_names(item.optional_vars, non_import_locals)
         elif isinstance(cur, ast.ExceptHandler) and cur.name:
-            bound.add(cur.name)
-        elif isinstance(cur, (ast.Import, ast.ImportFrom)):
+            non_import_locals.add(cur.name)
+        elif isinstance(cur, ast.Import):
             for alias in cur.names:
-                if alias.name != "*":
-                    bound.add(alias.asname or alias.name.split(".")[0])
+                if alias.asname:
+                    local_import_modules[alias.asname] = alias.name
+                else:
+                    top_name = alias.name.split(".")[0]
+                    local_import_modules[top_name] = top_name
+        elif isinstance(cur, ast.ImportFrom):
+            resolved_mod = _resolve_relative_module(module_name, is_package_init, cur.level, cur.module)
+            if resolved_mod is not None:
+                for alias in cur.names:
+                    if alias.name != "*":
+                        local_name = alias.asname or alias.name
+                        local_from_imports[local_name] = (resolved_mod, alias.name)
         # 注意：Python 3 推導式的 `comprehension.target` 僅活在推導式子作用域，不得收錄至外層函式（但仍向下走訪以捕捉推導式內的 `:=` 海象運算子）。
-        stack.extend(ast.iter_child_nodes(cur))
-    return bound
+        stack.extend(reversed(list(ast.iter_child_nodes(cur))))
+
+    # `global x` 宣告名稱屬於模組層級綁定，不得視為區域遮蔽。
+    non_import_locals -= globals_declared
+    for name in non_import_locals:
+        local_import_modules.pop(name, None)
+        local_from_imports.pop(name, None)
+
+    return globals_declared, non_import_locals, local_import_modules, local_from_imports
 
 
 def _extract_dotted_expr(expr: ast.expr) -> list[str] | None:
@@ -634,15 +899,165 @@ def _extract_dotted_expr(expr: ast.expr) -> list[str] | None:
     return None
 
 
-def _is_mock_patch_call(dotted: list[str]) -> bool:
+def _classify_mock_call(
+    dotted: list[str],
+    *,
+    shadowed: set[str],
+    scoped_import_modules: dict[str, str],
+    scoped_from_imports: dict[str, tuple[str, str]],
+    has_dynamic_exports: bool,
+) -> str | None:
+    """透過當前作用域的匯入表與遮蔽集合識別 mock patch / monkeypatch.setattr，避免誤將 session.patch 等無關呼叫視為 mock。"""
     if not dotted:
-        return False
-    tail = dotted[-1]
-    if tail == "patch" and (len(dotted) == 1 or "mock" in dotted or "unittest" in dotted):
-        return True
+        return None
     if len(dotted) >= 2 and dotted[-2:] == ["monkeypatch", "setattr"]:
-        return True
+        head = dotted[0]
+        if head not in scoped_import_modules and head not in scoped_from_imports:
+            return "monkeypatch_setattr"
+
+    head = dotted[0]
+    if head in shadowed:
+        return None
+
+    if len(dotted) == 1:
+        if head in scoped_from_imports:
+            tmod, tsym = scoped_from_imports[head]
+            if (tmod, tsym) in {("unittest.mock", "patch"), ("mock", "patch")}:
+                return "mock_patch"
+            return None
+        if has_dynamic_exports and head == "patch":
+            return "mock_patch"
+        return None
+
+    if head in scoped_import_modules:
+        resolved_parts = scoped_import_modules[head].split(".") + dotted[1:]
+        if resolved_parts in (["unittest", "mock", "patch"], ["mock", "patch"]):
+            return "mock_patch"
+        return None
+
+    if head in scoped_from_imports:
+        tmod, tsym = scoped_from_imports[head]
+        resolved_parts = tmod.split(".") + [tsym] + dotted[1:]
+        if resolved_parts in (["unittest", "mock", "patch"], ["mock", "patch"]):
+            return "mock_patch"
+        return None
+
+    return None
+
+
+def _mock_call_allows_missing(call_node: ast.Call, mock_kind: str) -> bool:
+    """偵測 patch(..., create=True) 或 monkeypatch.setattr(..., raising=False) 等顯式允許建立缺失屬性的 mock 呼叫。"""
+    if mock_kind == "mock_patch":
+        if len(call_node.args) >= 4:
+            fourth = call_node.args[3]
+            if isinstance(fourth, ast.Constant) and fourth.value is True:
+                return True
+        return any(
+            kw.arg == "create" and isinstance(kw.value, ast.Constant) and kw.value.value is True
+            for kw in call_node.keywords
+        )
+    if mock_kind == "monkeypatch_setattr":
+        if len(call_node.args) >= 3:
+            third = call_node.args[2]
+            if isinstance(third, ast.Constant) and third.value is False:
+                return True
+        return any(
+            kw.arg == "raising" and isinstance(kw.value, ast.Constant) and kw.value.value is False
+            for kw in call_node.keywords
+        )
     return False
+
+
+def _resolve_class_base(
+    modules: dict[str, ModuleInfo],
+    cur_mod: str,
+    base_expr: ast.expr,
+) -> tuple[str, str] | None:
+    info = modules.get(cur_mod)
+    if info is None:
+        return None
+    dotted = _extract_dotted_expr(base_expr)
+    if not dotted:
+        return None
+    if len(dotted) == 1:
+        name = dotted[0]
+        if name == "object" and name not in info.defined_names and name not in info.from_imports:
+            return ("__builtins__", "object")
+        if name in info.from_imports:
+            tmod, tsym, _, _ = info.from_imports[name]
+            if tmod in modules:
+                res = _resolve_exported_symbol(modules, tmod, tsym)
+                return (res[0], res[1]) if res is not None else None
+            return None
+        res = _resolve_exported_symbol(modules, cur_mod, name)
+        return (res[0], res[1]) if res is not None else None
+
+    head = dotted[0]
+    if head in info.import_modules:
+        base_mod = info.import_modules[head]
+        full_parts = base_mod.split(".") + dotted[1:]
+        for split_idx in range(len(full_parts) - 1, 0, -1):
+            cand_mod = ".".join(full_parts[:split_idx])
+            rem_parts = full_parts[split_idx:]
+            if cand_mod in modules and len(rem_parts) == 1:
+                res = _resolve_exported_symbol(modules, cand_mod, rem_parts[0])
+                return (res[0], res[1]) if res is not None else None
+        return None
+
+    if head in info.from_imports and len(dotted) == 2:
+        tmod, tsym, _, _ = info.from_imports[head]
+        cand_submod = f"{tmod}.{tsym}" if tmod != "__init__" else tsym
+        if cand_submod in modules:
+            res = _resolve_exported_symbol(modules, cand_submod, dotted[1])
+            return (res[0], res[1]) if res is not None else None
+    return None
+
+
+def _class_may_have_attr(
+    modules: dict[str, ModuleInfo],
+    mod_name: str,
+    cls_name: str,
+    attr_name: str,
+) -> bool:
+    """沿已索引基底類別檢查屬性是否存在；若任一基底無法靜態解析，保守視為可能存在以避免誤報 stale-mock-target。"""
+    visited: set[tuple[str, str]] = set()
+    stack: list[tuple[str, str]] = [(mod_name, cls_name)]
+    while stack:
+        cm, cc = stack.pop()
+        if (cm, cc) in visited:
+            continue
+        visited.add((cm, cc))
+        if cm == "__builtins__" and cc == "object":
+            if hasattr(object, attr_name):
+                return True
+            continue
+        m_obj = modules.get(cm)
+        if m_obj is None or m_obj.has_dynamic_exports:
+            return True
+        attrs = m_obj.class_Exported_attrs.get(cc)
+        if attrs is None:
+            return True
+        if attr_name in attrs:
+            return True
+        for base_expr in m_obj.class_bases.get(cc, []):
+            resolved_base = _resolve_class_base(modules, cm, base_expr)
+            if resolved_base is None:
+                return True
+            stack.append(resolved_base)
+    return False
+
+
+def _find_package_root(resolved_file: Path, *, stop_at: Path | None = None) -> Path:
+    """沿含 __init__.py 且非符號連結的上層目錄追溯套件根目錄，讓 --file pkg/api.py 保留 pkg.api 完整模組名稱。"""
+    cursor = resolved_file.parent
+    while cursor.parent != cursor:
+        if stop_at is not None and cursor == stop_at:
+            break
+        init_file = cursor / "__init__.py"
+        if cursor.is_symlink() or init_file.is_symlink() or not init_file.is_file():
+            break
+        cursor = cursor.parent
+    return cursor
 
 
 def _parse_git_diff_header_path(raw_after_prefix: str, *, strip_b_prefix: bool) -> str:
@@ -784,7 +1199,7 @@ def _snippet_at(lines: list[str], lineno: int) -> str:
 def _analyze_workspace(
     *,
     scan_dirs: list[tuple[Path, bool]],
-    explicit_files: list[tuple[Path, bool]],
+    explicit_files: list[tuple[Path, bool, Path]],
     display_base: Path,
     tracked_symbols: set[str],
     require_caller_review_in_diff: bool,
@@ -797,6 +1212,7 @@ def _analyze_workspace(
     discovered: list[tuple[Path, Path]] = []
     seen_real_paths: set[Path] = set()
     resolved_display_base = display_base.resolve()
+    known_source_roots: list[Path] = []
 
     for sdir, had_rel_symlink in scan_dirs:
         if had_rel_symlink or sdir.is_symlink():
@@ -815,6 +1231,7 @@ def _analyze_workspace(
             continue
         # 確認目標目錄本身非符號連結後正規化系統前綴（如 macOS /var -> /private/var），確保 relative_to(resolved_display_base) 一致。
         clean_sdir = sdir.resolve()
+        known_source_roots.append(clean_sdir)
 
         # 目錄走訪遇 PermissionError/OSError 必須 fail-closed 回報 unreadable-directory，絕不靜默跳過導致 checkedFiles=0 假通過。
         def handle_walk_error(err: OSError) -> None:
@@ -878,7 +1295,8 @@ def _analyze_workspace(
                     seen_real_paths.add(resolved)
                     discovered.append((resolved, clean_sdir))
 
-    for fpath, had_rel_symlink in explicit_files:
+    pending_explicit: list[tuple[Path, Path, Path]] = []
+    for fpath, had_rel_symlink, file_base in explicit_files:
         if had_rel_symlink or fpath.is_symlink():
             rel = _display_rel(fpath, display_base)
             skipped_symlinks.append(rel)
@@ -896,7 +1314,25 @@ def _analyze_workspace(
         resolved = fpath.resolve()
         if resolved not in seen_real_paths:
             seen_real_paths.add(resolved)
-            discovered.append((resolved, resolved.parent))
+            resolved_fbase = file_base.resolve()
+            stop_at = resolved_fbase if resolved.is_relative_to(resolved_fbase) else None
+            pkg_root = _find_package_root(resolved, stop_at=stop_at)
+            if pkg_root != resolved.parent:
+                known_source_roots.append(pkg_root)
+            pending_explicit.append((resolved, resolved_fbase, pkg_root))
+
+    for resolved, resolved_fbase, pkg_root in pending_explicit:
+        if pkg_root != resolved.parent:
+            sroot = pkg_root
+        else:
+            matching_roots = [r for r in known_source_roots if resolved.is_relative_to(r)]
+            if matching_roots:
+                sroot = max(matching_roots, key=lambda r: len(r.parts))
+            elif resolved.is_relative_to(resolved_fbase):
+                sroot = resolved_fbase
+            else:
+                sroot = resolved.parent
+        discovered.append((resolved, sroot))
 
     modules: dict[str, ModuleInfo] = {}
     checked_files = 0
@@ -905,9 +1341,22 @@ def _analyze_workspace(
         rel = _display_rel(fpath, resolved_display_base)
         try:
             raw = fpath.read_bytes()
+        except OSError as exc:
+            violations.append(
+                ViolationRecord(
+                    rule="unreadable-file",
+                    file=rel,
+                    line=1,
+                    column=1,
+                    message=f"Unable to read Python source file `{rel}`: {exc.strerror or exc}.",
+                    remediation=REMEDIATION_UNREADABLE,
+                )
+            )
+            continue
+        try:
             text = _decode_python_bytes(raw)
             tree = ast.parse(text, filename=rel)
-        except (SyntaxError, UnicodeDecodeError, ValueError, RecursionError, MemoryError) as exc:
+        except (SyntaxError, UnicodeDecodeError, LookupError, ValueError, RecursionError, MemoryError) as exc:
             lineno = getattr(exc, "lineno", 1) or 1
             col = (getattr(exc, "offset", 1) or 1)
             violations.append(
@@ -962,45 +1411,101 @@ def _analyze_workspace(
                     )
                 )
 
-        def visit_ast_container(node: ast.AST, shadowed: set[str], enclosing_class: str | None) -> None:
+        def visit_ast_container(
+            node: ast.AST,
+            shadowed: set[str],
+            enclosing_class: str | None,
+            scoped_import_modules: dict[str, str],
+            scoped_from_imports: dict[str, tuple[str, str]],
+        ) -> None:
             # 走訪 ast.withitem、ast.ExceptHandler、ast.match_case、ast.keyword 等非 stmt/expr 中繼容器節點。
             for child in ast.iter_child_nodes(node):
                 if isinstance(child, ast.stmt):
-                    visit_block([child], shadowed, enclosing_class)
+                    visit_block([child], shadowed, enclosing_class, scoped_import_modules, scoped_from_imports)
                 elif isinstance(child, ast.expr):
-                    visit_expr(child, shadowed, enclosing_class)
+                    visit_expr(child, shadowed, enclosing_class, scoped_import_modules, scoped_from_imports)
                 else:
-                    visit_ast_container(child, shadowed, enclosing_class)
+                    visit_ast_container(child, shadowed, enclosing_class, scoped_import_modules, scoped_from_imports)
 
-        # 2. 遞迴走訪語句與呼叫點，追蹤區域遮蔽變數。
-        def visit_block(nodes: list[ast.stmt], shadowed: set[str], enclosing_class: str | None) -> None:
+        # 2. 遞迴走訪語句與呼叫點，追蹤區域遮蔽變數與函式內區域匯入。
+        def visit_block(
+            nodes: list[ast.stmt],
+            shadowed: set[str],
+            enclosing_class: str | None,
+            scoped_import_modules: dict[str, str],
+            scoped_from_imports: dict[str, tuple[str, str]],
+        ) -> None:
             for stmt in nodes:
                 if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     for dec in stmt.decorator_list:
-                        visit_expr(dec, shadowed, enclosing_class)
+                        visit_expr(dec, shadowed, enclosing_class, scoped_import_modules, scoped_from_imports)
                     for dflt in stmt.args.defaults:
-                        visit_expr(dflt, shadowed, enclosing_class)
+                        visit_expr(dflt, shadowed, enclosing_class, scoped_import_modules, scoped_from_imports)
                     for kwd in stmt.args.kw_defaults:
                         if kwd is not None:
-                            visit_expr(kwd, shadowed, enclosing_class)
-                    inner_shadowed = shadowed | _collect_local_scope_bindings(stmt)
-                    visit_block(stmt.body, inner_shadowed, enclosing_class)
+                            visit_expr(kwd, shadowed, enclosing_class, scoped_import_modules, scoped_from_imports)
+                    if not info.has_future_annotations:
+                        # 未啟用 PEP 563 延遲註記時，Python 於函式建立當下即會在定義處外層作用域求值參數與回傳型別表達式。
+                        all_args = (
+                            list(stmt.args.posonlyargs)
+                            + list(stmt.args.args)
+                            + ([stmt.args.vararg] if stmt.args.vararg else [])
+                            + list(stmt.args.kwonlyargs)
+                            + ([stmt.args.kwarg] if stmt.args.kwarg else [])
+                        )
+                        for arg_node in all_args:
+                            if arg_node.annotation is not None:
+                                visit_expr(arg_node.annotation, shadowed, enclosing_class, scoped_import_modules, scoped_from_imports)
+                        if stmt.returns is not None:
+                            visit_expr(stmt.returns, shadowed, enclosing_class, scoped_import_modules, scoped_from_imports)
+
+                    globals_decl, local_non_imports, fn_imp_mods, fn_from_imps = _collect_local_scope_bindings(
+                        stmt,
+                        module_name=mod_name,
+                        is_package_init=info.is_package_init,
+                    )
+                    inner_shadowed = (shadowed - globals_decl) | local_non_imports
+                    inner_imp_mods = dict(scoped_import_modules)
+                    inner_from_imps = dict(scoped_from_imports)
+                    for gname in globals_decl:
+                        inner_imp_mods.pop(gname, None)
+                        inner_from_imps.pop(gname, None)
+                        if gname in info.import_modules:
+                            inner_imp_mods[gname] = info.import_modules[gname]
+                        if gname in info.from_imports:
+                            tmod, tsym, _, _ = info.from_imports[gname]
+                            inner_from_imps[gname] = (tmod, tsym)
+                    for lname in local_non_imports:
+                        inner_imp_mods.pop(lname, None)
+                        inner_from_imps.pop(lname, None)
+                    for imp_name, mod_target in fn_imp_mods.items():
+                        inner_shadowed.discard(imp_name)
+                        inner_from_imps.pop(imp_name, None)
+                        inner_imp_mods[imp_name] = mod_target
+                    for imp_name, from_target in fn_from_imps.items():
+                        inner_shadowed.discard(imp_name)
+                        inner_imp_mods.pop(imp_name, None)
+                        inner_from_imps[imp_name] = from_target
+
+                    visit_block(stmt.body, inner_shadowed, enclosing_class, inner_imp_mods, inner_from_imps)
                 elif isinstance(stmt, ast.ClassDef):
                     for dec in stmt.decorator_list:
-                        visit_expr(dec, shadowed, enclosing_class)
+                        visit_expr(dec, shadowed, enclosing_class, scoped_import_modules, scoped_from_imports)
                     for base in stmt.bases:
-                        visit_expr(base, shadowed, enclosing_class)
+                        visit_expr(base, shadowed, enclosing_class, scoped_import_modules, scoped_from_imports)
                     for kw in stmt.keywords:
-                        visit_expr(kw.value, shadowed, enclosing_class)
-                    visit_block(stmt.body, shadowed, stmt.name)
+                        visit_expr(kw.value, shadowed, enclosing_class, scoped_import_modules, scoped_from_imports)
+                    visit_block(stmt.body, shadowed, stmt.name, scoped_import_modules, scoped_from_imports)
                 else:
-                    visit_ast_container(stmt, shadowed, enclosing_class)
+                    visit_ast_container(stmt, shadowed, enclosing_class, scoped_import_modules, scoped_from_imports)
 
         def resolve_call_target(
             func_expr: ast.expr,
             shadowed: set[str],
             enclosing_class: str | None,
-        ) -> tuple[str, str, list[CallableSignature]] | None:
+            scoped_import_modules: dict[str, str],
+            scoped_from_imports: dict[str, tuple[str, str]],
+        ) -> tuple[str, str, list[CallableSignature], bool] | None:
             dotted = _extract_dotted_expr(func_expr)
             if not dotted:
                 return None
@@ -1009,24 +1514,28 @@ def _analyze_workspace(
                 name = dotted[0]
                 if name in shadowed:
                     return None
-                if name in info.from_imports:
-                    tmod, tsym, _, _ = info.from_imports[name]
+                if name in scoped_from_imports:
+                    tmod, tsym = scoped_from_imports[name]
                     if tmod in modules:
-                        return _resolve_exported_symbol(modules, tmod, tsym)
+                        res = _resolve_exported_symbol(modules, tmod, tsym)
+                        return (res[0], res[1], res[2], False) if res is not None else None
                     return None
-                return _resolve_exported_symbol(modules, mod_name, name)
+                res = _resolve_exported_symbol(modules, mod_name, name)
+                return (res[0], res[1], res[2], False) if res is not None else None
 
             head = dotted[0]
             if head in {"self", "cls"} and enclosing_class and len(dotted) == 2:
                 qual = f"{enclosing_class}.{dotted[1]}"
-                return _resolve_exported_symbol(modules, mod_name, qual)
+                res = _resolve_exported_symbol(modules, mod_name, qual)
+                # 僅 self.method(...) 綁定實例接收者；cls.method(...) 對一般實例方法不自動綁定 self（@classmethod 則於驗證時自動綁定 cls）。
+                return (res[0], res[1], res[2], head == "self") if res is not None else None
 
             if head in shadowed:
                 return None
 
             # 情況 A：import pkg.mod as alias -> alias.fn(...) 或 import pkg.mod -> pkg.mod.fn(...)
-            if head in info.import_modules:
-                base_mod = info.import_modules[head]
+            if head in scoped_import_modules:
+                base_mod = scoped_import_modules[head]
                 rest = dotted[1:]
                 # 嘗試最長模組前綴匹配
                 full_parts = base_mod.split(".") + rest
@@ -1035,29 +1544,46 @@ def _analyze_workspace(
                     rem_parts = full_parts[split_idx:]
                     if cand_mod in modules and len(rem_parts) in (1, 2):
                         qual = ".".join(rem_parts)
-                        return _resolve_exported_symbol(modules, cand_mod, qual)
+                        res = _resolve_exported_symbol(modules, cand_mod, qual)
+                        return (res[0], res[1], res[2], False) if res is not None else None
                 return None
 
             # 情況 B：from pkg import submod -> submod.fn(...) 或 ClassName.method(...)
-            if head in info.from_imports and len(dotted) == 2:
-                tmod, tsym, _, _ = info.from_imports[head]
+            if head in scoped_from_imports and len(dotted) == 2:
+                tmod, tsym = scoped_from_imports[head]
                 cand_submod = f"{tmod}.{tsym}" if tmod != "__init__" else tsym
                 if cand_submod in modules:
-                    return _resolve_exported_symbol(modules, cand_submod, dotted[1])
+                    res = _resolve_exported_symbol(modules, cand_submod, dotted[1])
+                    return (res[0], res[1], res[2], False) if res is not None else None
                 if tmod in modules:
                     resolved_cls = _resolve_exported_symbol(modules, tmod, tsym)
                     if resolved_cls is not None:
                         real_mod, real_cls, _ = resolved_cls
-                        return _resolve_exported_symbol(modules, real_mod, f"{real_cls}.{dotted[1]}")
+                        res = _resolve_exported_symbol(modules, real_mod, f"{real_cls}.{dotted[1]}")
+                        return (res[0], res[1], res[2], False) if res is not None else None
                 return None
 
             if len(dotted) == 2 and head in info.class_Exported_attrs:
-                return _resolve_exported_symbol(modules, mod_name, f"{head}.{dotted[1]}")
+                res = _resolve_exported_symbol(modules, mod_name, f"{head}.{dotted[1]}")
+                return (res[0], res[1], res[2], False) if res is not None else None
 
             return None
 
-        def check_mock_string_call(call_node: ast.Call, dotted_fn: list[str]) -> None:
-            if not _is_mock_patch_call(dotted_fn) or not call_node.args:
+        def check_mock_string_call(
+            call_node: ast.Call,
+            dotted_fn: list[str],
+            shadowed: set[str],
+            scoped_import_modules: dict[str, str],
+            scoped_from_imports: dict[str, tuple[str, str]],
+        ) -> None:
+            mock_kind = _classify_mock_call(
+                dotted_fn,
+                shadowed=shadowed,
+                scoped_import_modules=scoped_import_modules,
+                scoped_from_imports=scoped_from_imports,
+                has_dynamic_exports=info.has_dynamic_exports,
+            )
+            if mock_kind is None or not call_node.args:
                 return
             first_arg = call_node.args[0]
             if not isinstance(first_arg, ast.Constant) or not isinstance(first_arg.value, str):
@@ -1065,6 +1591,7 @@ def _analyze_workspace(
             target_str = first_arg.value
             if not MOCK_DOTTED_TARGET_RE.match(target_str):
                 return
+            allow_missing = _mock_call_allows_missing(call_node, mock_kind)
             parts = target_str.split(".")
             for split_idx in range(len(parts) - 1, 0, -1):
                 cand_mod = ".".join(parts[:split_idx])
@@ -1074,13 +1601,16 @@ def _analyze_workspace(
                 if len(rem) == 1:
                     attr = rem[0]
                     resolved = _resolve_exported_symbol(modules, cand_mod, attr)
-                    canon_key = f"{cand_mod}:{attr}"
+                    if resolved is not None and resolved[1] != "__module__":
+                        canon_key = f"{resolved[0]}:{resolved[1]}"
+                    else:
+                        canon_key = f"{cand_mod}:{attr}"
                     line = getattr(call_node, "lineno", 1)
                     col = getattr(call_node, "col_offset", 0) + 1
                     mock_edges.setdefault(canon_key, []).append(
                         {"file": info.file_rel, "line": line, "column": col, "target": target_str}
                     )
-                    if resolved is None and not modules[cand_mod].has_dynamic_exports:
+                    if resolved is None and not allow_missing and not modules[cand_mod].has_dynamic_exports:
                         violations.append(
                             ViolationRecord(
                                 rule="stale-mock-target",
@@ -1095,15 +1625,24 @@ def _analyze_workspace(
                     return
                 if len(rem) == 2:
                     cls_name, meth_name = rem[0], rem[1]
-                    mod_obj = modules[cand_mod]
-                    cls_attrs = mod_obj.class_Exported_attrs.get(cls_name)
-                    canon_key = f"{cand_mod}:{cls_name}.{meth_name}"
+                    resolved_cls = _resolve_exported_symbol(modules, cand_mod, cls_name)
+                    if resolved_cls is not None and resolved_cls[1] != "__module__":
+                        real_mod, real_cls, _ = resolved_cls
+                    else:
+                        real_mod, real_cls = cand_mod, cls_name
+                    mod_obj = modules.get(real_mod)
+                    canon_key = f"{real_mod}:{real_cls}.{meth_name}"
                     line = getattr(call_node, "lineno", 1)
                     col = getattr(call_node, "col_offset", 0) + 1
                     mock_edges.setdefault(canon_key, []).append(
                         {"file": info.file_rel, "line": line, "column": col, "target": target_str}
                     )
-                    if cls_attrs is not None and meth_name not in cls_attrs and not mod_obj.has_dynamic_exports:
+                    if (
+                        mod_obj is not None
+                        and real_cls in mod_obj.class_Exported_attrs
+                        and not allow_missing
+                        and not _class_may_have_attr(modules, real_mod, real_cls, meth_name)
+                    ):
                         violations.append(
                             ViolationRecord(
                                 rule="stale-mock-target",
@@ -1111,21 +1650,27 @@ def _analyze_workspace(
                                 line=line,
                                 column=col,
                                 snippet=_snippet_at(info.source_lines, line),
-                                message=f"Mock target `{target_str}` references missing attribute `{meth_name}` on `{cls_name}` in `{mod_obj.file_rel}`.",
+                                message=f"Mock target `{target_str}` references missing attribute `{meth_name}` on `{real_cls}` in `{mod_obj.file_rel}`.",
                                 remediation=REMEDIATION_STALE_MOCK,
                             )
                         )
                     return
 
-        def visit_expr(expr: ast.expr, shadowed: set[str], enclosing_class: str | None) -> None:
+        def visit_expr(
+            expr: ast.expr,
+            shadowed: set[str],
+            enclosing_class: str | None,
+            scoped_import_modules: dict[str, str],
+            scoped_from_imports: dict[str, tuple[str, str]],
+        ) -> None:
             if isinstance(expr, ast.Call):
                 dotted_fn = _extract_dotted_expr(expr.func)
                 if dotted_fn:
-                    check_mock_string_call(expr, dotted_fn)
+                    check_mock_string_call(expr, dotted_fn, shadowed, scoped_import_modules, scoped_from_imports)
 
-                resolved = resolve_call_target(expr.func, shadowed, enclosing_class)
+                resolved = resolve_call_target(expr.func, shadowed, enclosing_class, scoped_import_modules, scoped_from_imports)
                 if resolved is not None:
-                    def_mod, def_qual, sigs = resolved
+                    def_mod, def_qual, sigs, bind_receiver = resolved
                     canon_key = f"{def_mod}:{def_qual}"
                     line = getattr(expr, "lineno", 1)
                     col = getattr(expr, "col_offset", 0) + 1
@@ -1136,7 +1681,7 @@ def _analyze_workspace(
                         first_err: tuple[str, str, str] | None = None
                         matched_any = False
                         for candidate_sig in sigs:
-                            err = _validate_call_against_single_sig(expr, candidate_sig)
+                            err = _validate_call_against_single_sig(expr, candidate_sig, bind_receiver=bind_receiver)
                             if err is None:
                                 matched_any = True
                                 break
@@ -1158,42 +1703,55 @@ def _analyze_workspace(
 
             if isinstance(expr, ast.Lambda):
                 for dflt in expr.args.defaults:
-                    visit_expr(dflt, shadowed, enclosing_class)
+                    visit_expr(dflt, shadowed, enclosing_class, scoped_import_modules, scoped_from_imports)
                 for kwd in expr.args.kw_defaults:
                     if kwd is not None:
-                        visit_expr(kwd, shadowed, enclosing_class)
-                lam_shadow = shadowed | {a.arg for a in expr.args.posonlyargs + expr.args.args + expr.args.kwonlyargs}
+                        visit_expr(kwd, shadowed, enclosing_class, scoped_import_modules, scoped_from_imports)
+                lam_params = {a.arg for a in expr.args.posonlyargs + expr.args.args + expr.args.kwonlyargs}
                 if expr.args.vararg:
-                    lam_shadow.add(expr.args.vararg.arg)
+                    lam_params.add(expr.args.vararg.arg)
                 if expr.args.kwarg:
-                    lam_shadow.add(expr.args.kwarg.arg)
-                visit_expr(expr.body, lam_shadow, enclosing_class)
+                    lam_params.add(expr.args.kwarg.arg)
+                lam_shadow = shadowed | lam_params
+                lam_imp_mods = {k: v for k, v in scoped_import_modules.items() if k not in lam_params}
+                lam_from_imps = {k: v for k, v in scoped_from_imports.items() if k not in lam_params}
+                visit_expr(expr.body, lam_shadow, enclosing_class, lam_imp_mods, lam_from_imps)
                 return
 
             if isinstance(expr, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
                 # Python 3 推導式首個 generator.iter 在外層作用域求值，而 generator.target 僅在後續 ifs、次級 generators 與主體運算式內生效。
                 comp_shadow = set(shadowed)
+                comp_imp_mods = dict(scoped_import_modules)
+                comp_from_imps = dict(scoped_from_imports)
                 for idx, gen in enumerate(expr.generators):
-                    iter_shadow = shadowed if idx == 0 else comp_shadow
-                    visit_expr(gen.iter, iter_shadow, enclosing_class)
-                    _collect_assigned_names(gen.target, comp_shadow)
+                    if idx == 0:
+                        visit_expr(gen.iter, shadowed, enclosing_class, scoped_import_modules, scoped_from_imports)
+                    else:
+                        visit_expr(gen.iter, comp_shadow, enclosing_class, comp_imp_mods, comp_from_imps)
+                    newly_bound: set[str] = set()
+                    _collect_assigned_names(gen.target, newly_bound)
+                    comp_shadow.update(newly_bound)
+                    for bname in newly_bound:
+                        comp_imp_mods.pop(bname, None)
+                        comp_from_imps.pop(bname, None)
                     for if_expr in gen.ifs:
-                        visit_expr(if_expr, comp_shadow, enclosing_class)
+                        visit_expr(if_expr, comp_shadow, enclosing_class, comp_imp_mods, comp_from_imps)
                 if isinstance(expr, ast.DictComp):
-                    visit_expr(expr.key, comp_shadow, enclosing_class)
-                    visit_expr(expr.value, comp_shadow, enclosing_class)
+                    visit_expr(expr.key, comp_shadow, enclosing_class, comp_imp_mods, comp_from_imps)
+                    visit_expr(expr.value, comp_shadow, enclosing_class, comp_imp_mods, comp_from_imps)
                 else:
-                    visit_expr(expr.elt, comp_shadow, enclosing_class)
+                    visit_expr(expr.elt, comp_shadow, enclosing_class, comp_imp_mods, comp_from_imps)
                 return
 
             for child in ast.iter_child_nodes(expr):
                 if isinstance(child, ast.expr):
-                    visit_expr(child, shadowed, enclosing_class)
+                    visit_expr(child, shadowed, enclosing_class, scoped_import_modules, scoped_from_imports)
                 elif isinstance(child, ast.keyword):
-                    visit_expr(child.value, shadowed, enclosing_class)
+                    visit_expr(child.value, shadowed, enclosing_class, scoped_import_modules, scoped_from_imports)
 
         try:
-            visit_block(info.tree.body, set(), None)
+            mod_from_imports = {k: (v[0], v[1]) for k, v in info.from_imports.items()}
+            visit_block(info.tree.body, set(), None, dict(info.import_modules), mod_from_imports)
         except (RecursionError, MemoryError) as exc:
             violations.append(
                 ViolationRecord(
@@ -1575,14 +2133,14 @@ def main(argv: list[str] | None = None) -> int:
                 config_error="`--require-caller-review-in-diff` requires `--diff <path>` or `--stdin-diff`.",
             )
             return 2
-    except ValueError as exc:
+    except (OSError, ValueError) as exc:
         _emit_report(
             as_json=as_json,
             ok=False,
             checked_files=0,
             skipped_symlinks=[],
             violations=[],
-            config_error=str(exc),
+            config_error=f"Failed to read diff file: {exc}" if isinstance(exc, OSError) else str(exc),
         )
         return 2
 
@@ -1614,7 +2172,7 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         scan_dirs.append((p, had_sym))
 
-    explicit_files: list[tuple[Path, bool]] = []
+    explicit_files: list[tuple[Path, bool, Path]] = []
     for raw_file, file_base in file_entries:
         had_sym = _has_symlink_component_under_base(raw_file, file_base)
         p = Path(raw_file)
@@ -1640,7 +2198,7 @@ def main(argv: list[str] | None = None) -> int:
                 config_error=f"`--file` target is not a regular file: {raw_file}",
             )
             return 2
-        explicit_files.append((p, had_sym))
+        explicit_files.append((p, had_sym, file_base))
 
     verified_norm = {Path(v).as_posix() for v in verified_caller_strs}
     try:

@@ -21,7 +21,7 @@ Every file in this directory has **zero external package dependencies** and **ze
 Copy a single starter into your target project (replace `/path/to/project` with your repository path):
 
 ```sh
-mkdir -p /path/to/project/scripts/invariants
+mkdir -p /path/to/project/scripts/invariants /path/to/project/docs
 
 # Pick only what your stack uses:
 cp templates/invariants/ts-no-type-assertions.mjs /path/to/project/scripts/invariants/
@@ -58,7 +58,7 @@ python3 scripts/invariants/py-call-graph-impact.py \
   --json
 
 # 5. Or run multiple copied starters together from an explicit suite manifest
-node scripts/invariants/run-invariants.mjs --config scripts/invariants/invariants.json --json
+node scripts/invariants/run-invariants.mjs --config scripts/invariants/invariants.json --base-dir . --json
 ```
 
 ## Exit Code & JSON Remediation Contract

@@ -237,58 +237,6 @@ export function main(argv = process.argv.slice(2)) {
   }
 
   const absConfig = path.resolve(process.cwd(), parsed.configPath);
-  let cfgLstat;
-  try {
-    cfgLstat = fs.lstatSync(absConfig);
-  } catch {
-    emitReport({
-      asJson,
-      ok: false,
-      checkedFiles: 0,
-      skippedSymlinks: [],
-      steps: [],
-      violations: [],
-      configError: `Config file does not exist: ${parsed.configPath}`,
-    });
-    return 2;
-  }
-
-  if (cfgLstat.isSymbolicLink()) {
-    const relCfg = toPosixRelative(absConfig, process.cwd());
-    emitReport({
-      asJson,
-      ok: false,
-      checkedFiles: 0,
-      skippedSymlinks: [relCfg],
-      steps: [],
-      violations: [
-        {
-          rule: 'symlink-rejected',
-          file: relCfg,
-          line: 1,
-          column: 1,
-          snippet: '',
-          message: `Refusing to load symlinked invariant suite config \`${relCfg}\`.`,
-          remediation: REMEDIATION_SYMLINK,
-        },
-      ],
-    });
-    return 1;
-  }
-
-  if (!cfgLstat.isFile()) {
-    emitReport({
-      asJson,
-      ok: false,
-      checkedFiles: 0,
-      skippedSymlinks: [],
-      steps: [],
-      violations: [],
-      configError: `Config path is not a regular file: ${parsed.configPath}`,
-    });
-    return 2;
-  }
-
   const resolvedBaseDir = parsed.baseDir
     ? path.resolve(process.cwd(), parsed.baseDir)
     : path.dirname(absConfig);
@@ -341,6 +289,80 @@ export function main(argv = process.argv.slice(2)) {
       steps: [],
       violations: [],
       configError: `Base path is not a directory: ${resolvedBaseDir}`,
+    });
+    return 2;
+  }
+
+  // 先驗證所選 baseDir 內的每一層設定檔父目錄皆不含符號連結且未逃逸邊界，再讀取 manifest；不會誤殺工作區外層的系統目錄符號連結（如 /var -> /private/var）。
+  const realBaseDir = fs.realpathSync(resolvedBaseDir);
+  const relConfigFromAbs = path.relative(path.resolve(resolvedBaseDir), absConfig);
+  const relConfigFromReal = path.relative(realBaseDir, absConfig);
+  const configRelForBoundary = !isPathOutsideBase(relConfigFromAbs)
+    ? relConfigFromAbs
+    : !isPathOutsideBase(relConfigFromReal)
+      ? relConfigFromReal
+      : null;
+
+  const configCheck =
+    configRelForBoundary === null
+      ? { kind: 'escaped', display: toPosixRelative(absConfig, resolvedBaseDir), absPath: absConfig }
+      : inspectBoundaryPath(configRelForBoundary, resolvedBaseDir);
+
+  if (configCheck.kind === 'missing') {
+    emitReport({
+      asJson,
+      ok: false,
+      checkedFiles: 0,
+      skippedSymlinks: [],
+      steps: [],
+      violations: [],
+      configError: `Config file does not exist: ${parsed.configPath}`,
+    });
+    return 2;
+  }
+  if (configCheck.kind === 'escaped') {
+    emitReport({
+      asJson,
+      ok: false,
+      checkedFiles: 0,
+      skippedSymlinks: [],
+      steps: [],
+      violations: [],
+      configError: `Config path escapes baseDir boundary: ${parsed.configPath}`,
+    });
+    return 2;
+  }
+  if (configCheck.kind === 'symlink') {
+    emitReport({
+      asJson,
+      ok: false,
+      checkedFiles: 0,
+      skippedSymlinks: [configCheck.display],
+      steps: [],
+      violations: [
+        {
+          rule: 'symlink-rejected',
+          file: configCheck.display,
+          line: 1,
+          column: 1,
+          snippet: '',
+          message: `Refusing to load symlinked invariant suite config \`${configCheck.display}\`.`,
+          remediation: REMEDIATION_SYMLINK,
+        },
+      ],
+    });
+    return 1;
+  }
+
+  if (!configCheck.stat.isFile()) {
+    emitReport({
+      asJson,
+      ok: false,
+      checkedFiles: 0,
+      skippedSymlinks: [],
+      steps: [],
+      violations: [],
+      configError: `Config path is not a regular file: ${parsed.configPath}`,
     });
     return 2;
   }
@@ -700,12 +722,14 @@ export function main(argv = process.argv.slice(2)) {
   for (const step of validatedSteps) {
     const executable = step.runtime === 'node' ? process.execPath : step.runtime;
     const finalArgs = step.args.includes('--json') ? step.args : [...step.args, '--json'];
-    // 固定將絕對腳本路徑置於首位並設 shell: false，避免執行期選項注入或 shell 展開。
+    // 固定將絕對腳本路徑置於首位並設 shell: false，避免執行期選項注入或 shell 展開；
+    // 逾時時改以不可被忽略的 SIGKILL 終止，防止子行程攔截 SIGTERM 導致整個 runner 無限阻塞。
     const proc = spawnSync(executable, [step.scriptAbs, ...finalArgs], {
       cwd: step.cwdAbs,
       encoding: 'utf8',
       shell: false,
       timeout: step.timeoutMs,
+      killSignal: 'SIGKILL',
       maxBuffer: MAX_CHILD_BUFFER_BYTES,
     });
 
@@ -765,25 +789,30 @@ export function main(argv = process.argv.slice(2)) {
       }
     }
 
-    const childViolations =
-      childPayload !== null && Array.isArray(childPayload.violations)
-        ? childPayload.violations.map((v) => normalizeChildViolation(v, step.scriptDisplay, step.id))
-        : [];
+    const hasValidViolationsArray = childPayload !== null && Array.isArray(childPayload.violations);
+    const childViolations = hasValidViolationsArray
+      ? childPayload.violations.map((v) => normalizeChildViolation(v, step.scriptDisplay, step.id))
+      : [];
 
     const stepPassed =
       proc.status === 0 &&
       childPayload !== null &&
       childPayload.ok === true &&
+      hasValidViolationsArray &&
       childViolations.length === 0;
 
     if (!stepPassed && childViolations.length === 0) {
+      const detailReason =
+        proc.status === 0 && !hasValidViolationsArray
+          ? 'returned malformed JSON payload (missing array `violations`)'
+          : `failed (exit ${proc.status}) without structured violation entries`;
       allViolations.push({
         rule: `${step.id}:step-failed`,
         file: step.scriptDisplay,
         line: 1,
         column: 1,
         snippet: '',
-        message: `Invariant step \`${step.id}\` failed (exit ${proc.status}) without structured violation entries.`,
+        message: `Invariant step \`${step.id}\` ${detailReason}.`,
         remediation: REMEDIATION_STEP_FAILURE,
       });
     } else {

@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -462,6 +463,103 @@ class TsNoTypeAssertionsTemplateTests(unittest.TestCase):
         )
 
 
+    def test_flags_as_identifier_and_generic_callable_assertion_targets(self) -> None:
+        # #11: identifier named `as` as assertion operand; #12: generic callable `<T>() => T` target.
+        bad = self.workdir / "as_ident_and_generic.ts"
+        bad.write_text(
+            "\n".join(
+                [
+                    "const as = 1;",
+                    "const x = as as number;",
+                    "const y = 10 * as as number;",
+                    "const f = (() => 1) as <T>() => T;",
+                    "export default as as number;",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        proc, payload = self.run_checker(str(bad))
+        self.assertEqual(proc.returncode, 1)
+        violations = assert_valid_json_report(
+            self, payload, expected_invariant="ts-no-type-assertions", expected_ok=False
+        )
+        self.assertEqual([v["line"] for v in violations], [2, 3, 4, 5])
+
+        # Valid uses of `as` identifier/method/generic method must pass cleanly.
+        clean = self.workdir / "clean_as_uses.ts"
+        clean.write_text(
+            "\n".join(
+                [
+                    'import * as as from "node:path";',
+                    'export * as asNs from "node:path";',
+                    "const asVal = 1;",
+                    "const ratio = asVal / 2;",
+                    "class Holder {",
+                    "  x = 1",
+                    "  public async as<T>(v: T): Promise<T> { return v; }",
+                    "}",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        ok_proc, ok_payload = self.run_checker(str(clean))
+        self.assertEqual(ok_proc.returncode, 0, ok_proc.stderr)
+        assert_valid_json_report(
+            self, ok_payload, expected_invariant="ts-no-type-assertions", expected_ok=True
+        )
+
+    def test_decodes_unquoted_supplementary_unicode_diff_paths(self) -> None:
+        # #13: Git core.quotePath=false emits raw astral characters inside C-quoted headers.
+        diff_text = "\n".join(
+            [
+                'diff --git "a/😀\\".ts" "b/😀\\".ts"',
+                "new file mode 100644",
+                '--- /dev/null',
+                '+++ "b/😀\\".ts"',
+                "@@ -0,0 +1,2 @@",
+                "+const raw: unknown = 1;",
+                "+const n = raw as number;",
+            ]
+        )
+        proc, payload = self.run_checker("--stdin-diff", stdin_text=diff_text)
+        self.assertEqual(proc.returncode, 1)
+        violations = assert_valid_json_report(
+            self, payload, expected_invariant="ts-no-type-assertions", expected_ok=False
+        )
+        self.assertEqual(len(violations), 1)
+        self.assertEqual(violations[0]["file"], '😀".ts')
+        self.assertEqual(violations[0]["line"], 2)
+
+    def test_contextual_of_division_and_asi_block_do_not_hide_assertions(self) -> None:
+        # #14 (sibling) & #16 (sibling): `of` variable division and `raw as (number)\n{ ... }`.
+        bad = self.workdir / "of_and_asi_block.ts"
+        bad.write_text(
+            "\n".join(
+                [
+                    "const of = 10;",
+                    "const raw: unknown = 2;",
+                    "const x = of / (raw as number) / 2;",
+                    "async function g() {",
+                    "  for (let i = await of / (raw as number) / 2; i < 1; i++) {}",
+                    "  for (const item of await of / (raw as number) / 2) { void item; }",
+                    "}",
+                    "const y = raw as (number)",
+                    "{ console.log(y); }",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        proc, payload = self.run_checker(str(bad))
+        self.assertEqual(proc.returncode, 1)
+        violations = assert_valid_json_report(
+            self, payload, expected_invariant="ts-no-type-assertions", expected_ok=False
+        )
+        self.assertEqual([v["line"] for v in violations], [3, 5, 6, 8])
+
+
 @unittest.skipUnless(NODE_BIN is not None, "Node.js >= 18 is required to execute .mjs invariant templates")
 class TsPureCoreBoundaryTemplateTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -824,6 +922,137 @@ class TsPureCoreBoundaryTemplateTests(unittest.TestCase):
         self.assertEqual([v["line"] for v in rem_violations], [2, 3, 4])
 
 
+    def test_contextual_of_division_and_asi_block_do_not_hide_side_effects(self) -> None:
+        # #14 & #16: contextual `of` division and `fetch("x")\n{}` ASI separate block.
+        (self.pure_dir / "bad.ts").write_text(
+            "\n".join(
+                [
+                    "const of = 4;",
+                    'const n = of / fetch("x") / 2;',
+                    "async function run() {",
+                    '  for (let i = await of / fetch("x") / 2; i < 1; i++) {}',
+                    '  for (const item of await of / fetch("x") / 2) { void item; }',
+                    "}",
+                    'fetch("x")',
+                    "{}",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        proc, payload = self.run_checker("--pure-dir", str(self.pure_dir))
+        self.assertEqual(proc.returncode, 1)
+        violations = assert_valid_json_report(
+            self, payload, expected_invariant="ts-pure-core-boundary", expected_ok=False
+        )
+        self.assertEqual([v["line"] for v in violations], [2, 4, 5, 7])
+        self.assertTrue(all(v["rule"] == "forbidden-global" for v in violations))
+
+        # True `for...of` regex literal must still be parsed as regex without crashing/false flags.
+        (self.pure_dir / "bad.ts").unlink()
+        (self.pure_dir / "clean_for_of.ts").write_text(
+            "\n".join(
+                [
+                    'for (const m of [/fetch\\("x"\\)/, /process\\.env/]) { void m; }',
+                    'for (const ch of "abc") { void ch; }',
+                    "const obj = { fetch(url: string) { return url; } };",
+                    "class Client {",
+                    "  x = 1",
+                    "  fetch(url: string) { return url; }",
+                    "}",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        ok_proc, ok_payload = self.run_checker("--pure-dir", str(self.pure_dir))
+        self.assertEqual(ok_proc.returncode, 0, ok_proc.stderr)
+        assert_valid_json_report(
+            self, ok_payload, expected_invariant="ts-pure-core-boundary", expected_ok=True
+        )
+
+    def test_preserves_dot_slash_relative_forbidden_import_target_across_subdirs(self) -> None:
+        # #15: `./adapters` normalized to `adapters` must still match `../adapters/db.js` from subdir.
+        adapters = self.pure_dir / "adapters"
+        adapters.mkdir()
+        (adapters / "db.ts").write_text("export const db = 1;\n", encoding="utf-8")
+
+        sub = self.pure_dir / "sub"
+        sub.mkdir()
+        (sub / "index.ts").write_text(
+            'import { db } from "../adapters/db.js";\nexport { db };\n',
+            encoding="utf-8",
+        )
+        # Same-named subdir under `sub/adapters` should NOT match `./adapters` (which means `<pure_dir>/adapters`).
+        sub_adapters = sub / "adapters"
+        sub_adapters.mkdir()
+        (sub_adapters / "local.ts").write_text("export const ok = 1;\n", encoding="utf-8")
+        (sub / "clean.ts").write_text(
+            'import { ok } from "./adapters/local.js";\nexport { ok };\n',
+            encoding="utf-8",
+        )
+
+        proc, payload = self.run_checker(
+            "--pure-dir", str(self.pure_dir), "--forbidden-imports", "./adapters"
+        )
+        self.assertEqual(proc.returncode, 1)
+        violations = assert_valid_json_report(
+            self, payload, expected_invariant="ts-pure-core-boundary", expected_ok=False
+        )
+        self.assertEqual(len(violations), 1)
+        self.assertEqual(violations[0]["rule"], "forbidden-import")
+        self.assertTrue(str(violations[0]["file"]).endswith("sub/index.ts"))
+
+    def test_excludes_methods_and_interface_members_named_import(self) -> None:
+        # #17: methods and interface/type members named `import(...)` are allowed; real dynamic import is flagged.
+        (self.pure_dir / "ports.ts").write_text(
+            "\n".join(
+                [
+                    "export interface ModulePort {",
+                    "  import(name: string): unknown;",
+                    "}",
+                    "export type PortAlias = {",
+                    "  import(name: string): unknown",
+                    "};",
+                    "export const port = {",
+                    "  import(name: string) { return name; },",
+                    "};",
+                    "export class Loader {",
+                    "  import(name: string) { return name; }",
+                    "}",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        ok_proc, ok_payload = self.run_checker("--pure-dir", str(self.pure_dir))
+        self.assertEqual(ok_proc.returncode, 0, ok_proc.stderr)
+        assert_valid_json_report(
+            self, ok_payload, expected_invariant="ts-pure-core-boundary", expected_ok=True
+        )
+
+        (self.pure_dir / "real_dynamic.ts").write_text(
+            "\n".join(
+                [
+                    "export const holder = {",
+                    "  import(name: string) { return name; },",
+                    "  load(name: string) { return import(name); },",
+                    "};",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        bad_proc, bad_payload = self.run_checker("--pure-dir", str(self.pure_dir))
+        self.assertEqual(bad_proc.returncode, 1)
+        violations = assert_valid_json_report(
+            self, bad_payload, expected_invariant="ts-pure-core-boundary", expected_ok=False
+        )
+        self.assertEqual(len(violations), 1)
+        self.assertEqual(violations[0]["rule"], "non-literal-dynamic-import")
+        self.assertEqual(violations[0]["line"], 3)
+
+
 class PyImportBoundaryTemplateTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -835,9 +1064,12 @@ class PyImportBoundaryTemplateTests(unittest.TestCase):
         self.pure_dir = self.workdir / "pkg" / "core"
         (self.pure_dir / "sub").mkdir(parents=True)
 
-    def run_cli(self, *args: str) -> tuple[subprocess.CompletedProcess[str], dict[str, object]]:
+    def run_cli(
+        self, *args: str, cwd: Path | None = None
+    ) -> tuple[subprocess.CompletedProcess[str], dict[str, object]]:
         proc = subprocess.run(
             [sys.executable, str(self.copied_script), "--json", *args],
+            cwd=cwd or self.workdir,
             text=True,
             capture_output=True,
             check=False,
@@ -1261,6 +1493,341 @@ class PyImportBoundaryTemplateTests(unittest.TestCase):
         )
         self.assertEqual([v["line"] for v in violations], [4, 5, 6])
         self.assertTrue(all(v["rule"] == "forbidden-import" for v in violations))
+
+
+    def test_thread2_deferred_function_global_bindings_do_not_pollute_module_or_siblings(
+        self,
+    ) -> None:
+        # 未執行的函式內 `global open; open = str` 與 `global send; from safe import safe as send` 不得污染模組狀態或兄弟函式。
+        (self.pure_dir / "deferred_pollution.py").write_text(
+            "\n".join(
+                [
+                    "from custom_rpc import send",
+                    "",
+                    "def unused_local():",
+                    "    global open",
+                    "    open = str",
+                    "",
+                    "def unused_alias():",
+                    "    global send",
+                    "    from safe_mod import safe as send",
+                    "",
+                    "def sibling():",
+                    "    return open('sib.txt')",
+                    "",
+                    "open('top.txt')",
+                    "send('msg')",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        proc, payload = self.run_cli(
+            "--pure-dir",
+            str(self.pure_dir),
+            "--forbid-call",
+            "custom_rpc.send",
+        )
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        violations = payload["violations"]
+        assert isinstance(violations, list)
+        self.assertEqual([v["line"] for v in violations], [12, 14, 15])
+        self.assertTrue(all(v["rule"] == "forbidden-call" for v in violations))
+
+    def test_thread3_allowlist_applies_before_stripping_builtins_on_uncalled_reference(
+        self,
+    ) -> None:
+        # `--allow-module builtins --allow-call builtins.open` 應同時放行呼叫與未呼叫之別名參考。
+        (self.pure_dir / "allowed_ref.py").write_text(
+            "\n".join(
+                [
+                    "from builtins import open as loader",
+                    "copy = loader",
+                    "copy('ok.txt')",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        ok_proc, ok_payload = self.run_cli(
+            "--pure-dir",
+            str(self.pure_dir),
+            "--allow-module",
+            "builtins",
+            "--allow-call",
+            "builtins.open",
+        )
+        self.assertEqual(ok_proc.returncode, 0, ok_proc.stdout + ok_proc.stderr)
+        self.assertIs(ok_payload.get("ok"), True)
+
+        # 未放行 `builtins.open` 時，未呼叫別名參考（line 2）即須攔截。
+        bad_proc, bad_payload = self.run_cli(
+            "--pure-dir",
+            str(self.pure_dir),
+            "--allow-module",
+            "builtins",
+        )
+        self.assertEqual(bad_proc.returncode, 1)
+        violations = bad_payload["violations"]
+        assert isinstance(violations, list)
+        self.assertEqual([v["line"] for v in violations], [2])
+
+    def test_thread4_custom_rules_match_resolved_relative_imports_while_preserving_pkg_http(
+        self,
+    ) -> None:
+        pkg_dir = self.workdir / "relpkg"
+        pkg_dir.mkdir()
+        (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
+        (pkg_dir / "adapters.py").write_text("def send(x): return x\n", encoding="utf-8")
+        (pkg_dir / "http.py").write_text("STATUS_OK = 200\n", encoding="utf-8")
+        (pkg_dir / "service.py").write_text(
+            "\n".join(
+                [
+                    "from .adapters import send",
+                    "from .http import STATUS_OK",
+                    "send('x')",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        # 無論 `--pure-dir relpkg` 或 `--pure-file relpkg/service.py`，皆須命中自訂模組與呼叫規則，同時放行 `relpkg.http`。
+        for target_flag in ("--pure-dir", "--pure-file"):
+            target_arg = "relpkg" if target_flag == "--pure-dir" else "relpkg/service.py"
+            mod_proc, mod_payload = self.run_cli(
+                target_flag,
+                target_arg,
+                "--forbid-module",
+                "relpkg.adapters",
+            )
+            self.assertEqual(mod_proc.returncode, 1, mod_proc.stdout + mod_proc.stderr)
+            mod_violations = mod_payload["violations"]
+            assert isinstance(mod_violations, list)
+            self.assertEqual(len(mod_violations), 1)
+            self.assertEqual(mod_violations[0]["rule"], "forbidden-import")
+            self.assertEqual(mod_violations[0]["line"], 1)
+
+            call_proc, call_payload = self.run_cli(
+                target_flag,
+                target_arg,
+                "--forbid-call",
+                "relpkg.adapters.send",
+            )
+            self.assertEqual(call_proc.returncode, 1, call_proc.stdout + call_proc.stderr)
+            call_violations = call_payload["violations"]
+            assert isinstance(call_violations, list)
+            self.assertEqual(len(call_violations), 1)
+            self.assertEqual(call_violations[0]["rule"], "forbidden-call")
+            self.assertEqual(call_violations[0]["line"], 3)
+
+    def test_thread5_deferred_function_resolves_later_module_imports_and_keeps_definition_context(
+        self,
+    ) -> None:
+        # 函式本體應於模組匯入索引後再檢查，而裝飾器與預設參數維持在定義當下作用域求值。
+        (self.pure_dir / "forward_import.py").write_text(
+            "\n".join(
+                [
+                    "def wrap(fn):",
+                    "    return fn",
+                    "",
+                    "@wrap",
+                    "def send_it(bad_default=open):",
+                    "    return send('x')",
+                    "",
+                    "open = str",
+                    "from custom_rpc import send",
+                    "send_it()",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        proc, payload = self.run_cli(
+            "--pure-dir",
+            str(self.pure_dir),
+            "--forbid-call",
+            "custom_rpc.send",
+        )
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        violations = payload["violations"]
+        assert isinstance(violations, list)
+        self.assertEqual([v["line"] for v in violations], [5, 6])
+        self.assertTrue(all(v["rule"] == "forbidden-call" for v in violations))
+
+    def test_thread6_bare_annassign_at_module_or_class_or_parenthesized_local_does_not_shadow(
+        self,
+    ) -> None:
+        (self.pure_dir / "ann_no_value.py").write_text(
+            "\n".join(
+                [
+                    "open: object",
+                    "A = open('m.txt')",
+                    "",
+                    "def paren_local():",
+                    "    (open): object",
+                    "    return open('p.txt')",
+                    "",
+                    "def real_local():",
+                    "    open: object",
+                    "    return open('l.txt')",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        proc, payload = self.run_cli("--pure-dir", str(self.pure_dir))
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        violations = payload["violations"]
+        assert isinstance(violations, list)
+        self.assertEqual([v["line"] for v in violations], [2, 6])
+
+    def test_thread7_forbidden_builtin_attribute_used_as_value_is_caught_unless_allow_call(
+        self,
+    ) -> None:
+        (self.pure_dir / "attr_value.py").write_text(
+            "\n".join(
+                [
+                    "import builtins as b",
+                    "loader = b.open",
+                    "loader('x')",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        bad_proc, bad_payload = self.run_cli(
+            "--pure-dir",
+            str(self.pure_dir),
+            "--allow-module",
+            "builtins",
+        )
+        self.assertEqual(bad_proc.returncode, 1, bad_proc.stdout + bad_proc.stderr)
+        violations = bad_payload["violations"]
+        assert isinstance(violations, list)
+        self.assertEqual([v["line"] for v in violations], [2])
+        self.assertEqual(violations[0]["rule"], "forbidden-call")
+
+        ok_proc, ok_payload = self.run_cli(
+            "--pure-dir",
+            str(self.pure_dir),
+            "--allow-module",
+            "builtins",
+            "--allow-call",
+            "builtins.open",
+        )
+        self.assertEqual(ok_proc.returncode, 0, ok_proc.stdout + ok_proc.stderr)
+        self.assertIs(ok_payload.get("ok"), True)
+
+    def test_thread8_with_async_with_target_binding_and_delete_unbinding(self) -> None:
+        (self.pure_dir / "with_ok.py").write_text(
+            "\n".join(
+                [
+                    "from contextlib import nullcontext",
+                    "",
+                    "with nullcontext(str) as open:",
+                    "    value = open('x')",
+                    "",
+                    "async def afn():",
+                    "    async with nullcontext(str) as eval:",
+                    "        return eval('1')",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        ok_proc, ok_payload = self.run_cli("--pure-dir", str(self.pure_dir))
+        self.assertEqual(ok_proc.returncode, 0, ok_proc.stdout + ok_proc.stderr)
+        self.assertIs(ok_payload.get("ok"), True)
+
+        # `context_expr` 應先於 `optional_vars` 求值，且 `del` 後不得保留遮蔽。
+        (self.pure_dir / "with_bad.py").write_text(
+            "\n".join(
+                [
+                    "from contextlib import nullcontext",
+                    "with nullcontext(open) as open:",
+                    "    pass",
+                    "del open",
+                    "open('x')",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        bad_proc, bad_payload = self.run_cli("--pure-dir", str(self.pure_dir))
+        self.assertEqual(bad_proc.returncode, 1)
+        violations = bad_payload["violations"]
+        assert isinstance(violations, list)
+        self.assertEqual([v["line"] for v in violations], [2, 5])
+
+    def test_thread9_conditional_and_empty_loop_preserve_unbound_and_alias_paths(self) -> None:
+        (self.pure_dir / "paths.py").write_text(
+            "\n".join(
+                [
+                    "if False:",
+                    "    open = str",
+                    "open('if_false')",
+                    "",
+                    "for eval in []:",
+                    "    pass",
+                    "eval('empty_for')",
+                    "",
+                    "while False:",
+                    "    exec = str",
+                    "exec('while_false')",
+                    "",
+                    "try:",
+                    "    compile = str",
+                    "except Exception:",
+                    "    pass",
+                    "compile('try_partial', '', 'eval')",
+                    "",
+                    "if True:",
+                    "    from custom_rpc import send as fn",
+                    "fn('branch_alias')",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        proc, payload = self.run_cli(
+            "--pure-dir",
+            str(self.pure_dir),
+            "--forbid-call",
+            "custom_rpc.send",
+        )
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        violations = payload["violations"]
+        assert isinstance(violations, list)
+        self.assertEqual([v["line"] for v in violations], [3, 7, 11, 17, 21])
+
+    def test_thread10_explicit_pure_file_rejects_symlinked_boundary_directory(self) -> None:
+        outside_dir = self.workdir / "outside_dir"
+        (outside_dir / "sub").mkdir(parents=True)
+        (outside_dir / "module.py").write_text("VALUE = 1\n", encoding="utf-8")
+        (outside_dir / "sub" / "nested.py").write_text("VALUE = 2\n", encoding="utf-8")
+        link_dir = self.workdir / "link"
+        link_dir.symlink_to(outside_dir)
+
+        for target in (
+            "link/module.py",
+            "link/sub/nested.py",
+            str(link_dir / "sub" / "nested.py"),
+        ):
+            proc, payload = self.run_cli("--pure-file", target)
+            self.assertEqual(proc.returncode, 1, f"Expected symlink rejection for {target}")
+            violations = payload["violations"]
+            assert isinstance(violations, list)
+            self.assertEqual(violations[0]["rule"], "symlink-rejected")
+
+        # 透過 `--config` 指定相對路徑 `link/sub/nested.py` 亦不可繞過符號連結拒讀。
+        cfg = self.workdir / "cfg.json"
+        cfg.write_text(json.dumps({"pureFiles": ["link/sub/nested.py"]}), encoding="utf-8")
+        cfg_proc, cfg_payload = self.run_cli("--config", str(cfg))
+        self.assertEqual(cfg_proc.returncode, 1, cfg_proc.stdout + cfg_proc.stderr)
+        cfg_violations = cfg_payload["violations"]
+        assert isinstance(cfg_violations, list)
+        self.assertEqual(cfg_violations[0]["rule"], "symlink-rejected")
 
 
 class PyCallGraphImpactTemplateTests(unittest.TestCase):
@@ -1695,6 +2262,682 @@ class PyCallGraphImpactTemplateTests(unittest.TestCase):
         self.assertIn("shared_name", str(payload.get("error")))
 
 
+    def test_rejects_ancestor_symlinks_in_absolute_file_and_scan_dir_paths(self) -> None:
+        outside_dir = self.workdir / "outside"
+        (outside_dir / "sub").mkdir(parents=True)
+        (outside_dir / "sub" / "mod.py").write_text("def x():\n    return 1\n", encoding="utf-8")
+
+        real_pkg = self.src_dir / "real_pkg"
+        real_pkg.mkdir(parents=True)
+        (real_pkg / "ok.py").write_text("def y():\n    return 2\n", encoding="utf-8")
+
+        link_dir = self.src_dir / "link"
+        link_dir.symlink_to(outside_dir)
+
+        # 相對路徑與絕對路徑穿越工作區內符號連結祖先時皆須拒絕。
+        for args in (
+            ("--file", "workspace/link/sub/mod.py"),
+            ("--file", str(link_dir / "sub" / "mod.py")),
+            ("--scan-dir", str(link_dir / "sub")),
+        ):
+            proc, payload = self.run_cli(*args)
+            self.assertEqual(proc.returncode, 1, args)
+            violations = assert_valid_json_report(
+            self,
+            payload,
+            expected_invariant="py-call-graph-impact",
+            expected_ok=False)
+            self.assertEqual(violations[0]["rule"], "symlink-rejected")
+
+        # 若從 workspace 內的符號連結指回 resolved workdir，仍須攔截（不可因 resolve() 相符而繞過）。
+        loop_link = self.src_dir / "loop_to_workdir"
+        loop_link.symlink_to(self.workdir.resolve())
+        proc_loop, payload_loop = self.run_cli("--file", str(loop_link / "workspace" / "real_pkg" / "ok.py"))
+        self.assertEqual(proc_loop.returncode, 1)
+        loop_violations = assert_valid_json_report(
+            self,
+            payload_loop,
+            expected_invariant="py-call-graph-impact",
+            expected_ok=False)
+        self.assertEqual(loop_violations[0]["rule"], "symlink-rejected")
+
+        # 合法的絕對路徑（即使在 macOS /var -> /private/var 之下）應正常放行。
+        ok_proc, ok_payload = self.run_cli("--scan-dir", str(real_pkg))
+        self.assertEqual(ok_proc.returncode, 0, ok_proc.stderr)
+        assert_valid_json_report(
+            self,
+            ok_payload,
+            expected_invariant="py-call-graph-impact",
+            expected_ok=True)
+
+    def test_distinguishes_bound_vs_unbound_method_calls_and_classmethods(self) -> None:
+        (self.src_dir / "models.py").write_text(
+            "\n".join(
+                [
+                    "class C:",
+                    "    def __init__(self, x: int) -> None:",
+                    "        self.x = x",
+                    "",
+                    "    def f(self, x: int) -> int:",
+                    "        return self.x + x",
+                    "",
+                    "    @classmethod",
+                    "    def cm(cls, x: int) -> int:",
+                    "        return x",
+                    "",
+                    "    @staticmethod",
+                    "    def sm(x: int) -> int:",
+                    "        return x",
+                    "",
+                    "    def use_bound(self) -> int:",
+                    "        self.__init__(5)",
+                    "        return self.f(1) + self.cm(2) + self.sm(3)",
+                    "",
+                    "    @classmethod",
+                    "    def use_cls(cls) -> int:",
+                    "        return cls.cm(4) + cls.sm(5) + cls.f(cls(1), 6)",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        (self.src_dir / "ok_caller.py").write_text(
+            "\n".join(
+                [
+                    "from models import C",
+                    "",
+                    "def run_ok() -> int:",
+                    "    inst = C(10)",
+                    "    C.__init__(inst, 20)",
+                    "    return C.f(inst, 1) + C.cm(2) + C.sm(3)",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        ok_proc, ok_payload = self.run_cli("--scan-dir", str(self.src_dir))
+        self.assertEqual(ok_proc.returncode, 0, ok_proc.stdout + ok_proc.stderr)
+        assert_valid_json_report(
+            self,
+            ok_payload,
+            expected_invariant="py-call-graph-impact",
+            expected_ok=True)
+
+        (self.src_dir / "bad_caller.py").write_text(
+            "\n".join(
+                [
+                    "from models import C",
+                    "",
+                    "class BadSelf(C):",
+                    "    pass",
+                    "",
+                    "def run_bad() -> None:",
+                    "    C.f(1)",
+                    "    C.cm()",
+                    "    C.cm(C(1), 2)",
+                    "    C.__init__(1)",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        (self.src_dir / "models_bad.py").write_text(
+            "\n".join(
+                [
+                    "class D:",
+                    "    def f(self, x: int) -> int:",
+                    "        return x",
+                    "    def bad(self) -> int:",
+                    "        return self.f()",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        bad_proc, bad_payload = self.run_cli("--scan-dir", str(self.src_dir))
+        self.assertEqual(bad_proc.returncode, 1)
+        violations = assert_valid_json_report(
+            self,
+            bad_payload,
+            expected_invariant="py-call-graph-impact",
+            expected_ok=False)
+        self.assertEqual(len(violations), 5)
+        self.assertTrue(all(v["rule"] == "call-arity-mismatch" for v in violations))
+
+    def test_indexes_module_level_definitions_and_imports_inside_compound_statements(self) -> None:
+        (self.src_dir / "api.py").write_text(
+            "\n".join(
+                [
+                    "if True:",
+                    "    def f(x: int) -> int:",
+                    "        return x",
+                    "",
+                    "try:",
+                    "    def g(y: int) -> int:",
+                    "        return y",
+                    "except Exception:",
+                    "    pass",
+                    "",
+                    "def outer() -> None:",
+                    "    def inner(z: int) -> int:",
+                    "        return z",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        (self.src_dir / "caller.py").write_text(
+            "\n".join(
+                [
+                    "if True:",
+                    "    from api import f",
+                    "try:",
+                    "    from api import g",
+                    "except ImportError:",
+                    "    pass",
+                    "from api import inner",
+                    "",
+                    "A = f(1)",
+                    "B = g()",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        proc, payload = self.run_cli("--scan-dir", str(self.src_dir))
+        self.assertEqual(proc.returncode, 1)
+        violations = assert_valid_json_report(
+            self,
+            payload,
+            expected_invariant="py-call-graph-impact",
+            expected_ok=False)
+        pairs = {(v["rule"], v["line"]) for v in violations}
+        self.assertEqual(pairs, {("unresolved-explicit-import", 7), ("call-arity-mismatch", 10)})
+
+    def test_redefinition_replaces_prior_implementation_signature_preserving_overloads(self) -> None:
+        (self.src_dir / "api.py").write_text(
+            "\n".join(
+                [
+                    "from typing import overload",
+                    "",
+                    "def f(a: int) -> int:",
+                    "    return a",
+                    "",
+                    "def f(a: int, b: int) -> int:",
+                    "    return a + b",
+                    "",
+                    "@overload",
+                    "def parse(x: int) -> int: ...",
+                    "@overload",
+                    "def parse(x: str, y: int) -> int: ...",
+                    "def parse(x, y=0):",
+                    "    return 1",
+                    "",
+                    "class C:",
+                    "    def m(self, a: int) -> int:",
+                    "        return a",
+                    "    def m(self, a: int, b: int) -> int:",
+                    "        return a + b",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        (self.src_dir / "caller.py").write_text(
+            "\n".join(
+                [
+                    "from api import C, f, parse",
+                    "",
+                    "OK_1 = f(1, 2)",
+                    "OK_2 = parse(1)",
+                    "OK_3 = parse('a', 2)",
+                    "OK_4 = C.m(C(), 1, 2)",
+                    "BAD_1 = f(1)",
+                    "BAD_2 = C.m(C(), 1)",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        proc, payload = self.run_cli("--scan-dir", str(self.src_dir))
+        self.assertEqual(proc.returncode, 1)
+        violations = assert_valid_json_report(
+            self,
+            payload,
+            expected_invariant="py-call-graph-impact",
+            expected_ok=False)
+        self.assertEqual([(v["rule"], v["line"]) for v in violations], [("call-arity-mismatch", 7), ("call-arity-mismatch", 8)])
+
+    def test_detects_duplicate_regular_param_with_varkw_while_allowing_posonly(self) -> None:
+        (self.src_dir / "api.py").write_text(
+            "\n".join(
+                [
+                    "def f(a: int, **kw) -> int:",
+                    "    return a",
+                    "",
+                    "def g(a: int, /, **kw) -> int:",
+                    "    return a",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        (self.src_dir / "caller.py").write_text(
+            "\n".join(
+                [
+                    "from api import f, g",
+                    "",
+                    "OK = g(1, a=2)",
+                    "BAD = f(1, a=2)",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        proc, payload = self.run_cli("--scan-dir", str(self.src_dir))
+        self.assertEqual(proc.returncode, 1)
+        violations = assert_valid_json_report(
+            self,
+            payload,
+            expected_invariant="py-call-graph-impact",
+            expected_ok=False)
+        self.assertEqual([(v["rule"], v["line"]) for v in violations], [("call-arity-mismatch", 4)])
+
+    def test_resolves_function_local_imports_and_enforces_caller_review(self) -> None:
+        (self.src_dir / "api.py").write_text("def f(x: int) -> int:\n    return x\n", encoding="utf-8")
+        (self.src_dir / "caller.py").write_text(
+            "\n".join(
+                [
+                    "def bad_local() -> int:",
+                    "    from api import f",
+                    "    return f()",
+                    "",
+                    "def ok_local() -> int:",
+                    "    import api as a",
+                    "    return a.f(1)",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        proc, payload = self.run_cli("--scan-dir", str(self.src_dir))
+        self.assertEqual(proc.returncode, 1)
+        violations = assert_valid_json_report(
+            self,
+            payload,
+            expected_invariant="py-call-graph-impact",
+            expected_ok=False)
+        self.assertEqual([(v["rule"], v["line"]) for v in violations], [("call-arity-mismatch", 3)])
+        call_graph = payload.get("callGraph", {})
+        assert isinstance(call_graph, dict)
+        edges = call_graph.get("incomingCallers", {}).get("api:f", [])
+        self.assertEqual([e["line"] for e in edges], [3, 7])
+
+        # 修正為合法呼叫後，仍須受 --require-caller-review-in-diff 稽核。
+        (self.src_dir / "caller.py").write_text(
+            "def ok_local() -> int:\n    from api import f\n    return f(1)\n",
+            encoding="utf-8",
+        )
+        diff_only_api = "--- a/workspace/api.py\n+++ b/workspace/api.py\n@@ -1 +1 @@\n"
+        diff_proc, diff_payload = self.run_cli(
+            "--scan-dir",
+            "workspace",
+            "--symbol",
+            "api:f",
+            "--require-caller-review-in-diff",
+            "--stdin-diff",
+            stdin_text=diff_only_api,
+        )
+        self.assertEqual(diff_proc.returncode, 1)
+        diff_violations = assert_valid_json_report(
+            self,
+            diff_payload,
+            expected_invariant="py-call-graph-impact",
+            expected_ok=False)
+        self.assertEqual(diff_violations[0]["rule"], "uninspected-impact-caller")
+
+    def test_honors_global_declarations_with_subsequent_assignment(self) -> None:
+        (self.src_dir / "api.py").write_text("def f(x: int) -> int:\n    return x\n", encoding="utf-8")
+        (self.src_dir / "caller.py").write_text(
+            "\n".join(
+                [
+                    "from api import f",
+                    "",
+                    "def run() -> None:",
+                    "    global f",
+                    "    f()",
+                    "    f = None",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        proc, payload = self.run_cli("--scan-dir", str(self.src_dir))
+        self.assertEqual(proc.returncode, 1)
+        violations = assert_valid_json_report(
+            self,
+            payload,
+            expected_invariant="py-call-graph-impact",
+            expected_ok=False)
+        self.assertEqual([(v["rule"], v["line"]) for v in violations], [("call-arity-mismatch", 5)])
+
+        # 確認即使在無簽章錯誤情況下，global 呼叫仍計入 caller-review。
+        (self.src_dir / "caller.py").write_text(
+            "\n".join(
+                [
+                    "from api import f",
+                    "",
+                    "def run() -> None:",
+                    "    global f",
+                    "    f(1)",
+                    "    f = None",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        diff_only_api = "--- a/workspace/api.py\n+++ b/workspace/api.py\n@@ -1 +1 @@\n"
+        diff_proc, diff_payload = self.run_cli(
+            "--scan-dir",
+            "workspace",
+            "--symbol",
+            "api:f",
+            "--require-caller-review-in-diff",
+            "--stdin-diff",
+            stdin_text=diff_only_api,
+        )
+        self.assertEqual(diff_proc.returncode, 1)
+        diff_violations = assert_valid_json_report(
+            self,
+            diff_payload,
+            expected_invariant="py-call-graph-impact",
+            expected_ok=False)
+        self.assertEqual(diff_violations[0]["rule"], "uninspected-impact-caller")
+
+    def test_resolves_imported_mock_aliases_and_ignores_unrelated_patch_calls(self) -> None:
+        (self.src_dir / "api.py").write_text("def real() -> int:\n    return 1\n", encoding="utf-8")
+        (self.src_dir / "test_mocks.py").write_text(
+            "\n".join(
+                [
+                    "import unittest.mock as m",
+                    "from unittest.mock import patch as p",
+                    "",
+                    "def patch(url: str) -> None:",
+                    "    pass",
+                    "",
+                    "def test_alias_module() -> None:",
+                    "    with m.patch('api.missing_a'):",
+                    "        pass",
+                    "",
+                    "def test_alias_func() -> None:",
+                    "    with p('api.missing_b'):",
+                    "        pass",
+                    "",
+                    "def test_unrelated(session, m) -> None:",
+                    "    session.patch('api.users')",
+                    "    m.patch('api.users')",
+                    "    patch('api.users')",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        proc, payload = self.run_cli("--scan-dir", str(self.src_dir))
+        self.assertEqual(proc.returncode, 1)
+        violations = assert_valid_json_report(
+            self,
+            payload,
+            expected_invariant="py-call-graph-impact",
+            expected_ok=False)
+        self.assertEqual([(v["rule"], v["line"]) for v in violations], [("stale-mock-target", 8), ("stale-mock-target", 12)])
+
+    def test_explicit_file_mode_preserves_package_qualified_module_names(self) -> None:
+        pkg = self.src_dir / "pkg"
+        pkg.mkdir()
+        (pkg / "__init__.py").write_text("", encoding="utf-8")
+        (pkg / "api.py").write_text("def f(x: int) -> int:\n    return x\n", encoding="utf-8")
+        (self.src_dir / "caller.py").write_text(
+            "import pkg.api\nVAL = pkg.api.f()\n",
+            encoding="utf-8",
+        )
+        proc, payload = self.run_cli(
+            "--file",
+            "workspace/pkg/api.py",
+            "--file",
+            "workspace/caller.py",
+        )
+        self.assertEqual(proc.returncode, 1)
+        violations = assert_valid_json_report(
+            self,
+            payload,
+            expected_invariant="py-call-graph-impact",
+            expected_ok=False)
+        self.assertEqual([(v["rule"], v["line"]) for v in violations], [("call-arity-mismatch", 2)])
+        indexed = payload.get("callGraph", {}).get("indexedModules", [])
+        self.assertIn("pkg.api", indexed)
+
+    def test_reports_unreadable_py_and_unsupported_encoding_via_json_without_crashing(self) -> None:
+        (self.src_dir / "api.py").write_text("def f(x: int) -> int:\n    return x\n", encoding="utf-8")
+        (self.src_dir / "good_bad_call.py").write_text("from api import f\nX = f()\n", encoding="utf-8")
+        (self.src_dir / "bad_enc.py").write_text("# coding: rot_13\ndef x(): pass\n", encoding="utf-8")
+        unreadable = self.src_dir / "locked.py"
+        unreadable.write_text("def z(): pass\n", encoding="utf-8")
+        unreadable.chmod(0o000)
+        self.addCleanup(lambda: unreadable.chmod(0o644) if unreadable.exists() else None)
+
+        proc, payload = self.run_cli("--scan-dir", str(self.src_dir))
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        violations = assert_valid_json_report(
+            self,
+            payload,
+            expected_invariant="py-call-graph-impact",
+            expected_ok=False)
+        rules = {v["rule"] for v in violations}
+        self.assertEqual(rules, {"unreadable-file", "syntax-error", "call-arity-mismatch"})
+
+    def test_visits_function_annotations_unless_postponed(self) -> None:
+        (self.src_dir / "api.py").write_text("def f(x: int) -> int:\n    return x\n", encoding="utf-8")
+        (self.src_dir / "eager.py").write_text(
+            "\n".join(
+                [
+                    "from api import f",
+                    "",
+                    "def run(value: f()) -> f():",
+                    "    return value",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        (self.src_dir / "deferred.py").write_text(
+            "\n".join(
+                [
+                    "from __future__ import annotations",
+                    "from api import f",
+                    "",
+                    "def run(value: f()) -> f():",
+                    "    return value",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        proc, payload = self.run_cli("--scan-dir", str(self.src_dir))
+        self.assertEqual(proc.returncode, 1)
+        violations = assert_valid_json_report(
+            self,
+            payload,
+            expected_invariant="py-call-graph-impact",
+            expected_ok=False)
+        self.assertEqual(len(violations), 2)
+        self.assertTrue(all(v["file"] == "workspace/eager.py" and v["rule"] == "call-arity-mismatch" for v in violations))
+
+    def test_reexported_mock_target_records_resolved_symbol_identity(self) -> None:
+        pkg = self.src_dir / "pkg"
+        pkg.mkdir()
+        (pkg / "api.py").write_text("def f(x: int) -> int:\n    return x\n", encoding="utf-8")
+        (pkg / "__init__.py").write_text("from .api import f\n", encoding="utf-8")
+        (self.src_dir / "test_reexport_mock.py").write_text(
+            "\n".join(
+                [
+                    "from unittest.mock import patch",
+                    "",
+                    "def test_ok() -> None:",
+                    "    with patch('pkg.f'):",
+                    "        pass",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        diff_only_api = "--- a/workspace/pkg/api.py\n+++ b/workspace/pkg/api.py\n@@ -1 +1 @@\n"
+        proc, payload = self.run_cli(
+            "--scan-dir",
+            "workspace",
+            "--symbol",
+            "pkg.api:f",
+            "--require-caller-review-in-diff",
+            "--stdin-diff",
+            stdin_text=diff_only_api,
+        )
+        self.assertEqual(proc.returncode, 1)
+        violations = assert_valid_json_report(
+            self,
+            payload,
+            expected_invariant="py-call-graph-impact",
+            expected_ok=False)
+        self.assertEqual(violations[0]["rule"], "uninspected-impact-caller")
+        self.assertEqual(violations[0]["file"], "workspace/test_reexport_mock.py")
+        mock_targets = payload.get("callGraph", {}).get("mockTargets", {})
+        self.assertIn("pkg.api:f", mock_targets)
+        self.assertEqual(mock_targets["pkg.api:f"][0]["target"], "pkg.f")
+
+    def test_mock_create_true_and_monkeypatch_raising_false_allow_missing_attrs(self) -> None:
+        (self.src_dir / "api.py").write_text("def real() -> int:\n    return 1\n", encoding="utf-8")
+        (self.src_dir / "test_allow.py").write_text(
+            "\n".join(
+                [
+                    "from unittest.mock import patch",
+                    "",
+                    "def test_ok(monkeypatch) -> None:",
+                    "    with patch('api.missing_a', create=True):",
+                    "        pass",
+                    "    monkeypatch.setattr('api.missing_b', 1, raising=False)",
+                    "    monkeypatch.setattr('api.missing_c', 2, False)",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        ok_proc, ok_payload = self.run_cli("--scan-dir", str(self.src_dir))
+        self.assertEqual(ok_proc.returncode, 0, ok_proc.stdout + ok_proc.stderr)
+        assert_valid_json_report(
+            self,
+            ok_payload,
+            expected_invariant="py-call-graph-impact",
+            expected_ok=True)
+        mock_targets = ok_payload.get("callGraph", {}).get("mockTargets", {})
+        self.assertIn("api:missing_a", mock_targets)
+        self.assertIn("api:missing_b", mock_targets)
+        self.assertIn("api:missing_c", mock_targets)
+
+        (self.src_dir / "test_disallow.py").write_text(
+            "\n".join(
+                [
+                    "from unittest.mock import patch",
+                    "",
+                    "def test_bad(monkeypatch) -> None:",
+                    "    with patch('api.missing_a'):",
+                    "        pass",
+                    "    monkeypatch.setattr('api.missing_b', 1)",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        bad_proc, bad_payload = self.run_cli("--scan-dir", str(self.src_dir))
+        self.assertEqual(bad_proc.returncode, 1)
+        violations = assert_valid_json_report(
+            self,
+            bad_payload,
+            expected_invariant="py-call-graph-impact",
+            expected_ok=False)
+        self.assertEqual([(v["rule"], v["line"]) for v in violations], [("stale-mock-target", 4), ("stale-mock-target", 6)])
+
+    def test_inherited_and_unresolved_base_mock_attributes_not_flagged_missing(self) -> None:
+        (self.src_dir / "api.py").write_text(
+            "\n".join(
+                [
+                    "from external_pkg import ExternalBase",
+                    "",
+                    "class Base:",
+                    "    def f(self) -> int:",
+                    "        return 1",
+                    "",
+                    "class C(Base):",
+                    "    pass",
+                    "",
+                    "class Ext(ExternalBase):",
+                    "    pass",
+                    "",
+                    "class Plain(object):",
+                    "    pass",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        (self.src_dir / "test_inherit.py").write_text(
+            "\n".join(
+                [
+                    "from unittest.mock import patch",
+                    "",
+                    "def test_ok() -> None:",
+                    "    with patch('api.C.f'):",
+                    "        pass",
+                    "    with patch('api.Ext.anything'):",
+                    "        pass",
+                    "",
+                    "def test_bad() -> None:",
+                    "    with patch('api.C.missing'):",
+                    "        pass",
+                    "    with patch('api.Plain.missing'):",
+                    "        pass",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        proc, payload = self.run_cli("--scan-dir", str(self.src_dir))
+        self.assertEqual(proc.returncode, 1)
+        violations = assert_valid_json_report(
+            self,
+            payload,
+            expected_invariant="py-call-graph-impact",
+            expected_ok=False)
+        self.assertEqual([(v["rule"], v["line"]) for v in violations], [("stale-mock-target", 10), ("stale-mock-target", 12)])
+
+    def test_unreadable_diff_file_emits_structured_json_error_exit_2(self) -> None:
+        (self.src_dir / "api.py").write_text("def f(x: int) -> int:\n    return x\n", encoding="utf-8")
+        diff_file = self.workdir / "unreadable.diff"
+        diff_file.write_text("--- a/workspace/api.py\n+++ b/workspace/api.py\n", encoding="utf-8")
+        diff_file.chmod(0o000)
+        self.addCleanup(lambda: diff_file.chmod(0o644) if diff_file.exists() else None)
+
+        proc, payload = self.run_cli(
+            "--scan-dir",
+            "workspace",
+            "--symbol",
+            "api:f",
+            "--require-caller-review-in-diff",
+            "--diff",
+            str(diff_file),
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertIs(payload.get("ok"), False)
+        self.assertTrue(str(payload.get("error", "")).strip())
+
+
 @unittest.skipUnless(NODE_BIN is not None, "Node.js >= 18 is required to execute run-invariants.mjs")
 class RunInvariantsRunnerTemplateTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -2121,6 +3364,98 @@ class RunInvariantsRunnerTemplateTests(unittest.TestCase):
             expected_ok=False,
         )
         self.assertEqual(len(py_violations), 4)
+
+
+    def test_rejects_symlinked_config_parent_enforces_sigkill_timeout_and_malformed_violations(self) -> None:
+        # 1) #36: --config 的父目錄為指向工作區外之符號連結時必須拒絕載入（exit 1, symlink-rejected）
+        outside_cfg_dir = self.workdir / "outside_cfg"
+        outside_cfg_dir.mkdir(parents=True, exist_ok=True)
+        (outside_cfg_dir / "invariants.json").write_text(
+            json.dumps({"steps": []}),
+            encoding="utf-8",
+        )
+        linked_cfg_dir = self.repo_dir / "configs_link"
+        linked_cfg_dir.symlink_to(outside_cfg_dir)
+        sym_cfg_proc, sym_cfg_payload = self.run_runner(
+            "--config",
+            str(linked_cfg_dir / "invariants.json"),
+            "--base-dir",
+            str(self.repo_dir),
+        )
+        self.assertEqual(sym_cfg_proc.returncode, 1, sym_cfg_proc.stderr + sym_cfg_proc.stdout)
+        sym_violations = assert_valid_json_report(
+            self,
+            sym_cfg_payload,
+            expected_invariant="run-invariants",
+            expected_ok=False,
+        )
+        self.assertEqual(sym_violations[0]["rule"], "symlink-rejected")
+
+        # 2) #37: 子行程攔截 SIGTERM 時，timeoutMs 必須透過不可忽略的 SIGKILL 在有界時間內強制終止
+        sigterm_ignorer = self.inv_dir / "ignore_sigterm.mjs"
+        sigterm_ignorer.write_text(
+            "process.on('SIGTERM', () => {});\nsetInterval(() => {}, 100);\n",
+            encoding="utf-8",
+        )
+        cfg_timeout = self.repo_dir / "timeout.json"
+        cfg_timeout.write_text(
+            json.dumps(
+                {
+                    "steps": [
+                        {
+                            "id": "hang-step",
+                            "runtime": "node",
+                            "script": "scripts/invariants/ignore_sigterm.mjs",
+                            "timeoutMs": 150,
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        t0 = time.monotonic()
+        timeout_proc, timeout_payload = self.run_runner(
+            "--config", str(cfg_timeout), "--base-dir", str(self.repo_dir)
+        )
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 5.0, f"Runner took too long to kill SIGTERM-ignoring child: {elapsed:.2f}s")
+        self.assertEqual(timeout_proc.returncode, 2, timeout_proc.stderr + timeout_proc.stdout)
+        self.assertEqual(timeout_payload.get("invariant"), "run-invariants")
+        self.assertIs(timeout_payload.get("ok"), False)
+        self.assertIn("ETIMEDOUT", str(timeout_payload.get("error", "")))
+
+        # 3) #38: 子行程回傳 exit 0 + ok: true 但缺少或非陣列 violations 時，必須判定為失敗而非空違規通過
+        malformed_child = self.inv_dir / "malformed_child.mjs"
+        malformed_child.write_text(
+            "console.log(JSON.stringify({ ok: true, violations: 'not-an-array' }));\n",
+            encoding="utf-8",
+        )
+        cfg_malformed = self.repo_dir / "malformed.json"
+        cfg_malformed.write_text(
+            json.dumps(
+                {
+                    "steps": [
+                        {
+                            "id": "malformed-step",
+                            "runtime": "node",
+                            "script": "scripts/invariants/malformed_child.mjs",
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        mal_proc, mal_payload = self.run_runner(
+            "--config", str(cfg_malformed), "--base-dir", str(self.repo_dir)
+        )
+        self.assertEqual(mal_proc.returncode, 1, mal_proc.stderr + mal_proc.stdout)
+        mal_violations = assert_valid_json_report(
+            self,
+            mal_payload,
+            expected_invariant="run-invariants",
+            expected_ok=False,
+        )
+        self.assertEqual(mal_violations[0]["rule"], "malformed-step:step-failed")
 
 
 if __name__ == "__main__":

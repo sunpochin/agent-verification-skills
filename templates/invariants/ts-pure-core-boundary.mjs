@@ -151,9 +151,9 @@ const OBJECT_EXPR_PRECEDING_KEYWORDS = new Set([
   "new",
   "await",
   "yield",
-  "of",
 ]);
 
+// 上下文識別字 `of` 不列入此集合，改於 `for...of` 標頭語境精確標記 `isForOfKeyword`。
 const REGEX_PRECEDING_KEYWORDS = new Set([
   "return",
   "throw",
@@ -166,7 +166,6 @@ const REGEX_PRECEDING_KEYWORDS = new Set([
   "new",
   "await",
   "yield",
-  "of",
   "else",
   "do",
 ]);
@@ -294,6 +293,9 @@ function canEndExpression(tokens, idx) {
     return EXPR_END_PUNCT.has(tok.value);
   }
   if (tok.type === "ident") {
+    if (tok.isForOfKeyword === true) {
+      return false;
+    }
     const prev = tokens[idx - 1];
     if (
       prev?.type === "punct" &&
@@ -635,7 +637,11 @@ function classifyOpenBrace(tokens, enclosingBraceKind) {
   if (prev.type === "punct" && OBJECT_EXPR_PRECEDING_PUNCT.has(prev.value)) {
     return "object_literal";
   }
-  if (prevIsKeyword && OBJECT_EXPR_PRECEDING_KEYWORDS.has(prev.value)) {
+  if (
+    prevIsKeyword &&
+    (OBJECT_EXPR_PRECEDING_KEYWORDS.has(prev.value) ||
+      prev.isForOfKeyword === true)
+  ) {
     return "object_literal";
   }
   if (
@@ -911,10 +917,48 @@ export function tokenizeModule(source) {
         });
         continue;
       }
+      const topGroup = currentGroupTop();
+      const topParen = parenStack[parenStack.length - 1];
+      const prevTok = tokens[tokens.length - 1];
+      const isForOfKeyword =
+        !hasEscape &&
+        decoded === "of" &&
+        topParen !== undefined &&
+        topGroup === topParen &&
+        topParen.isForHeader &&
+        !topParen.hasSemicolon &&
+        !topParen.hasAssignment &&
+        !topParen.hasComma &&
+        !topParen.hasForOfKeyword &&
+        !topParen.hasInKeyword &&
+        prevTok !== undefined &&
+        !prevTok.isForOfKeyword &&
+        ((prevTok.type === "ident" &&
+          (prevTok.escaped ||
+            (prevTok.value !== "const" &&
+              prevTok.value !== "let" &&
+              prevTok.value !== "var" &&
+              prevTok.value !== "using" &&
+              !REGEX_PRECEDING_KEYWORDS.has(prevTok.value)))) ||
+          (prevTok.type === "punct" &&
+            (prevTok.value === "]" || prevTok.value === "}")));
+      if (isForOfKeyword) {
+        topParen.hasForOfKeyword = true;
+      }
+      if (
+        !hasEscape &&
+        decoded === "in" &&
+        topParen !== undefined &&
+        topGroup === topParen
+      ) {
+        topParen.hasInKeyword = true;
+      }
+
       tokens.push({
         type: "ident",
         value: decoded,
         escaped: hasEscape,
+        ...(isForOfKeyword ? { isForOfKeyword: true } : {}),
         line: startLine,
         column: startCol,
         endLine: line,
@@ -974,22 +1018,54 @@ export function tokenizeModule(source) {
       colonIsTernary = consumeTernary();
     }
 
+    if (ch === ";") {
+      const topParen = parenStack[parenStack.length - 1];
+      if (topParen && currentGroupTop() === topParen) {
+        topParen.hasSemicolon = true;
+      }
+    }
+    if (ch === "=") {
+      const topParen = parenStack[parenStack.length - 1];
+      if (topParen && currentGroupTop() === topParen) {
+        topParen.hasAssignment = true;
+      }
+    }
+    if (ch === ",") {
+      const topParen = parenStack[parenStack.length - 1];
+      if (topParen && currentGroupTop() === topParen) {
+        topParen.hasComma = true;
+      }
+    }
+
     if (ch === "(") {
-      const prevIsControlKw =
+      const prevIsForKw =
         prevTok?.type === "ident" &&
         !prevTok.escaped &&
         prevPrevTok?.value !== "." &&
         prevPrevTok?.value !== "?." &&
-        (CONTROL_HEADER_KEYWORDS.has(prevTok.value) ||
+        (prevTok.value === "for" ||
           (prevTok.value === "await" &&
             prevPrevTok?.type === "ident" &&
             !prevPrevTok.escaped &&
             prevPrevTok.value === "for" &&
             tokens[tokens.length - 3]?.value !== "." &&
             tokens[tokens.length - 3]?.value !== "?."));
+      const prevIsControlKw =
+        prevIsForKw ||
+        (prevTok?.type === "ident" &&
+          !prevTok.escaped &&
+          prevPrevTok?.value !== "." &&
+          prevPrevTok?.value !== "?." &&
+          CONTROL_HEADER_KEYWORDS.has(prevTok.value));
       groupSeq += 1;
       parenStack.push({
         isControlHeader: prevIsControlKw,
+        isForHeader: prevIsForKw,
+        hasSemicolon: false,
+        hasAssignment: false,
+        hasComma: false,
+        hasForOfKeyword: false,
+        hasInKeyword: false,
         ternaryCount: 0,
         seq: groupSeq,
       });
@@ -1159,7 +1235,9 @@ function matchesForbiddenImport(
   }
 
   const slashSpec = urlTrimmed.replace(/\\/g, "/");
-  const normalizedSpec = slashSpec.startsWith(".")
+  // 在正規化前先記錄原始路徑是否為相對路徑，避免 `./adapters` 正規化為 `adapters` 後跳過目標路徑比對。
+  const specIsRelative = slashSpec.startsWith(".");
+  const normalizedSpec = specIsRelative
     ? path.posix.normalize(slashSpec)
     : slashSpec;
   const strippedSpec = normalizedSpec.startsWith("node:")
@@ -1169,23 +1247,13 @@ function matchesForbiddenImport(
   for (const rawPattern of forbiddenPatterns) {
     const slashPattern = rawPattern.trim().replace(/\\/g, "/");
     if (!slashPattern) continue;
-    const pattern = slashPattern.startsWith(".")
+    const patternIsRelative = slashPattern.startsWith(".");
+    const pattern = patternIsRelative
       ? path.posix.normalize(slashPattern)
       : slashPattern;
 
-    if (
-      normalizedSpec === pattern ||
-      normalizedSpec.startsWith(`${pattern}/`)
-    ) {
-      return rawPattern;
-    }
-
-    // 解析相對路徑規則（如 `--forbidden-imports ../adapters`），確保子目錄內的 `../../adapters/db.js` 或 `./../adapters/db.js` 均無法繞過。
-    if (
-      pattern.startsWith(".") &&
-      normalizedSpec.startsWith(".") &&
-      filePath !== null
-    ) {
+    // 解析相對路徑規則（如 `--forbidden-imports ./adapters` 或 `../adapters`），確保子目錄內的 `../adapters/db.js` 或 `../../adapters/db.js` 均無法繞過。
+    if (patternIsRelative && specIsRelative && filePath !== null) {
       const anchor = boundaryRoot
         ? path.resolve(boundaryRoot)
         : path.dirname(path.resolve(filePath));
@@ -1199,11 +1267,17 @@ function matchesForbiddenImport(
       ) {
         return rawPattern;
       }
+    } else if (
+      patternIsRelative === specIsRelative &&
+      (normalizedSpec === pattern ||
+        normalizedSpec.startsWith(`${pattern}/`))
+    ) {
+      return rawPattern;
     }
 
     if (
       pattern.startsWith("node:") &&
-      !normalizedSpec.startsWith(".") &&
+      !specIsRelative &&
       !normalizedSpec.startsWith("/")
     ) {
       const barePattern = pattern.slice("node:".length);
@@ -1215,7 +1289,7 @@ function matchesForbiddenImport(
       }
     }
     if (
-      !pattern.startsWith(".") &&
+      !patternIsRelative &&
       !pattern.startsWith("node:") &&
       normalizedSpec.startsWith("node:") &&
       (strippedSpec === pattern || strippedSpec.startsWith(`${pattern}/`))
@@ -1317,34 +1391,92 @@ function findMatchingCloseParen(tokens, openParenIdx) {
   return -1;
 }
 
-function isMethodSignatureOrDefinition(tokens, identIdx, openParenIdx) {
+/**
+ * 僅在類別主體／物件字面值／型別主體成員起點（前方僅含成員修飾詞且緊接 `{` / `;` / `,` / `}`）才視為方法定義或簽章，
+ * 避免 `fetch("x")\n{}` 等呼叫後接 ASI 區塊被誤判為方法而漏報。
+ */
+function isMethodSignatureOrDefinition(tokens, identIdx, openParenIdx, braceStack) {
   if (openParenIdx === -1) return false;
-  const closeParenIdx = findMatchingCloseParen(tokens, openParenIdx);
-  if (closeParenIdx === -1) return false;
-
-  const afterClose = tokens[closeParenIdx + 1];
-  if (afterClose?.type === "punct" && afterClose.value === "{") {
-    return true;
+  // 可選鏈呼叫 `fetch?.("x")` 絕對不是方法定義。
+  if (
+    tokens[identIdx + 1]?.type === "punct" &&
+    tokens[identIdx + 1].value === "?."
+  ) {
+    return false;
+  }
+  const enclosingBrace =
+    braceStack.length > 0 ? braceStack[braceStack.length - 1] : null;
+  if (
+    enclosingBrace !== "class_body" &&
+    enclosingBrace !== "object_literal" &&
+    enclosingBrace !== "type_body"
+  ) {
+    return false;
   }
 
   let leadIdx = identIdx - 1;
   while (
     leadIdx >= 0 &&
     tokens[leadIdx].type === "ident" &&
+    !tokens[leadIdx].escaped &&
     METHOD_MODIFIERS.has(tokens[leadIdx].value)
   ) {
     leadIdx -= 1;
   }
-  const leadTok = tokens[leadIdx];
-  if (
-    afterClose?.type === "punct" &&
-    afterClose.value === ":" &&
-    leadTok?.type === "punct" &&
-    (leadTok.value === "{" || leadTok.value === ";" || leadTok.value === ",")
-  ) {
-    return true;
+  if (tokens[leadIdx]?.type === "punct" && tokens[leadIdx].value === "*") {
+    leadIdx -= 1;
+    while (
+      leadIdx >= 0 &&
+      tokens[leadIdx].type === "ident" &&
+      !tokens[leadIdx].escaped &&
+      METHOD_MODIFIERS.has(tokens[leadIdx].value)
+    ) {
+      leadIdx -= 1;
+    }
   }
-  return false;
+  const leadTok = tokens[leadIdx];
+  const hasExplicitMemberBoundary =
+    leadTok?.type === "punct" &&
+    (leadTok.value === "{" ||
+      leadTok.value === ";" ||
+      leadTok.value === "," ||
+      leadTok.value === "}");
+  // 允許 class／型別主體內無分號成員換行（ASI）後的方法宣告或簽章，但拒絕未結束運算子或同行前綴運算元。
+  const hasAsiMemberBoundary =
+    (enclosingBrace === "class_body" || enclosingBrace === "type_body") &&
+    leadTok !== undefined &&
+    leadTok.endLine < tokens[leadIdx + 1].line &&
+    (leadTok.type === "number" ||
+      leadTok.type === "string" ||
+      leadTok.type === "tpl_tail" ||
+      leadTok.type === "regex" ||
+      (leadTok.type === "punct" &&
+        (leadTok.value === ")" ||
+          leadTok.value === "]" ||
+          leadTok.value === ">" ||
+          leadTok.value === "!" ||
+          leadTok.value === "++" ||
+          leadTok.value === "--")) ||
+      (leadTok.type === "ident" &&
+        (leadTok.escaped ||
+          (!REGEX_PRECEDING_KEYWORDS.has(leadTok.value) &&
+            leadTok.value !== "as" &&
+            leadTok.value !== "extends" &&
+            leadTok.value !== "satisfies" &&
+            leadTok.value !== "keyof" &&
+            leadTok.value !== "infer"))));
+  if (!hasExplicitMemberBoundary && !hasAsiMemberBoundary) {
+    return false;
+  }
+
+  const closeParenIdx = findMatchingCloseParen(tokens, openParenIdx);
+  if (closeParenIdx === -1) return false;
+
+  const afterClose = tokens[closeParenIdx + 1];
+  return (
+    afterClose?.type === "punct" &&
+    (afterClose.value === "{" || afterClose.value === ":")
+  );
 }
 
 function findCallParenIndex(tokens, identIdx) {
@@ -1736,11 +1868,23 @@ export function scanPureBoundarySource(
     }
   };
 
+  const braceStack = [];
+
   for (let i = 0; i < tokens.length; i += 1) {
     const tok = tokens[i];
     const prev = tokens[i - 1];
     const prevPrev = tokens[i - 2];
     const next = tokens[i + 1];
+
+    if (tok.type === "punct" && tok.value === "{") {
+      braceStack.push(tok.braceKind ?? "statement_block");
+      continue;
+    }
+
+    if (tok.type === "punct" && tok.value === "}") {
+      if (braceStack.length > 0) braceStack.pop();
+      continue;
+    }
 
     if (tok.type === "malformed_escape") {
       violations.push({
@@ -1766,7 +1910,7 @@ export function scanPureBoundarySource(
       const callParenIdx = findCallParenIndex(tokens, i);
       if (
         callParenIdx !== -1 &&
-        isMethodSignatureOrDefinition(tokens, i, callParenIdx)
+        isMethodSignatureOrDefinition(tokens, i, callParenIdx, braceStack)
       ) {
         continue;
       }
@@ -1806,6 +1950,13 @@ export function scanPureBoundarySource(
       prev?.value !== "?."
     ) {
       if (next?.type === "punct" && next.value === "(") {
+        // 排除型別介面成員（`interface Port { import(name): unknown }`）與物件／類別方法定義（`{ import(name) {} }`）
+        if (
+          typeOnlyIndices.has(i) ||
+          isMethodSignatureOrDefinition(tokens, i, i + 1, braceStack)
+        ) {
+          continue;
+        }
         const argTok = tokens[i + 2];
         const closeTok = tokens[i + 3];
         if (
@@ -1852,7 +2003,10 @@ export function scanPureBoundarySource(
         } else if (
           braceDepth === 0 &&
           cur.type === "punct" &&
-          (cur.value === ";" || cur.value === "=")
+          (cur.value === ";" ||
+            cur.value === "=" ||
+            cur.value === ":" ||
+            cur.value === "<")
         ) {
           break;
         }
@@ -1919,7 +2073,7 @@ export function scanPureBoundarySource(
       const reqParenIdx = findCallParenIndex(tokens, i);
       if (
         reqParenIdx !== -1 &&
-        !isMethodSignatureOrDefinition(tokens, i, reqParenIdx)
+        !isMethodSignatureOrDefinition(tokens, i, reqParenIdx, braceStack)
       ) {
         const argTok = tokens[reqParenIdx + 1];
         const closeTok = tokens[reqParenIdx + 2];
@@ -1989,7 +2143,7 @@ export function scanPureBoundarySource(
         if (
           callParenIdx !== -1 &&
           rule.segments.length === 1 &&
-          isMethodSignatureOrDefinition(tokens, i, callParenIdx)
+          isMethodSignatureOrDefinition(tokens, i, callParenIdx, braceStack)
         ) {
           continue;
         }

@@ -22,6 +22,7 @@ const UNICODE_ID_START_RE = /^[\p{ID_Start}$_]$/u;
 const UNICODE_ID_PART_RE = /^[\p{ID_Continue}$_\u200C\u200D]$/u;
 
 // 僅能出現在運算式起點或一元運算子位置的保留字；若位於 `/` 前方代表後續為正規表示式字面值而非除法。
+// 上下文識別字 `of` 不列入此集合，改於 `for...of` 標頭語境精確標記 `isForOfKeyword`。
 const REGEX_PRECEDING_KEYWORDS = new Set([
   "return",
   "throw",
@@ -34,13 +35,12 @@ const REGEX_PRECEDING_KEYWORDS = new Set([
   "new",
   "await",
   "yield",
-  "of",
   "else",
   "do",
 ]);
 
 // 僅保留真正的 JS 語句／運算子保留字（且未緊接在 `.` 或 `?.` 屬性存取之後）。
-// 刻意排除 `type`、`from`、`module`、`async`、`readonly` 等上下文關鍵字，以免漏抓 `action.type as Kind` 或 `type as Kind`。
+// 刻意排除 `type`、`from`、`module`、`async`、`readonly`、`as` 等上下文關鍵字，以免漏抓 `action.type as Kind`、`type as Kind` 或 `as as number`。
 const NON_EXPR_END_RESERVED = new Set([
   "return",
   "throw",
@@ -59,11 +59,11 @@ const NON_EXPR_END_RESERVED = new Set([
   "class",
   "import",
   "export",
-  "as",
+  "default",
 ]);
 
 const EXPR_END_PUNCT = new Set([")", "]", "}", "!", "++", "--"]);
-const TYPE_START_PUNCT = new Set(["{", "[", "(", "|", "&", "-"]);
+const TYPE_START_PUNCT = new Set(["{", "[", "(", "|", "&", "-", "<"]);
 const STATEMENT_BOUNDARY_KEYWORDS = new Set([
   "const",
   "let",
@@ -167,7 +167,6 @@ const OBJECT_EXPR_PRECEDING_KEYWORDS = new Set([
   "new",
   "await",
   "yield",
-  "of",
 ]);
 
 const REMEDIATION_SINGLE_AS =
@@ -285,6 +284,9 @@ function canEndExpression(tokens, idx) {
     return EXPR_END_PUNCT.has(tok.value);
   }
   if (tok.type === "ident") {
+    if (tok.isForOfKeyword === true) {
+      return false;
+    }
     // 任何緊接於 `.` 或 `?.` 之後的識別字皆為屬性存取（如 `action.type`、`obj.return`），一律可作為運算式結尾。
     const prev = tokens[idx - 1];
     if (
@@ -305,6 +307,9 @@ function canPrecedeRegex(tokens, prevIdx) {
     return true;
   }
   if (prev.type === "punct" && prev.value === "}" && prev.closesNonExprBlock) {
+    return true;
+  }
+  if (prev.type === "ident" && prev.isForOfKeyword === true) {
     return true;
   }
   const beforePrev = tokens[prevIdx - 1];
@@ -610,7 +615,11 @@ function classifyOpenBrace(tokens, enclosingBraceKind, activeTypeAlias) {
   if (prev.type === "punct" && OBJECT_EXPR_PRECEDING_PUNCT.has(prev.value)) {
     return "object_literal";
   }
-  if (prevIsKeyword && OBJECT_EXPR_PRECEDING_KEYWORDS.has(prev.value)) {
+  if (
+    prevIsKeyword &&
+    (OBJECT_EXPR_PRECEDING_KEYWORDS.has(prev.value) ||
+      prev.isForOfKeyword === true)
+  ) {
     return "object_literal";
   }
   if (
@@ -933,10 +942,47 @@ export function tokenizeTypeScript(source) {
         typeAliasHeaderState = startLine === prevTok?.line ? 2 : 0;
       }
 
+      const topGroup = currentGroupTop();
+      const topParen = parenStack[parenStack.length - 1];
+      const isForOfKeyword =
+        !hasEscape &&
+        decoded === "of" &&
+        topParen !== undefined &&
+        topGroup === topParen &&
+        topParen.isForHeader &&
+        !topParen.hasSemicolon &&
+        !topParen.hasAssignment &&
+        !topParen.hasComma &&
+        !topParen.hasForOfKeyword &&
+        !topParen.hasInKeyword &&
+        prevTok !== undefined &&
+        !prevTok.isForOfKeyword &&
+        ((prevTok.type === "ident" &&
+          (prevTok.escaped ||
+            (prevTok.value !== "const" &&
+              prevTok.value !== "let" &&
+              prevTok.value !== "var" &&
+              prevTok.value !== "using" &&
+              !NON_EXPR_END_RESERVED.has(prevTok.value)))) ||
+          (prevTok.type === "punct" &&
+            (prevTok.value === "]" || prevTok.value === "}")));
+      if (isForOfKeyword) {
+        topParen.hasForOfKeyword = true;
+      }
+      if (
+        !hasEscape &&
+        decoded === "in" &&
+        topParen !== undefined &&
+        topGroup === topParen
+      ) {
+        topParen.hasInKeyword = true;
+      }
+
       tokens.push({
         type: "ident",
         value: decoded,
         escaped: hasEscape,
+        ...(isForOfKeyword ? { isForOfKeyword: true } : {}),
         line: startLine,
         column: startCol,
         endLine: line,
@@ -1021,22 +1067,54 @@ export function tokenizeTypeScript(source) {
       }
     }
 
+    if (ch === ";") {
+      const topParen = parenStack[parenStack.length - 1];
+      if (topParen && currentGroupTop() === topParen) {
+        topParen.hasSemicolon = true;
+      }
+    }
+    if (ch === "=") {
+      const topParen = parenStack[parenStack.length - 1];
+      if (topParen && currentGroupTop() === topParen) {
+        topParen.hasAssignment = true;
+      }
+    }
+    if (ch === ",") {
+      const topParen = parenStack[parenStack.length - 1];
+      if (topParen && currentGroupTop() === topParen) {
+        topParen.hasComma = true;
+      }
+    }
+
     if (ch === "(") {
-      const prevIsControlKw =
+      const prevIsForKw =
         prevTok?.type === "ident" &&
         !prevTok.escaped &&
         prevPrevTok?.value !== "." &&
         prevPrevTok?.value !== "?." &&
-        (CONTROL_HEADER_KEYWORDS.has(prevTok.value) ||
+        (prevTok.value === "for" ||
           (prevTok.value === "await" &&
             prevPrevTok?.type === "ident" &&
             !prevPrevTok.escaped &&
             prevPrevTok.value === "for" &&
             tokens[tokens.length - 3]?.value !== "." &&
             tokens[tokens.length - 3]?.value !== "?."));
+      const prevIsControlKw =
+        prevIsForKw ||
+        (prevTok?.type === "ident" &&
+          !prevTok.escaped &&
+          prevPrevTok?.value !== "." &&
+          prevPrevTok?.value !== "?." &&
+          CONTROL_HEADER_KEYWORDS.has(prevTok.value));
       groupSeq += 1;
       parenStack.push({
         isControlHeader: prevIsControlKw,
+        isForHeader: prevIsForKw,
+        hasSemicolon: false,
+        hasAssignment: false,
+        hasComma: false,
+        hasForOfKeyword: false,
+        hasInKeyword: false,
         ternaryCount: 0,
         seq: groupSeq,
       });
@@ -1280,8 +1358,6 @@ function isMappedTypeRemap(tokens, asIdx, bracketStack, braceStack) {
  * 同時確保 `const a = raw as (User)\n{ const b = 1; }` 等括號型別斷言後接 ASI 語句區塊不會被誤判為方法。
  */
 function isMethodNamedAs(tokens, asIdx, braceStack) {
-  const next = tokens[asIdx + 1];
-  if (next?.type !== "punct" || next.value !== "(") return false;
   const enclosingBrace =
     braceStack.length > 0 ? braceStack[braceStack.length - 1] : null;
   if (
@@ -1292,7 +1368,7 @@ function isMethodNamedAs(tokens, asIdx, braceStack) {
     return false;
   }
 
-  // `as(...)` 若能走到此處，代表前方為同行修飾詞（如 `public async as(...)`）；往回掃描至成員邊界 `{` / `;` / `,` / `}` 必須全為合法成員修飾詞。
+  // `as(...)` 或 `as<T>(...)` 若能走到此處，代表前方為同行修飾詞（如 `public async as<T>(...)`）；往回掃描至成員邊界 `{` / `;` / `,` / `}` 必須全為合法成員修飾詞。
   let lead = asIdx - 1;
   while (
     lead >= 0 &&
@@ -1303,19 +1379,82 @@ function isMethodNamedAs(tokens, asIdx, braceStack) {
     lead -= 1;
   }
   const boundary = tokens[lead];
+  const hasExplicitMemberBoundary =
+    boundary?.type === "punct" &&
+    (boundary.value === "{" ||
+      boundary.value === ";" ||
+      boundary.value === "," ||
+      boundary.value === "}");
+  // 允許 class／型別主體內無分號成員換行（ASI）後的方法宣告，但拒絕前一行未結束之運算子或同行前綴運算元。
+  const hasAsiMemberBoundary =
+    (enclosingBrace === "class_body" || enclosingBrace === "type_body") &&
+    boundary !== undefined &&
+    boundary.endLine < tokens[lead + 1].line &&
+    (boundary.type === "number" ||
+      boundary.type === "string" ||
+      boundary.type === "tpl_tail" ||
+      boundary.type === "regex" ||
+      (boundary.type === "punct" &&
+        (boundary.value === ")" ||
+          boundary.value === "]" ||
+          boundary.value === ">" ||
+          boundary.value === "!" ||
+          boundary.value === "++" ||
+          boundary.value === "--")) ||
+      (boundary.type === "ident" &&
+        (boundary.escaped ||
+          (!NON_EXPR_END_RESERVED.has(boundary.value) &&
+            boundary.value !== "as" &&
+            boundary.value !== "extends" &&
+            boundary.value !== "satisfies" &&
+            boundary.value !== "keyof" &&
+            boundary.value !== "infer"))));
+  if (!hasExplicitMemberBoundary && !hasAsiMemberBoundary) {
+    return false;
+  }
+
+  // 允許方法名稱與 `(` 之間存在泛型型別參數 `<T, ...>`，以免 `public async as<T>(x: T): T` 被誤判為 `as <...>` 斷言。
+  let openParenIdx = asIdx + 1;
   if (
-    !boundary ||
-    boundary.type !== "punct" ||
-    (boundary.value !== "{" &&
-      boundary.value !== ";" &&
-      boundary.value !== "," &&
-      boundary.value !== "}")
+    tokens[openParenIdx]?.type === "punct" &&
+    tokens[openParenIdx].value === "<"
+  ) {
+    let angleDepth = 1;
+    let genericBraceDepth = 0;
+    let genericParenDepth = 0;
+    let k = openParenIdx + 1;
+    while (k < tokens.length && angleDepth > 0) {
+      const t = tokens[k];
+      if (t.type === "punct") {
+        if (t.value === "{") genericBraceDepth += 1;
+        else if (t.value === "}") {
+          if (genericBraceDepth === 0) return false;
+          genericBraceDepth -= 1;
+        } else if (t.value === "(") genericParenDepth += 1;
+        else if (t.value === ")") {
+          if (genericParenDepth === 0) return false;
+          genericParenDepth -= 1;
+        } else if (genericBraceDepth === 0 && genericParenDepth === 0) {
+          if (t.value === "<") angleDepth += 1;
+          else if (t.value === ">") angleDepth -= 1;
+          else if (t.value === ";") return false;
+        }
+      }
+      k += 1;
+    }
+    if (angleDepth !== 0) return false;
+    openParenIdx = k;
+  }
+
+  if (
+    tokens[openParenIdx]?.type !== "punct" ||
+    tokens[openParenIdx].value !== "("
   ) {
     return false;
   }
 
   let depth = 1;
-  for (let k = asIdx + 2; k < tokens.length; k += 1) {
+  for (let k = openParenIdx + 1; k < tokens.length; k += 1) {
     if (tokens[k].type === "punct" && tokens[k].value === "(") depth += 1;
     else if (tokens[k].type === "punct" && tokens[k].value === ")") {
       depth -= 1;
@@ -1349,6 +1488,43 @@ function summarizeAsTarget(tokens, asIdx) {
   return next.value;
 }
 
+function isImportOrExportStarAs(tokens, starIdx) {
+  const starPrev = tokens[starIdx - 1];
+  const isModuleKw = (idx) => {
+    const t = tokens[idx];
+    const before = tokens[idx - 1];
+    return (
+      t?.type === "ident" &&
+      !t.escaped &&
+      (t.value === "import" || t.value === "export") &&
+      before?.value !== "." &&
+      before?.value !== "?."
+    );
+  };
+  if (isModuleKw(starIdx - 1)) return true;
+  if (
+    starPrev?.type === "ident" &&
+    !starPrev.escaped &&
+    starPrev.value === "type" &&
+    isModuleKw(starIdx - 2)
+  ) {
+    return true;
+  }
+  if (
+    starPrev?.type === "punct" &&
+    starPrev.value === "," &&
+    tokens[starIdx - 2]?.type === "ident" &&
+    tokens[starIdx - 3]?.type === "ident" &&
+    !tokens[starIdx - 3].escaped &&
+    tokens[starIdx - 3].value === "import" &&
+    tokens[starIdx - 4]?.value !== "." &&
+    tokens[starIdx - 4]?.value !== "?."
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export function scanSourceForTypeAssertions(
   source,
   filePath,
@@ -1359,6 +1535,8 @@ export function scanSourceForTypeAssertions(
   const violations = [];
   const braceStack = [];
   const bracketStack = [];
+  // 記錄已確定屬於關鍵字／運算子／方法名稱而非一般識別字的 `as` token 索引，以便區分 `as as number` 與 `x as as | string`。
+  const nonExprAsIndices = new Set();
 
   for (let i = 0; i < tokens.length; i += 1) {
     const tok = tokens[i];
@@ -1407,13 +1585,29 @@ export function scanSourceForTypeAssertions(
     if (tok.type !== "ident" || tok.value !== "as") continue;
 
     if (prev?.value === "." || prev?.value === "?.") continue;
-    if (prev?.value === "*") continue; // `import * as ns` 或 `export * as ns`
-    if (braceStack[braceStack.length - 1] === "module_specifiers") continue;
-    if (!canEndExpression(tokens, i - 1)) continue;
+    if (prev?.value === "*") {
+      if (isImportOrExportStarAs(tokens, i - 1)) {
+        nonExprAsIndices.add(i);
+      }
+      continue; // `import * as ns`、`export * as ns` 或 `10 * as` 中的首個 `as` 皆非型別斷言運算子
+    }
+    if (braceStack[braceStack.length - 1] === "module_specifiers") {
+      nonExprAsIndices.add(i);
+      continue;
+    }
+    if (!canEndExpression(tokens, i - 1) || nonExprAsIndices.has(i - 1)) continue;
     if (prev.endLine !== tok.line) continue;
     if (!canStartType(next)) continue;
-    if (isMappedTypeRemap(tokens, i, bracketStack, braceStack)) continue;
-    if (isMethodNamedAs(tokens, i, braceStack)) continue;
+    if (isMappedTypeRemap(tokens, i, bracketStack, braceStack)) {
+      nonExprAsIndices.add(i);
+      continue;
+    }
+    if (isMethodNamedAs(tokens, i, braceStack)) {
+      nonExprAsIndices.add(i);
+      continue;
+    }
+
+    nonExprAsIndices.add(i);
 
     if (
       next.type === "ident" &&
@@ -1476,9 +1670,12 @@ export function parseDiffHeaderPath(rawAfterPlusPlusPlus) {
       break;
     }
     if (ch !== "\\") {
-      const encoded = Buffer.from(ch, "utf8");
+      // 完整讀取 UTF-16 代理對字碼點並依實際 code-unit 寬度前進，避免 `core.quotePath=false` 的增補字元被拆成置換字元。
+      const cp = trimmed.codePointAt(i);
+      const sym = String.fromCodePoint(cp);
+      const encoded = Buffer.from(sym, "utf8");
       for (const b of encoded) bytes.push(b);
-      i += 1;
+      i += sym.length;
       continue;
     }
 

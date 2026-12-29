@@ -34,6 +34,7 @@ test ! -e /path/to/project/scripts/invariants/run-invariants.mjs && \
   cp templates/invariants/run-invariants.mjs /path/to/project/scripts/invariants/
 
 # Any language: pre-refactor caller/callee impact checklist
+mkdir -p /path/to/project/docs
 test ! -e /path/to/project/docs/call-graph-checklist.md && \
   cp templates/invariants/call-graph-checklist.md /path/to/project/docs/
 ```
@@ -99,7 +100,7 @@ python3 scripts/invariants/py-import-boundary.py --config scripts/invariants/py-
 
 ```json
 {
-  "pureDirs": ["src/core"],
+  "pureDirs": ["../../src/core"],
   "forbidModules": ["app.adapters", "app.db"],
   "allowModules": [],
   "forbidCalls": ["custom_rpc.send"],
@@ -159,8 +160,8 @@ All executable starters emit a uniform exit code (`0` pass, `1` invariant violat
 | --- | --- | --- |
 | `ok` | `boolean` | `true` only when zero violations occurred |
 | `invariant` | `string` | Identifier of the checker (`ts-no-type-assertions`, `ts-pure-core-boundary`, `py-import-boundary`, `py-call-graph-impact`, `run-invariants`) |
-| `checkedFiles` | `number` | Count of non-symlink files or diff targets scanned |
-| `skippedSymlinks` | `string[]` | Symlink paths encountered and refused without dereferencing |
+| `checkedFiles` | `number` *(conditional)* | Count of non-symlink files or diff targets scanned (omitted on early exit-2 configuration/usage errors in the TypeScript checkers and `py-import-boundary.py`) |
+| `skippedSymlinks` | `string[]` *(conditional)* | Symlink paths encountered and refused without dereferencing (omitted on early exit-2 configuration/usage errors in the TypeScript checkers and `py-import-boundary.py`) |
 | `violations[].rule` | `string` | Stable machine rule ID (`no-type-assertion`, `no-double-type-assertion`, `forbidden-import`, `forbidden-global`, `forbidden-call`, `relative-import-escape`, `symlink-rejected`, etc.) |
 | `violations[].remediation` | `string` | Concrete architectural or type-narrowing fix instructions for agents and humans |
 

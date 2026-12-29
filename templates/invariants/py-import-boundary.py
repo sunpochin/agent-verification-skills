@@ -9,6 +9,7 @@ import io
 import json
 import os
 import sys
+import tempfile
 import tokenize
 from pathlib import Path
 
@@ -140,20 +141,37 @@ REMEDIATION_SYNTAX = (
 )
 
 
+_LOCAL_BINDING: tuple[str, str | None, bool] = ("local", None, False)
+_UNBOUND_BINDING: tuple[str, str | None, bool] = ("unbound", None, False)
+
+
 class _LexicalScope:
     # 使用原生 __slots__ 取代 @dataclass + PEP 563 字串型別註記，避免 Python 3.10–3.12 在 importlib 動態載入但未註冊 sys.modules 時存取 None.__dict__。
-    __slots__ = ("locals", "aliases", "restricted_aliases", "globals_declared", "scope_kind")
+    __slots__ = ("bindings", "globals_declared", "scope_kind", "canonical")
 
-    def __init__(self, scope_kind: str = "module") -> None:
-        self.locals: set[str] = set()
-        self.aliases: dict[str, str] = {}
-        self.restricted_aliases: set[str] = set()
+    def __init__(
+        self,
+        scope_kind: str = "module",
+        canonical: _LexicalScope | None = None,
+    ) -> None:
+        # 每個識別字記錄可能出現的綁定狀態集合，以支援條件分支／迴圈合併後仍保留未綁定或危險別名路徑。
+        self.bindings: dict[str, set[tuple[str, str | None, bool]]] = {}
         self.globals_declared: set[str] = set()
         self.scope_kind = scope_kind
+        self.canonical: _LexicalScope = self if canonical is None else canonical
 
     @property
     def is_class_scope(self) -> bool:
         return self.scope_kind == "class"
+
+    def clone(self, *, preserve_canonical: bool = True) -> _LexicalScope:
+        copied = _LexicalScope(
+            scope_kind=self.scope_kind,
+            canonical=self.canonical if preserve_canonical else None,
+        )
+        copied.bindings = {name: set(states) for name, states in self.bindings.items()}
+        copied.globals_declared = set(self.globals_declared)
+        return copied
 
 
 def _split_csv_items(values: list[str]) -> list[str]:
@@ -207,6 +225,32 @@ def _relative_import_escapes(file_path: Path, pure_boundary: Path, level: int) -
     return not anchor.is_relative_to(boundary_resolved)
 
 
+def _resolve_relative_module_prefix(file_path: Path, pure_boundary: Path, level: int) -> str:
+    """由相對匯入錨點沿 `__init__.py` 向上還原套件完整名稱（無 `__init__.py` 時退回相對於邊界上層目錄）。"""
+    anchor = file_path.resolve().parent
+    for _ in range(max(0, level - 1)):
+        parent = anchor.parent
+        if parent == anchor:
+            return ""
+        anchor = parent
+
+    pkg_parts: list[str] = []
+    cur = anchor
+    while cur != cur.parent and (cur / "__init__.py").is_file():
+        if cur.name:
+            pkg_parts.append(cur.name)
+        cur = cur.parent
+    if pkg_parts:
+        pkg_parts.reverse()
+        return ".".join(pkg_parts)
+
+    boundary_resolved = pure_boundary.resolve()
+    boundary_parent = boundary_resolved.parent
+    if anchor.is_relative_to(boundary_resolved) and boundary_parent != boundary_resolved:
+        return ".".join(anchor.relative_to(boundary_parent).parts)
+    return anchor.name
+
+
 def _decode_source_lines(raw_bytes: bytes) -> list[str]:
     try:
         encoding, _ = tokenize.detect_encoding(io.BytesIO(raw_bytes).readline)
@@ -248,38 +292,133 @@ def _collect_del_names(target: ast.AST) -> list[str]:
     return names
 
 
-def _resolve_identifier(
+def _is_irrefutable_pattern(pattern: ast.AST) -> bool:
+    stack: list[ast.AST] = [pattern]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, ast.MatchAs):
+            if cur.pattern is None:
+                return True
+            stack.append(cur.pattern)
+        elif isinstance(cur, ast.MatchOr):
+            stack.extend(cur.patterns)
+    return False
+
+
+def _collect_match_pattern_info(pattern: ast.AST) -> tuple[list[str], list[ast.AST], bool]:
+    """抽取 `match` 樣式所綁定的名稱、內含運算式與無守衛時是否必定命中。"""
+    bound_names: list[str] = []
+    expr_nodes: list[ast.AST] = []
+    stack: list[ast.AST] = [pattern]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, ast.MatchAs):
+            if cur.name:
+                bound_names.append(cur.name)
+            if cur.pattern is not None:
+                stack.append(cur.pattern)
+        elif isinstance(cur, ast.MatchStar):
+            if cur.name:
+                bound_names.append(cur.name)
+        elif isinstance(cur, ast.MatchMapping):
+            if cur.rest:
+                bound_names.append(cur.rest)
+            expr_nodes.extend(cur.keys)
+            stack.extend(cur.patterns)
+        elif isinstance(cur, ast.MatchSequence):
+            stack.extend(cur.patterns)
+        elif isinstance(cur, ast.MatchClass):
+            expr_nodes.append(cur.cls)
+            stack.extend(cur.patterns)
+            stack.extend(cur.kwd_patterns)
+        elif isinstance(cur, ast.MatchOr):
+            stack.extend(cur.patterns)
+        elif isinstance(cur, ast.MatchValue):
+            expr_nodes.append(cur.value)
+    return bound_names, expr_nodes, _is_irrefutable_pattern(pattern)
+
+
+def _clone_scope_chain(scopes: list[_LexicalScope]) -> list[_LexicalScope]:
+    return [scope.clone() for scope in scopes]
+
+
+def _merge_scope_chains(
+    branches: list[list[_LexicalScope]],
+    target: list[_LexicalScope],
+) -> None:
+    """合併多條控制流程分支的名稱綁定集合；任一路徑未綁定或指向危險別名皆會保留。"""
+    for idx, dst in enumerate(target):
+        branch_scopes = [branch[idx] for branch in branches]
+        for b in branch_scopes:
+            dst.globals_declared.update(b.globals_declared)
+        all_names: set[str] = set()
+        for b in branch_scopes:
+            all_names.update(b.bindings.keys())
+        merged_bindings: dict[str, set[tuple[str, str | None, bool]]] = {}
+        for name in all_names:
+            merged_states: set[tuple[str, str | None, bool]] = set()
+            for b in branch_scopes:
+                states = b.bindings.get(name)
+                if not states:
+                    merged_states.add(_UNBOUND_BINDING)
+                else:
+                    merged_states.update(states)
+            if merged_states != {_UNBOUND_BINDING}:
+                merged_bindings[name] = merged_states
+        dst.bindings = merged_bindings
+
+
+def _resolve_identifier_states(
     ident: str, scope_chain: list[_LexicalScope]
-) -> tuple[str, str | None, bool]:
-    """回傳 ('alias', target, is_restricted) | ('local', None, False) | ('ambient', None, False)。"""
+) -> list[tuple[str, str | None, bool]]:
+    """回傳所有可能解析結果：('alias', target, is_restricted) | ('local', None, False) | ('ambient', None, False)。"""
+    results: list[tuple[str, str | None, bool]] = []
+    seen: set[tuple[str, str | None, bool]] = set()
+
+    def add_state(state: tuple[str, str | None, bool]) -> None:
+        if state not in seen:
+            seen.add(state)
+            results.append(state)
+
     top = scope_chain[-1]
     if ident in top.globals_declared:
-        mod_scope = scope_chain[0]
-        if ident in mod_scope.aliases:
-            return ("alias", mod_scope.aliases[ident], ident in mod_scope.restricted_aliases)
-        if ident in mod_scope.locals:
-            return ("local", None, False)
-        return ("ambient", None, False)
+        mod_states = scope_chain[0].bindings.get(ident)
+        if not mod_states:
+            return [("ambient", None, False)]
+        for state in sorted(mod_states, key=lambda s: (s[0], s[1] or "", s[2])):
+            if state == _UNBOUND_BINDING:
+                add_state(("ambient", None, False))
+            else:
+                add_state(state)
+        return results
 
+    may_fall_through = True
     for idx in range(len(scope_chain) - 1, -1, -1):
         scope = scope_chain[idx]
         # Python 類別區塊（ClassDef）的綁定不會延伸至方法、lambda、巢狀類別或推導式主體作用域，避免 `def open(self)` 遮蔽內建 `open`。
         if scope.is_class_scope and idx != len(scope_chain) - 1:
             continue
-        if ident in scope.aliases:
-            return ("alias", scope.aliases[ident], ident in scope.restricted_aliases)
-        if ident in scope.locals:
-            return ("local", None, False)
-    return ("ambient", None, False)
+        states = scope.bindings.get(ident)
+        if not states:
+            continue
+        has_unbound = _UNBOUND_BINDING in states
+        for state in sorted(states, key=lambda s: (s[0], s[1] or "", s[2])):
+            if state != _UNBOUND_BINDING:
+                add_state(state)
+        if not has_unbound:
+            may_fall_through = False
+            break
+
+    if may_fall_through:
+        add_state(("ambient", None, False))
+    return results
 
 
 def _bind_local(name: str, scope_chain: list[_LexicalScope]) -> None:
     target_scope = (
         scope_chain[0] if name in scope_chain[-1].globals_declared else scope_chain[-1]
     )
-    target_scope.locals.add(name)
-    target_scope.aliases.pop(name, None)
-    target_scope.restricted_aliases.discard(name)
+    target_scope.bindings[name] = {_LOCAL_BINDING}
 
 
 def _bind_alias(
@@ -292,12 +431,7 @@ def _bind_alias(
     target_scope = (
         scope_chain[0] if name in scope_chain[-1].globals_declared else scope_chain[-1]
     )
-    target_scope.aliases[name] = resolved
-    if restricted:
-        target_scope.restricted_aliases.add(name)
-    else:
-        target_scope.restricted_aliases.discard(name)
-    target_scope.locals.discard(name)
+    target_scope.bindings[name] = {("alias", resolved, restricted)}
 
 
 def _unbind_name(name: str, scope_chain: list[_LexicalScope]) -> None:
@@ -305,9 +439,7 @@ def _unbind_name(name: str, scope_chain: list[_LexicalScope]) -> None:
     target_scope = (
         scope_chain[0] if name in scope_chain[-1].globals_declared else scope_chain[-1]
     )
-    target_scope.locals.discard(name)
-    target_scope.aliases.pop(name, None)
-    target_scope.restricted_aliases.discard(name)
+    target_scope.bindings.pop(name, None)
 
 
 def scan_python_bytes(
@@ -316,6 +448,7 @@ def scan_python_bytes(
     *,
     pure_boundary: Path,
     forbidden_modules: set[str],
+    custom_forbidden_modules: set[str] | None = None,
     allowed_modules: set[str] | None = None,
     forbidden_calls: set[str],
     allowed_calls: set[str] | None = None,
@@ -324,6 +457,11 @@ def scan_python_bytes(
     """以純 bytes 呼叫 `ast.parse`（原生支援 UTF-8 BOM 與 PEP 263 編碼標頭），並以非遞迴工作堆疊遍歷 AST。"""
     allowed_mod_set = allowed_modules or set()
     allowed_call_set = allowed_calls or set()
+    custom_forbidden_mod_set = (
+        (forbidden_modules - set(DEFAULT_FORBIDDEN_MODULES))
+        if custom_forbidden_modules is None
+        else custom_forbidden_modules
+    )
     reported_file = display_path or str(file_path)
     lines = _decode_source_lines(raw_bytes)
 
@@ -351,43 +489,52 @@ def scan_python_bytes(
         ]
 
     violations: list[dict[str, object]] = []
-    bare_forbidden_builtins = {
-        rule for rule in forbidden_calls if "." not in rule and rule not in allowed_call_set
-    }
+
+    def expand_call_candidates(target: str) -> list[str]:
+        candidates = [target]
+        if target.startswith(("builtins.", "__builtins__.")):
+            candidates.append(target.split(".", 1)[1])
+        return candidates
+
+    def match_forbidden_call_candidates(candidates: list[str]) -> tuple[str | None, bool]:
+        if any(_is_explicitly_allowed(c, allowed_call_set) for c in candidates):
+            return (None, True)
+        for candidate in candidates:
+            for rule in sorted(forbidden_calls):
+                if candidate == rule or candidate.startswith(f"{rule}."):
+                    return (rule, False)
+        return (None, False)
 
     def check_call_node(node: ast.Call, scope_chain: list[_LexicalScope]) -> bool:
-        """檢查呼叫節點；若已判定為違規或已作為直接識別字呼叫檢查完畢，回傳是否略過 node.func 的二次裸名檢查。"""
+        """檢查呼叫節點；若已判定為違規或已作為明確允許／直接識別字呼叫檢查完畢，回傳是否略過 node.func 的二次檢查。"""
         raw_callee = _dotted_expr_name(node.func)
         if not raw_callee:
             return False
 
         head, dot, tail = raw_callee.partition(".")
-        kind, alias_target, _ = _resolve_identifier(head, scope_chain)
-
-        if kind == "local":
-            return isinstance(node.func, ast.Name)
-
-        candidates: list[str] = []
-        if kind == "alias" and alias_target is not None:
-            # 匯入的安全同名符號（例如 `from re import compile`）僅比對實際目標 `re.compile`，不誤判為內建 `compile`。
-            resolved = f"{alias_target}.{tail}" if dot else alias_target
-            candidates.append(resolved)
-        else:
-            candidates.append(raw_callee)
-
-        for candidate in list(candidates):
-            if candidate.startswith("builtins.") or candidate.startswith("__builtins__."):
-                candidates.append(candidate.split(".", 1)[1])
-
-        if any(_is_explicitly_allowed(c, allowed_call_set) for c in candidates):
-            return isinstance(node.func, ast.Name)
+        states = _resolve_identifier_states(head, scope_chain)
 
         matched_call: str | None = None
-        for candidate in candidates:
-            for rule in sorted(forbidden_calls):
-                if candidate == rule or candidate.startswith(f"{rule}."):
-                    matched_call = rule
-                    break
+        has_restricted = False
+        all_explicitly_allowed = True
+        has_non_local = False
+
+        for kind, alias_target, is_restricted in states:
+            if kind == "local":
+                continue
+            has_non_local = True
+            if is_restricted:
+                has_restricted = True
+            target = (
+                (f"{alias_target}.{tail}" if dot else alias_target)
+                if (kind == "alias" and alias_target is not None)
+                else raw_callee
+            )
+            matched_call, was_allowed = match_forbidden_call_candidates(
+                expand_call_candidates(target)
+            )
+            if not was_allowed:
+                all_explicitly_allowed = False
             if matched_call:
                 break
 
@@ -408,40 +555,60 @@ def scan_python_bytes(
             )
             return True
 
+        if has_non_local and all_explicitly_allowed and not has_restricted:
+            return True
+        if not has_non_local:
+            return True
+
         return isinstance(node.func, ast.Name)
 
     def check_load_name(node: ast.Name, scope_chain: list[_LexicalScope]) -> None:
         ident = node.id
-        kind, alias_target, is_restricted = _resolve_identifier(ident, scope_chain)
-        if kind == "local":
-            return
-        if kind == "alias" and alias_target is not None:
-            if is_restricted:
-                matched_mod = _matches_module_rule(
-                    alias_target, forbidden_modules, allowed_mod_set
+        states = _resolve_identifier_states(ident, scope_chain)
+
+        for kind, alias_target, is_restricted in states:
+            if kind == "local":
+                continue
+            if kind == "alias" and alias_target is not None:
+                if is_restricted:
+                    matched_mod = _matches_module_rule(
+                        alias_target, forbidden_modules, allowed_mod_set
+                    )
+                    if matched_mod is not None:
+                        violations.append(
+                            {
+                                "rule": "forbidden-import",
+                                "file": reported_file,
+                                "line": node.lineno,
+                                "column": (node.col_offset or 0) + 1,
+                                "snippet": snippet_at(node.lineno),
+                                "message": (
+                                    f"Pure module references restricted root module `{ident}` "
+                                    f"(resolved to forbidden module `{alias_target}`, matched rule `{matched_mod}`)."
+                                ),
+                                "remediation": REMEDIATION_FORBIDDEN_IMPORT,
+                            }
+                        )
+                        return
+                matched_call, _ = match_forbidden_call_candidates(
+                    expand_call_candidates(alias_target)
                 )
-                if matched_mod is not None:
+                if matched_call:
                     violations.append(
                         {
-                            "rule": "forbidden-import",
+                            "rule": "forbidden-call",
                             "file": reported_file,
                             "line": node.lineno,
                             "column": (node.col_offset or 0) + 1,
                             "snippet": snippet_at(node.lineno),
-                            "message": (
-                                f"Pure module references restricted root module `{ident}` "
-                                f"(resolved to forbidden module `{alias_target}`, matched rule `{matched_mod}`)."
-                            ),
-                            "remediation": REMEDIATION_FORBIDDEN_IMPORT,
+                            "message": f"Pure module references forbidden builtin `{ident}` (resolved to `{alias_target}`).",
+                            "remediation": REMEDIATION_FORBIDDEN_CALL,
                         }
                     )
                     return
-            stripped = (
-                alias_target.split(".", 1)[1]
-                if alias_target.startswith(("builtins.", "__builtins__."))
-                else alias_target
-            )
-            if stripped in bare_forbidden_builtins:
+                continue
+
+            if ident == "__builtins__" and "__builtins__" not in allowed_call_set:
                 violations.append(
                     {
                         "rule": "forbidden-call",
@@ -449,50 +616,57 @@ def scan_python_bytes(
                         "line": node.lineno,
                         "column": (node.col_offset or 0) + 1,
                         "snippet": snippet_at(node.lineno),
-                        "message": f"Pure module references forbidden builtin `{ident}` (resolved to `{alias_target}`).",
+                        "message": "Pure module accesses `__builtins__` directly.",
                         "remediation": REMEDIATION_FORBIDDEN_CALL,
                     }
                 )
-            return
+                return
 
-        if ident == "__builtins__" and "__builtins__" not in allowed_call_set:
-            violations.append(
-                {
-                    "rule": "forbidden-call",
-                    "file": reported_file,
-                    "line": node.lineno,
-                    "column": (node.col_offset or 0) + 1,
-                    "snippet": snippet_at(node.lineno),
-                    "message": "Pure module accesses `__builtins__` directly.",
-                    "remediation": REMEDIATION_FORBIDDEN_CALL,
-                }
-            )
-            return
-
-        if ident in bare_forbidden_builtins:
-            violations.append(
-                {
-                    "rule": "forbidden-call",
-                    "file": reported_file,
-                    "line": node.lineno,
-                    "column": (node.col_offset or 0) + 1,
-                    "snippet": snippet_at(node.lineno),
-                    "message": (
-                        f"Pure module references forbidden builtin `{ident}` "
-                        f"(aliasing or passing forbidden builtins is not allowed)."
-                    ),
-                    "remediation": REMEDIATION_FORBIDDEN_CALL,
-                }
-            )
+            matched_call, _ = match_forbidden_call_candidates([ident])
+            if matched_call:
+                violations.append(
+                    {
+                        "rule": "forbidden-call",
+                        "file": reported_file,
+                        "line": node.lineno,
+                        "column": (node.col_offset or 0) + 1,
+                        "snippet": snippet_at(node.lineno),
+                        "message": (
+                            f"Pure module references forbidden builtin `{ident}` "
+                            f"(aliasing or passing forbidden builtins is not allowed)."
+                        ),
+                        "remediation": REMEDIATION_FORBIDDEN_CALL,
+                    }
+                )
+                return
 
     root_scope = _LexicalScope()
-    # 工作堆疊元素：("node", ast_node, scope_chain) 或 ("bind_names", [names], scope_chain)
+    # 延後檢查函式主體（保留預設參數與裝飾器於定義當下作用域），使模組頂層索引完成後才解析閉包／前向參照，並隔離各自 global 副作用。
+    deferred_functions: list[tuple[ast.AST, _LexicalScope, list[_LexicalScope]]] = []
+    # 工作堆疊元素：("node", ast_node, scope_chain) 與各種控制流程／綁定續接指令
     work_stack: list[tuple[str, object, list[_LexicalScope]]] = [
         ("node", stmt, [root_scope]) for stmt in reversed(tree.body)
     ]
 
     try:
-        while work_stack:
+        while True:
+            if not work_stack:
+                if not deferred_functions:
+                    break
+                fn_node, fn_scope, enclosing_canonical_scopes = deferred_functions.pop(0)
+                # 每個延後函式各自複製隔離的模組／外層作用域，避免未呼叫函式內的 `global open = str` 污染模組或兄弟函式狀態。
+                isolated_enclosing = [
+                    scope.clone(preserve_canonical=False)
+                    for scope in enclosing_canonical_scopes
+                ]
+                inner_scopes = [*isolated_enclosing, fn_scope]
+                if isinstance(fn_node, ast.Lambda):
+                    work_stack.append(("node", fn_node.body, inner_scopes))
+                elif isinstance(fn_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    for stmt in reversed(fn_node.body):
+                        work_stack.append(("node", stmt, inner_scopes))
+                continue
+
             op, payload, scopes = work_stack.pop()
             if op == "bind_names":
                 for bound_name in payload:  # type: ignore[union-attr]
@@ -501,6 +675,152 @@ def scan_python_bytes(
             if op == "unbind_names":
                 for unbound_name in payload:  # type: ignore[union-attr]
                     _unbind_name(str(unbound_name), scopes)
+                continue
+            if op == "merge_scopes":
+                _merge_scope_chains(payload, scopes)  # type: ignore[arg-type]
+                continue
+            if op == "if_branches":
+                body_stmts, orelse_stmts = payload  # type: ignore[misc]
+                then_scopes = _clone_scope_chain(scopes)
+                else_scopes = _clone_scope_chain(scopes)
+                work_stack.append(("merge_scopes", [then_scopes, else_scopes], scopes))
+                for stmt in reversed(orelse_stmts):
+                    work_stack.append(("node", stmt, else_scopes))
+                for stmt in reversed(body_stmts):
+                    work_stack.append(("node", stmt, then_scopes))
+                continue
+            if op == "boolop_tail":
+                rest_values = payload  # type: ignore[assignment]
+                collected_states = [_clone_scope_chain(scopes)]
+                next_scopes = _clone_scope_chain(scopes)
+                work_stack.append(
+                    ("boolop_step", (rest_values[1:], collected_states, scopes), next_scopes)
+                )
+                work_stack.append(("node", rest_values[0], next_scopes))
+                continue
+            if op == "boolop_step":
+                remaining, collected_states, target_scopes = payload  # type: ignore[misc]
+                collected_states.append(_clone_scope_chain(scopes))
+                if remaining:
+                    work_stack.append(
+                        (
+                            "boolop_step",
+                            (remaining[1:], collected_states, target_scopes),
+                            scopes,
+                        )
+                    )
+                    work_stack.append(("node", remaining[0], scopes))
+                else:
+                    _merge_scope_chains(collected_states, target_scopes)
+                continue
+            if op == "for_after_iter":
+                for_node = payload  # type: ignore[assignment]
+                assert isinstance(for_node, (ast.For, ast.AsyncFor))
+                zero_iter_scopes = _clone_scope_chain(scopes)
+                body_scopes = _clone_scope_chain(scopes)
+                bound = _collect_store_names(for_node.target)
+                work_stack.append(
+                    ("loop_after_body", (for_node.orelse, zero_iter_scopes, body_scopes), scopes)
+                )
+                for stmt in reversed(for_node.body):
+                    work_stack.append(("node", stmt, body_scopes))
+                if bound:
+                    work_stack.append(("bind_names", bound, body_scopes))
+                work_stack.append(("node", for_node.target, body_scopes))
+                continue
+            if op == "while_after_test":
+                while_node = payload  # type: ignore[assignment]
+                assert isinstance(while_node, ast.While)
+                zero_iter_scopes = _clone_scope_chain(scopes)
+                body_scopes = _clone_scope_chain(scopes)
+                work_stack.append(
+                    ("loop_after_body", (while_node.orelse, zero_iter_scopes, body_scopes), scopes)
+                )
+                for stmt in reversed(while_node.body):
+                    work_stack.append(("node", stmt, body_scopes))
+                continue
+            if op == "loop_after_body":
+                orelse_stmts, zero_iter_scopes, body_scopes = payload  # type: ignore[misc]
+                if not orelse_stmts:
+                    _merge_scope_chains([zero_iter_scopes, body_scopes], scopes)
+                else:
+                    orelse_scopes = _clone_scope_chain(zero_iter_scopes)
+                    _merge_scope_chains([zero_iter_scopes, body_scopes], orelse_scopes)
+                    work_stack.append(("merge_scopes", [body_scopes, orelse_scopes], scopes))
+                    for stmt in reversed(orelse_stmts):
+                        work_stack.append(("node", stmt, orelse_scopes))
+                continue
+            if op == "try_after_body":
+                try_node, entry_scopes, try_body_scopes = payload  # type: ignore[misc]
+                handler_entry_base = _clone_scope_chain(entry_scopes)
+                _merge_scope_chains([entry_scopes, try_body_scopes], handler_entry_base)
+
+                exit_chains: list[list[_LexicalScope]] = []
+                no_exc_scopes = (
+                    _clone_scope_chain(try_body_scopes)
+                    if try_node.orelse
+                    else try_body_scopes
+                )
+                exit_chains.append(no_exc_scopes)
+
+                handler_pairs: list[tuple[ast.ExceptHandler, list[_LexicalScope]]] = []
+                for handler in try_node.handlers:
+                    h_scopes = _clone_scope_chain(handler_entry_base)
+                    handler_pairs.append((handler, h_scopes))
+                    exit_chains.append(h_scopes)
+
+                work_stack.append(
+                    ("try_before_finally", (try_node.finalbody, exit_chains), scopes)
+                )
+                for handler, h_scopes in reversed(handler_pairs):
+                    # Python 3 在离开 except 區塊後會自動解除 `as name` 綁定，避免錯誤遮蔽 try 之後的內建名稱。
+                    if handler.name:
+                        work_stack.append(("unbind_names", [handler.name], h_scopes))
+                    for stmt in reversed(handler.body):
+                        work_stack.append(("node", stmt, h_scopes))
+                    if handler.name:
+                        work_stack.append(("bind_names", [handler.name], h_scopes))
+                    if handler.type:
+                        work_stack.append(("node", handler.type, h_scopes))
+                for stmt in reversed(try_node.orelse):
+                    work_stack.append(("node", stmt, no_exc_scopes))
+                continue
+            if op == "try_before_finally":
+                finalbody, exit_chains = payload  # type: ignore[misc]
+                _merge_scope_chains(exit_chains, scopes)
+                for stmt in reversed(finalbody):
+                    work_stack.append(("node", stmt, scopes))
+                continue
+            if op == "match_after_subject":
+                match_node = payload  # type: ignore[assignment]
+                assert isinstance(match_node, ast.Match)
+                case_items: list[
+                    tuple[ast.match_case, list[_LexicalScope], list[str], list[ast.AST]]
+                ] = []
+                case_exit_chains: list[list[_LexicalScope]] = []
+                has_irrefutable = False
+                for case in match_node.cases:
+                    c_scopes = _clone_scope_chain(scopes)
+                    pat_bound, pat_exprs, irrefutable = _collect_match_pattern_info(case.pattern)
+                    if case.guard is None and irrefutable:
+                        has_irrefutable = True
+                    case_items.append((case, c_scopes, pat_bound, pat_exprs))
+                    case_exit_chains.append(c_scopes)
+                exit_chains = (
+                    case_exit_chains
+                    if has_irrefutable
+                    else [*case_exit_chains, _clone_scope_chain(scopes)]
+                )
+                work_stack.append(("merge_scopes", exit_chains, scopes))
+                for case, c_scopes, pat_bound, pat_exprs in reversed(case_items):
+                    for stmt in reversed(case.body):
+                        work_stack.append(("node", stmt, c_scopes))
+                    if case.guard:
+                        work_stack.append(("node", case.guard, c_scopes))
+                    if pat_bound:
+                        work_stack.append(("bind_names", pat_bound, c_scopes))
+                    for expr in reversed(pat_exprs):
+                        work_stack.append(("node", expr, c_scopes))
                 continue
 
             node = payload  # type: ignore[assignment]
@@ -565,13 +885,50 @@ def scan_python_bytes(
                             }
                         )
                     else:
-                        # 留在純邊界內的相對匯入（如 `from .code import parse`）屬於同套件模組，不得套用標準函式庫黑名單。
-                        dots = "." * node.level
-                        rel_base = f"{dots}{node.module or ''}"
+                        # 留在純邊界內的相對匯入需解析完整套件路徑以套用自訂規則，同時免除預設標準函式庫黑名單對同套件 `.http`／`.code` 的誤報。
+                        pkg_prefix = _resolve_relative_module_prefix(
+                            file_path, pure_boundary, node.level
+                        )
+                        base_mod = (
+                            f"{pkg_prefix}.{node.module}"
+                            if (pkg_prefix and node.module)
+                            else (node.module or pkg_prefix)
+                        )
                         for alias in node.names:
+                            full_target = f"{base_mod}.{alias.name}" if base_mod else alias.name
                             if alias.name != "*":
                                 local_name = alias.asname or alias.name
-                                _bind_alias(local_name, f"{rel_base}.{alias.name}", scopes)
+                                _bind_alias(local_name, full_target, scopes)
+
+                            if _is_explicitly_allowed(full_target, allowed_mod_set) or (
+                                base_mod and _is_explicitly_allowed(base_mod, allowed_mod_set)
+                            ):
+                                continue
+
+                            matched = None
+                            if base_mod:
+                                matched = _matches_module_rule(
+                                    base_mod, custom_forbidden_mod_set, allowed_mod_set
+                                )
+                            if not matched:
+                                matched = _matches_module_rule(
+                                    full_target, custom_forbidden_mod_set, allowed_mod_set
+                                )
+                            if matched:
+                                violations.append(
+                                    {
+                                        "rule": "forbidden-import",
+                                        "file": reported_file,
+                                        "line": node.lineno,
+                                        "column": (node.col_offset or 0) + 1,
+                                        "snippet": snippet_at(node.lineno),
+                                        "message": (
+                                            f"Pure module imports forbidden target `{full_target}` "
+                                            f"(matched rule `{matched}`)."
+                                        ),
+                                        "remediation": REMEDIATION_FORBIDDEN_IMPORT,
+                                    }
+                                )
                     continue
 
                 base_mod = node.module or ""
@@ -622,14 +979,13 @@ def scan_python_bytes(
                 if node.args.kwarg:
                     all_args.append(node.args.kwarg)
                 for arg in all_args:
-                    fn_scope.locals.add(arg.arg)
+                    fn_scope.bindings[arg.arg] = {_LOCAL_BINDING}
 
-                inner_scopes = [*scopes, fn_scope]
-                if isinstance(node, ast.Lambda):
-                    work_stack.append(("node", node.body, inner_scopes))
-                else:
-                    for stmt in reversed(node.body):
-                        work_stack.append(("node", stmt, inner_scopes))
+                # 記錄規範外層作用域並將函式主體延後至 Pass 2 檢查；裝飾器、預設參數與型別註記仍於定義當下作用域立即檢查。
+                deferred_functions.append(
+                    (node, fn_scope, [scope.canonical for scope in scopes])
+                )
+                if not isinstance(node, ast.Lambda):
                     work_stack.append(("bind_names", [node.name], scopes))
                     if node.returns:
                         work_stack.append(("node", node.returns, scopes))
@@ -674,11 +1030,15 @@ def scan_python_bytes(
 
             if isinstance(node, ast.AnnAssign):
                 bound = _collect_store_names(node.target)
-                # 模組與類別層級的裸型別註記（如 `open: object`）不會建立變數綁定，不得遮蔽後續對內建 `open` 的呼叫。
+                # 模組、類別層級或函式內加括號目標（`simple == 0`，如 `(open): object`）的裸型別註記不會建立執行期綁定。
                 top_scope = scopes[-1]
                 if node.value is not None:
                     bound_to_record = bound
-                elif top_scope.scope_kind == "function" and isinstance(node.target, ast.Name):
+                elif (
+                    top_scope.scope_kind == "function"
+                    and bool(node.simple)
+                    and isinstance(node.target, ast.Name)
+                ):
                     bound_to_record = [
                         name for name in bound if name not in top_scope.globals_declared
                     ]
@@ -709,15 +1069,62 @@ def scan_python_bytes(
                     work_stack.append(("node", target, scopes))
                 continue
 
-            if isinstance(node, (ast.For, ast.AsyncFor)):
-                bound = _collect_store_names(node.target)
-                for stmt in reversed(node.orelse):
-                    work_stack.append(("node", stmt, scopes))
+            if isinstance(node, (ast.With, ast.AsyncWith)):
+                # 依序求值 context_expr 並綁定對應 optional_vars 後才檢查主體，使後續項目與 body 都能看見新綁定。
                 for stmt in reversed(node.body):
                     work_stack.append(("node", stmt, scopes))
-                work_stack.append(("bind_names", bound, scopes))
-                work_stack.append(("node", node.target, scopes))
+                for item in reversed(node.items):
+                    if item.optional_vars is not None:
+                        bound = _collect_store_names(item.optional_vars)
+                        if bound:
+                            work_stack.append(("bind_names", bound, scopes))
+                        work_stack.append(("node", item.optional_vars, scopes))
+                    work_stack.append(("node", item.context_expr, scopes))
+                continue
+
+            if isinstance(node, ast.If):
+                work_stack.append(("if_branches", (node.body, node.orelse), scopes))
+                work_stack.append(("node", node.test, scopes))
+                continue
+
+            if isinstance(node, ast.IfExp):
+                work_stack.append(("if_branches", ([node.body], [node.orelse]), scopes))
+                work_stack.append(("node", node.test, scopes))
+                continue
+
+            if isinstance(node, ast.BoolOp):
+                if not node.values:
+                    continue
+                if len(node.values) == 1:
+                    work_stack.append(("node", node.values[0], scopes))
+                    continue
+                work_stack.append(("boolop_tail", node.values[1:], scopes))
+                work_stack.append(("node", node.values[0], scopes))
+                continue
+
+            if isinstance(node, (ast.For, ast.AsyncFor)):
+                work_stack.append(("for_after_iter", node, scopes))
                 work_stack.append(("node", node.iter, scopes))
+                continue
+
+            if isinstance(node, ast.While):
+                work_stack.append(("while_after_test", node, scopes))
+                work_stack.append(("node", node.test, scopes))
+                continue
+
+            if isinstance(node, ast.Try) or (
+                hasattr(ast, "TryStar") and isinstance(node, ast.TryStar)
+            ):
+                entry_scopes = _clone_scope_chain(scopes)
+                try_body_scopes = _clone_scope_chain(scopes)
+                work_stack.append(("try_after_body", (node, entry_scopes, try_body_scopes), scopes))
+                for stmt in reversed(node.body):
+                    work_stack.append(("node", stmt, try_body_scopes))
+                continue
+
+            if isinstance(node, ast.Match):
+                work_stack.append(("match_after_subject", node, scopes))
+                work_stack.append(("node", node.subject, scopes))
                 continue
 
             if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
@@ -744,7 +1151,7 @@ def scan_python_bytes(
                     work_stack.append(("node", kw.value, scopes))
                 for arg_node in reversed(node.args):
                     work_stack.append(("node", arg_node, scopes))
-                if not (skip_func_bare_name and isinstance(node.func, ast.Name)):
+                if not skip_func_bare_name:
                     work_stack.append(("node", node.func, scopes))
                 continue
 
@@ -752,28 +1159,86 @@ def scan_python_bytes(
                 dotted = _dotted_expr_name(node)
                 if dotted is not None:
                     head, _, tail = dotted.partition(".")
-                    kind, alias_target, is_restricted = _resolve_identifier(head, scopes)
-                    if kind == "alias" and alias_target is not None and is_restricted:
-                        resolved_dotted = f"{alias_target}.{tail}"
-                        matched_mod = _matches_module_rule(
-                            resolved_dotted, forbidden_modules, allowed_mod_set
+                    states = _resolve_identifier_states(head, scopes)
+                    all_guarded = True
+                    has_restricted = False
+                    violated = False
+
+                    for kind, alias_target, is_restricted in states:
+                        if kind == "local":
+                            continue
+                        if kind == "alias" and alias_target is not None:
+                            resolved_dotted = f"{alias_target}.{tail}"
+                            if is_restricted:
+                                has_restricted = True
+                                matched_mod = _matches_module_rule(
+                                    resolved_dotted, forbidden_modules, allowed_mod_set
+                                )
+                                if matched_mod is not None:
+                                    violations.append(
+                                        {
+                                            "rule": "forbidden-import",
+                                            "file": reported_file,
+                                            "line": node.lineno,
+                                            "column": (node.col_offset or 0) + 1,
+                                            "snippet": snippet_at(node.lineno),
+                                            "message": (
+                                                f"Pure module accesses forbidden module member `{resolved_dotted}` "
+                                                f"via restricted root import `{head}` (matched rule `{matched_mod}`)."
+                                            ),
+                                            "remediation": REMEDIATION_FORBIDDEN_IMPORT,
+                                        }
+                                    )
+                                    violated = True
+                                    break
+                            matched_call, was_allowed = match_forbidden_call_candidates(
+                                expand_call_candidates(resolved_dotted)
+                            )
+                            if matched_call:
+                                violations.append(
+                                    {
+                                        "rule": "forbidden-call",
+                                        "file": reported_file,
+                                        "line": node.lineno,
+                                        "column": (node.col_offset or 0) + 1,
+                                        "snippet": snippet_at(node.lineno),
+                                        "message": (
+                                            f"Pure module references forbidden call `{dotted}` "
+                                            f"(resolved to `{resolved_dotted}`, matched rule `{matched_call}`)."
+                                        ),
+                                        "remediation": REMEDIATION_FORBIDDEN_CALL,
+                                    }
+                                )
+                                violated = True
+                                break
+                            if not (is_restricted or was_allowed):
+                                all_guarded = False
+                            continue
+
+                        all_guarded = False
+                        matched_call, _ = match_forbidden_call_candidates(
+                            expand_call_candidates(dotted)
                         )
-                        if matched_mod is not None:
+                        if matched_call:
                             violations.append(
                                 {
-                                    "rule": "forbidden-import",
+                                    "rule": "forbidden-call",
                                     "file": reported_file,
                                     "line": node.lineno,
                                     "column": (node.col_offset or 0) + 1,
                                     "snippet": snippet_at(node.lineno),
                                     "message": (
-                                        f"Pure module accesses forbidden module member `{resolved_dotted}` "
-                                        f"via restricted root import `{head}` (matched rule `{matched_mod}`)."
+                                        f"Pure module references forbidden call `{dotted}` "
+                                        f"(matched rule `{matched_call}`)."
                                     ),
-                                    "remediation": REMEDIATION_FORBIDDEN_IMPORT,
+                                    "remediation": REMEDIATION_FORBIDDEN_CALL,
                                 }
                             )
-                        # 已對完整點號存取鏈完成受限根模組驗證，不拆解內層屬性鏈以免誤報 `os.path.join` 的根名 `os`。
+                            violated = True
+                            break
+
+                    if violated or has_restricted or all_guarded:
+                        # 已明確違規或由受限根模組／允許清單完整判定，不拆解內層屬性鏈以免誤報 `os.path.join` 的根名 `os`。
                         continue
 
             if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
@@ -806,6 +1271,7 @@ def scan_python_source(
     *,
     pure_boundary: Path,
     forbidden_modules: set[str],
+    custom_forbidden_modules: set[str] | None = None,
     allowed_modules: set[str] | None = None,
     forbidden_calls: set[str],
     allowed_calls: set[str] | None = None,
@@ -817,6 +1283,7 @@ def scan_python_source(
         file_path,
         pure_boundary=pure_boundary,
         forbidden_modules=forbidden_modules,
+        custom_forbidden_modules=custom_forbidden_modules,
         allowed_modules=allowed_modules,
         forbidden_calls=forbidden_calls,
         allowed_calls=allowed_calls,
@@ -827,6 +1294,8 @@ def scan_python_source(
 def collect_python_targets(
     pure_dirs: list[Path],
     pure_files: list[Path],
+    *,
+    config_base: Path | None = None,
 ) -> tuple[list[tuple[Path, Path]], list[str], list[dict[str, object]]]:
     """收集受檢 `.py` 檔案並拒絕所有符號連結（不跟隨讀取外部檔案，同時回報 fail-closed 違規）。"""
     targets: list[tuple[Path, Path]] = []
@@ -848,9 +1317,51 @@ def collect_python_targets(
             }
         )
 
+    def find_symlink_boundary(target: Path, *, is_dir_target: bool) -> Path | None:
+        # 先檢查目標本身與明確檔案的邊界目錄（target.parent），再依相對或受信任基準檢查前置路徑元件，避免在 macOS 誤觸 `/var -> /private/var`。
+        if not is_dir_target and target.parent.is_symlink():
+            return target.parent
+        if not target.is_absolute():
+            cursor = Path(".")
+            parts = target.parts if is_dir_target else target.parts[:-1]
+            for part in parts:
+                if part in ("", "."):
+                    continue
+                cursor = cursor / part
+                if cursor.is_symlink():
+                    return cursor
+            return target if target.is_symlink() else None
+
+        trusted_bases: list[Path] = []
+        if config_base is not None:
+            trusted_bases.append(config_base)
+        for candidate_base in (Path.cwd(), Path(tempfile.gettempdir())):
+            trusted_bases.append(candidate_base)
+            try:
+                resolved_base = candidate_base.resolve()
+            except OSError:
+                resolved_base = candidate_base
+            if resolved_base not in trusted_bases:
+                trusted_bases.append(resolved_base)
+
+        for base in trusted_bases:
+            if target.is_relative_to(base):
+                rel_parts = target.relative_to(base).parts
+                parts = rel_parts if is_dir_target else rel_parts[:-1]
+                cursor = base
+                for part in parts:
+                    if part in ("", "."):
+                        continue
+                    cursor = cursor / part
+                    if cursor.is_symlink():
+                        return cursor
+                break
+        return target if target.is_symlink() else None
+
     for pure_dir in pure_dirs:
-        if pure_dir.is_symlink():
-            reject_symlink(pure_dir)
+        symlink_hit = find_symlink_boundary(pure_dir, is_dir_target=True)
+        if symlink_hit is not None:
+            reject_symlink(symlink_hit)
             continue
         if not pure_dir.exists():
             raise FileNotFoundError(f"Target pure directory does not exist: {pure_dir}")
@@ -894,8 +1405,9 @@ def collect_python_targets(
                     targets.append((candidate_file, pure_dir))
 
     for pure_file in pure_files:
-        if pure_file.is_symlink():
-            reject_symlink(pure_file)
+        symlink_boundary = find_symlink_boundary(pure_file, is_dir_target=False)
+        if symlink_boundary is not None:
+            reject_symlink(symlink_boundary)
             continue
         if not pure_file.exists():
             raise FileNotFoundError(f"Target pure file does not exist: {pure_file}")
@@ -983,6 +1495,7 @@ def resolve_configuration(args: argparse.Namespace) -> dict[str, object]:
     allow_modules = _split_csv_items(args.allow_module)
     extra_calls = _split_csv_items(args.forbid_call)
     allow_calls = _split_csv_items(args.allow_call)
+    config_base: Path | None = None
 
     if args.config:
         cfg_path = Path(args.config)
@@ -993,6 +1506,7 @@ def resolve_configuration(args: argparse.Namespace) -> dict[str, object]:
         if unknown_keys:
             raise ValueError(f"Unknown configuration field(s): {', '.join(unknown_keys)}.")
         cfg_dir = cfg_path.resolve().parent
+        config_base = cfg_dir
 
         # 設定檔內的相對路徑固定相對於設定檔所在目錄解析，若路徑不存在由後續 collect_python_targets 直接 fail-closed 回傳 exit 2。
         def resolve_cfg_target(raw_target: str) -> Path:
@@ -1015,7 +1529,8 @@ def resolve_configuration(args: argparse.Namespace) -> dict[str, object]:
         allow_calls.extend(_require_string_list(raw, "allowCalls"))
 
     forbidden_modules = set(DEFAULT_FORBIDDEN_MODULES if use_defaults else ())
-    forbidden_modules.update(m for m in extra_modules if m)
+    custom_forbidden_modules = {m for m in extra_modules if m}
+    forbidden_modules.update(custom_forbidden_modules)
 
     forbidden_calls = set(DEFAULT_FORBIDDEN_CALLS if use_defaults else ())
     forbidden_calls.update(c for c in extra_calls if c)
@@ -1024,9 +1539,11 @@ def resolve_configuration(args: argparse.Namespace) -> dict[str, object]:
         "pure_dirs": pure_dirs,
         "pure_files": pure_files,
         "forbidden_modules": forbidden_modules,
+        "custom_forbidden_modules": custom_forbidden_modules,
         "allowed_modules": {m for m in allow_modules if m},
         "forbidden_calls": forbidden_calls,
         "allowed_calls": {c for c in allow_calls if c},
+        "config_base": config_base,
     }
 
 
@@ -1089,7 +1606,11 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     try:
-        targets, skipped_symlinks, violations = collect_python_targets(pure_dirs, pure_files)
+        targets, skipped_symlinks, violations = collect_python_targets(
+            pure_dirs,
+            pure_files,
+            config_base=cfg.get("config_base"),  # type: ignore[arg-type]
+        )
         for file_path, boundary_dir in targets:
             raw_bytes = file_path.read_bytes()
             violations.extend(
@@ -1098,6 +1619,7 @@ def main(argv: list[str] | None = None) -> int:
                     file_path,
                     pure_boundary=boundary_dir,
                     forbidden_modules=cfg["forbidden_modules"],  # type: ignore[arg-type]
+                    custom_forbidden_modules=cfg["custom_forbidden_modules"],  # type: ignore[arg-type]
                     allowed_modules=cfg["allowed_modules"],  # type: ignore[arg-type]
                     forbidden_calls=cfg["forbidden_calls"],  # type: ignore[arg-type]
                     allowed_calls=cfg["allowed_calls"],  # type: ignore[arg-type]
