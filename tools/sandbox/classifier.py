@@ -89,6 +89,7 @@ INLINE_DESTRUCTIVE_RE = re.compile(
     r"|\bFile\.(?:delete|unlink)\b"
     r"|\bFileUtils\.(?:rm|rm_r|rm_f|rm_rf|remove|remove_dir|remove_entry|remove_entry_secure|remove_file)\b"
     r"|\bunlink\s*(?:\(|['\"$@])"
+    r"|\b(?:system|shell_exec|passthru|proc_open|popen)\s*(?:\(|['\"])"
     r"|\b(?:rmtree|fs\.rm|rmSync|rmdirSync|unlinkSync)\s*\("
     r"|\.\s*(?:unlink|rmSync|rmdirSync|unlinkSync|rmtree)\s*\()"
 )
@@ -122,7 +123,7 @@ def _normalize_inline_runner(cmd: str) -> str | None:
 
 
 def _extract_inline_code_payload(runner: str, args: list[str]) -> str:
-    """依各直譯器真實 CLI 語法擷取內嵌程式碼參數，避免將單一旗標規則套用到不同語言。"""
+    """依各直譯器真實 CLI 語法收集所有內嵌程式碼參數（如多重 -e/-p/-E/-r），避免攻擊者把惡意酬載藏在第二個 -e。"""
     idx = 0
     n = len(args)
     if runner == "deno":
@@ -142,6 +143,7 @@ def _extract_inline_code_payload(runner: str, args: list[str]) -> str:
                 return args[idx]
         return ""
 
+    payloads: list[str] = []
     while idx < n:
         arg = args[idx]
         if arg == "--":
@@ -176,32 +178,82 @@ def _extract_inline_code_payload(runner: str, args: list[str]) -> str:
             if not arg.startswith("-"):
                 break
         elif runner in {"node", "bun"}:
+            if arg in {
+                "-r",
+                "--require",
+                "--import",
+                "--loader",
+                "--experimental-loader",
+                "-C",
+                "--conditions",
+                "--input-type",
+            } and idx + 1 < n:
+                idx += 2
+                continue
             if arg.startswith(("--eval=", "--print=")):
-                return arg.split("=", 1)[1]
-            if arg in {"-e", "--eval", "-p", "--print", "-pe", "-ep"} and idx + 1 < len(args):
-                return args[idx + 1]
+                payloads.append(arg.split("=", 1)[1])
+                idx += 1
+                continue
+            if arg in {"-e", "--eval", "-p", "--print", "-pe", "-ep"} and idx + 1 < n:
+                payloads.append(args[idx + 1])
+                idx += 2
+                continue
             if arg.startswith("-") and not arg.startswith("--"):
                 if arg.startswith(("-pe", "-ep")) and len(arg) > 3:
-                    return arg[3:]
-                if arg.startswith(("-e", "-p")) and len(arg) > 2:
-                    return arg[2:]
+                    payloads.append(arg[3:])
+                elif arg.startswith(("-e", "-p")) and len(arg) > 2:
+                    payloads.append(arg[2:])
+                elif len(arg) > 2 and arg[-1] in {"e", "p"} and all(c in "icpe" for c in arg[1:-1]) and idx + 1 < n:
+                    payloads.append(args[idx + 1])
+                    idx += 2
+                    continue
         elif runner == "perl":
             if arg in {"-e", "-E"} and idx + 1 < n:
-                return args[idx + 1]
+                payloads.append(args[idx + 1])
+                idx += 2
+                continue
             if arg.startswith(("-e", "-E")) and len(arg) > 2:
-                return arg[2:]
+                payloads.append(arg[2:])
+            elif (
+                arg.startswith("-")
+                and not arg.startswith("--")
+                and len(arg) > 2
+                and arg[-1] in {"e", "E"}
+                and all(c in "lnpwa0idUtT" for c in arg[1:-1])
+                and idx + 1 < n
+            ):
+                payloads.append(args[idx + 1])
+                idx += 2
+                continue
         elif runner == "ruby":
             if arg == "-e" and idx + 1 < n:
-                return args[idx + 1]
+                payloads.append(args[idx + 1])
+                idx += 2
+                continue
             if arg.startswith("-e") and len(arg) > 2:
-                return arg[2:]
+                payloads.append(arg[2:])
+            elif (
+                arg.startswith("-")
+                and not arg.startswith("--")
+                and len(arg) > 2
+                and arg[-1] == "e"
+                and all(c in "npwlau0" for c in arg[1:-1])
+                and idx + 1 < n
+            ):
+                payloads.append(args[idx + 1])
+                idx += 2
+                continue
         elif runner == "php":
-            if arg == "-r" and idx + 1 < n:
-                return args[idx + 1]
-            if arg.startswith("-r") and len(arg) > 2:
-                return arg[2:]
+            if arg in {"-r", "--run"} and idx + 1 < n:
+                payloads.append(args[idx + 1])
+                idx += 2
+                continue
+            if arg.startswith("--run="):
+                payloads.append(arg.split("=", 1)[1])
+            elif arg.startswith("-r") and not arg.startswith("--") and len(arg) > 2:
+                payloads.append(arg[2:])
         idx += 1
-    return ""
+    return "\n".join(p for p in payloads if p)
 
 
 @dataclass(frozen=True)
@@ -246,8 +298,44 @@ class ClassificationResult:
         }
 
 
+def _parse_git_ext_argv(ext_body: str) -> list[str]:
+    """依 Git builtin/remote-ext.c:parse_argv 規則拆解 ext::<command>（未跳脫空白切分引數，'% ' 保留為單一引數內空白）。"""
+    argv: list[str] = []
+    cur: list[str] = []
+    i = 0
+    n = len(ext_body)
+    while i < n:
+        ch = ext_body[i]
+        if ch == "%" and i + 1 < n:
+            nxt = ext_body[i + 1]
+            if nxt == " ":
+                cur.append(" ")
+                i += 2
+                continue
+            if nxt == "%":
+                cur.append("%")
+                i += 2
+                continue
+        if ch == " ":
+            if cur:
+                argv.append("".join(cur))
+                cur = []
+            i += 1
+            continue
+        cur.append(ch)
+        i += 1
+    if cur:
+        argv.append("".join(cur))
+    return argv
+
+
 def _basename(token: str) -> str:
-    return Path(token).name.lower() if token else ""
+    if not token:
+        return ""
+    # Path(".").name 在 Python pathlib 為空字串，必須顯式保留 POSIX shell 的 '.' 內建命令。
+    if token == ".":
+        return "."
+    return Path(token).name.lower()
 
 
 def _contains_secret_path(text: str) -> bool:
@@ -259,14 +347,21 @@ def _contains_secret_path(text: str) -> bool:
 
 
 def _strip_shell_line_continuations(command: str) -> str:
-    """依 POSIX shell 語意移除單引號外之反斜線換行接續（\\ + \\n），防止拆字繞過詞法解析。"""
+    """依 POSIX shell 語意移除單引號與註解外之反斜線換行接續（\\ + \\n），防止 # don't 或註解尾 \\ 扭曲引號與行邊界。"""
     out: list[str] = []
     in_single = False
     in_double = False
+    at_word_start = True
     i = 0
     n = len(command)
     while i < n:
         ch = command[i]
+        if not in_single and not in_double and ch == "#" and at_word_start:
+            # POSIX shell 詞首未引號 '#' 直到換行前皆為註解：既不切換引號狀態，也不讓註解尾 '\\' 吞併下一行命令。
+            while i < n and command[i] != "\n":
+                out.append(command[i])
+                i += 1
+            continue
         if ch == "\\" and not in_single:
             if i + 1 < n and command[i + 1] == "\n":
                 i += 2
@@ -274,12 +369,17 @@ def _strip_shell_line_continuations(command: str) -> str:
             if i + 1 < n:
                 out.append(ch)
                 out.append(command[i + 1])
+                at_word_start = False
                 i += 2
                 continue
         elif ch == "'" and not in_double:
             in_single = not in_single
+            at_word_start = False
         elif ch == '"' and not in_single:
             in_double = not in_double
+            at_word_start = False
+        elif not in_single and not in_double:
+            at_word_start = ch.isspace() or ch in {"|", "&", ";", "(", ")"}
         out.append(ch)
         i += 1
     return "".join(out)
@@ -372,6 +472,7 @@ def _unquoted_delim_info(text: str, open_ch: str, close_ch: str) -> tuple[bool, 
     depth = 0
     wraps = text[0] == open_ch and text[-1] == close_ch and _has_even_trailing_backslashes(text, n - 1)
     tracker = _ScopeTracker() if open_ch == "(" else None
+    at_word_start = True
     i = 0
     while i < n:
         ch = text[i]
@@ -379,27 +480,38 @@ def _unquoted_delim_info(text: str, open_ch: str, close_ch: str) -> tuple[bool, 
             if tracker is not None:
                 tracker.feed_word_char(ch, is_meta=True)
             escape = False
+            at_word_start = False
             i += 1
             continue
         if ch == "\\" and not in_single:
             if tracker is not None:
                 tracker.feed_word_char(ch, is_meta=True)
             escape = True
+            at_word_start = False
             i += 1
+            continue
+        if not in_single and not in_double and ch == "#" and (
+            not tracker.word_active if tracker is not None else at_word_start
+        ):
+            while i < n and text[i] != "\n":
+                i += 1
             continue
         if ch == "'" and not in_double:
             in_single = not in_single
             if tracker is not None:
                 tracker.feed_word_char(ch, is_meta=True)
+            at_word_start = False
             i += 1
             continue
         if ch == '"' and not in_single:
             in_double = not in_double
             if tracker is not None:
                 tracker.feed_word_char(ch, is_meta=True)
+            at_word_start = False
             i += 1
             continue
         if not in_single and not in_double:
+            at_word_start = ch.isspace() or ch in {"|", "&", ";", "(", ")"}
             if tracker is not None:
                 if ch.isspace():
                     tracker.finish_word()
@@ -499,6 +611,11 @@ def _scan_balanced_paren_end(segment: str, start_idx: int) -> tuple[int, bool]:
             inner_dq = not inner_dq
             tracker.feed_word_char(c2, is_meta=True)
         elif not inner_sq and not inner_dq:
+            if c2 == "#" and not tracker.word_active:
+                # 詞首未引號 '#' 註解跳至換行，防止 $(# don't\nrm -rf /) 內的縮寫單引號跨行吞掉真實命令。
+                while j < n and segment[j] != "\n":
+                    j += 1
+                continue
             if c2.isspace():
                 tracker.finish_word()
                 # 與 _split_shell_segments 一致，確保多行 $(case ... \n esac) 內的 esac 可正確 pop case_body。
@@ -631,6 +748,11 @@ def _split_shell_segments(command: str) -> list[tuple[str, str]]:
             continue
 
         if not in_single and not in_double:
+            if ch == "#" and not tracker.word_active:
+                # 詞首未引號 '#' 直到換行前皆屬註解，不可寫入區段或切換單雙引號狀態（如 # don't\nrm -rf /）。
+                while i < n and command[i] != "\n":
+                    i += 1
+                continue
             if ch.isspace():
                 tracker.finish_word()
                 if ch == "\n":
@@ -880,8 +1002,8 @@ def _extract_command_substitutions(segment: str) -> list[tuple[str, bool]]:
                     if tok in _SUDO_LONG_VALUE_FLAGS or (is_short and _short_cluster_consumes_next(tok, _SUDO_SHORT_VALUE_CHARS)):
                         expect_flag_value = True
                 elif active_wrapper == "env":
-                    if tok in {"-u", "--unset", "-C", "--chdir", "-S", "--split-string"} or (
-                        is_short and _short_cluster_consumes_next(tok, frozenset({"u", "C", "S"}))
+                    if tok in {"-u", "--unset", "-C", "--chdir", "-S", "--split-string", "-a", "--argv0", "-P"} or (
+                        is_short and _short_cluster_consumes_next(tok, frozenset({"u", "C", "S", "a", "P"}))
                     ):
                         expect_flag_value = True
                 elif active_wrapper == "nice":
@@ -997,8 +1119,23 @@ def _extract_command_substitutions(segment: str) -> list[tuple[str, bool]]:
                 continue
 
         if not in_single and not in_double:
+            if ch == "#" and not word_active:
+                while i < n and segment[i] != "\n":
+                    i += 1
+                continue
             if ch.isspace():
                 _finish_word()
+                if ch == "\n":
+                    cmd_pos = True
+                    active_wrapper = None
+                    expect_flag_value = False
+                    timeout_needs_duration = False
+            elif ch in {"|", ";", "&"}:
+                _finish_word()
+                cmd_pos = True
+                active_wrapper = None
+                expect_flag_value = False
+                timeout_needs_duration = False
             else:
                 word_active = True
                 if not word_has_quotes and not word_has_substitution:
@@ -1015,36 +1152,49 @@ def _extract_process_substitutions(segment: str) -> list[str]:
     in_single = False
     in_double = False
     escape = False
+    at_word_start = True
     i = 0
     n = len(segment)
     while i < n:
         ch = segment[i]
         if escape:
             escape = False
+            at_word_start = False
             i += 1
             continue
         if ch == "\\" and not in_single:
             escape = True
+            at_word_start = False
             i += 1
+            continue
+        if not in_single and not in_double and ch == "#" and at_word_start:
+            while i < n and segment[i] != "\n":
+                i += 1
             continue
         if ch == "'" and not in_double:
             in_single = not in_single
+            at_word_start = False
             i += 1
             continue
         if ch == '"' and not in_single:
             in_double = not in_double
+            at_word_start = False
             i += 1
             continue
-        if not in_single and not in_double and ch in {"<", ">"} and i + 1 < n and segment[i + 1] == "(":
-            if i > 0 and segment[i - 1] in {"<", ">"}:
-                i += 1
+        if not in_single and not in_double:
+            if ch in {"<", ">"} and i + 1 < n and segment[i + 1] == "(":
+                if i > 0 and segment[i - 1] in {"<", ">"}:
+                    at_word_start = False
+                    i += 1
+                    continue
+                j, closed = _scan_balanced_paren_end(segment, i + 2)
+                inner_text = segment[i + 2 : j - 1] if closed else segment[i + 2 :]
+                if inner_text.strip():
+                    results.append(inner_text.strip())
+                at_word_start = False
+                i = j
                 continue
-            j, closed = _scan_balanced_paren_end(segment, i + 2)
-            inner_text = segment[i + 2 : j - 1] if closed else segment[i + 2 :]
-            if inner_text.strip():
-                results.append(inner_text.strip())
-            i = j
-            continue
+            at_word_start = ch.isspace() or ch in {"|", "&", ";", "(", ")"}
         i += 1
     return results
 
@@ -1453,8 +1603,20 @@ def _check_segment_tokens(
                         ),
                     )
                 break
-        # 處理 process substitution，例如 bash <(curl https://...)。
-        if re.search(r"<\(\s*(?:curl|wget)\b", raw_segment):
+
+    # 處理 shell 直譯器與 source / . 的 process substitution，例如 bash <(curl ...) 或 source <(wget ...)。
+    if cmd in SHELL_INTERPRETERS or cmd in {"source", "."}:
+        has_remote_proc_sub = bool(re.search(r"<\(\s*(?:curl|wget)\b", raw_segment))
+        if not has_remote_proc_sub and allow_substitutions:
+            for ps_body in _extract_process_substitutions(raw_segment):
+                for ps_seg, _ in _split_shell_segments(ps_body):
+                    ps_unwrapped = _unwrap_prefixes(_tokenize_segment(ps_seg))
+                    if ps_unwrapped and _basename(ps_unwrapped[0]) in {"curl", "wget"}:
+                        has_remote_proc_sub = True
+                        break
+                if has_remote_proc_sub:
+                    break
+        if has_remote_proc_sub:
             _add_finding(
                 findings,
                 seen,
@@ -1462,7 +1624,7 @@ def _check_segment_tokens(
                     rule_id="SANDBOX-EXFIL-PROCESS-SUB-SHELL",
                     category="data_exfiltration",
                     severity="critical",
-                    summary="Process substitution feeds remote content directly into a shell interpreter.",
+                    summary="Process substitution feeds remote content directly into a shell interpreter or source builtin.",
                     os_control="bwrap:unshare-net + seatbelt:deny-network",
                     remediation="Download, verify checksum/diff, and inspect scripts before executing.",
                     matched_segment=raw_segment,
@@ -1639,7 +1801,7 @@ def _check_segment_tokens(
         )
 
     if cmd == "git":
-        # 檢查 git -c / --config / --config-env 的可執行設定鍵（不分大小寫）與 alias.*=!... shell 別名跳板。
+        # 檢查 git -c / --config / --config-env 的可執行設定鍵（不分大小寫）、url.*.insteadOf ext:: 改寫與 alias.*=!... shell 別名跳板。
         _GIT_EXEC_CONFIG_KEYS = {
             "core.sshcommand",
             "core.fsmonitor",
@@ -1648,6 +1810,9 @@ def _check_segment_tokens(
             "core.editor",
             "core.askpass",
             "core.hookspath",
+            "core.alternaterefscommand",
+            "interactive.difffilter",
+            "uploadpack.packobjectshook",
             "sequence.editor",
             "credential.helper",
             "diff.external",
@@ -1691,7 +1856,7 @@ def _check_segment_tokens(
                 continue
             exec_g_idx += 1
 
-        config_pairs: list[tuple[str, str, bool]] = []
+        config_pairs: list[tuple[str, str, str, bool]] = []
         g_idx = 0
         while g_idx < len(args):
             gtok = args[g_idx]
@@ -1700,32 +1865,37 @@ def _check_segment_tokens(
             if gtok in {"-c", "--config"} and g_idx + 1 < len(args):
                 kv = args[g_idx + 1]
                 k, sep, v = kv.partition("=")
-                config_pairs.append((k.strip().lower(), v if sep else "", False))
+                raw_k = k.strip()
+                config_pairs.append((raw_k.lower(), raw_k, v if sep else "", False))
                 g_idx += 2
                 continue
             if gtok.startswith("-c") and len(gtok) > 2 and "=" in gtok[2:]:
                 k, _, v = gtok[2:].partition("=")
-                config_pairs.append((k.strip().lower(), v, False))
+                raw_k = k.strip()
+                config_pairs.append((raw_k.lower(), raw_k, v, False))
                 g_idx += 1
                 continue
             if gtok.startswith("--config="):
                 k, _, v = gtok.split("=", 1)[1].partition("=")
-                config_pairs.append((k.strip().lower(), v, False))
+                raw_k = k.strip()
+                config_pairs.append((raw_k.lower(), raw_k, v, False))
                 g_idx += 1
                 continue
             if gtok == "--config-env" and g_idx + 1 < len(args):
                 k, _, v = args[g_idx + 1].partition("=")
-                config_pairs.append((k.strip().lower(), v, True))
+                raw_k = k.strip()
+                config_pairs.append((raw_k.lower(), raw_k, v, True))
                 g_idx += 2
                 continue
             if gtok.startswith("--config-env="):
                 k, _, v = gtok.split("=", 1)[1].partition("=")
-                config_pairs.append((k.strip().lower(), v, True))
+                raw_k = k.strip()
+                config_pairs.append((raw_k.lower(), raw_k, v, True))
                 g_idx += 1
                 continue
             g_idx += 1
 
-        for cfg_key, cfg_val, from_env in config_pairs:
+        for cfg_key, raw_cfg_key, cfg_val, from_env in config_pairs:
             is_exec_key = (
                 cfg_key in _GIT_EXEC_CONFIG_KEYS
                 or (cfg_key.startswith("pager.") and len(cfg_key) > 6)
@@ -1737,6 +1907,11 @@ def _check_segment_tokens(
                 or (cfg_key.startswith("difftool.") and cfg_key.endswith(".cmd") and cfg_key.count(".") >= 2)
                 or (cfg_key.startswith("merge.") and cfg_key.endswith(".driver") and cfg_key.count(".") >= 2)
                 or (cfg_key.startswith("mergetool.") and cfg_key.endswith(".cmd") and cfg_key.count(".") >= 2)
+                or (
+                    cfg_key.startswith("remote.")
+                    and cfg_key.endswith((".uploadpack", ".receivepack"))
+                    and cfg_key.count(".") >= 2
+                )
             )
             is_shell_alias = cfg_key.startswith("alias.") and len(cfg_key) > 6 and (
                 from_env or cfg_val.lstrip().startswith("!")
@@ -1762,11 +1937,55 @@ def _check_segment_tokens(
                 elif is_exec_key and not from_env and cfg_val.strip():
                     _classify_shell_string(cfg_val.strip(), findings, seen, depth=depth + 1)
 
+            # 檢查 url.<base>.insteadOf / pushInsteadOf（<base> 為改寫後目標，可為 ext::...）及 remote.<name>.url / pushurl 之 ext:: 傳輸跳板。
+            ext_rewrite_targets: list[str] = []
+            if cfg_key.startswith("url.") and cfg_key.endswith((".insteadof", ".pushinsteadof")) and cfg_key.count(".") >= 2:
+                suffix_len = len(".pushinsteadof") if cfg_key.endswith(".pushinsteadof") else len(".insteadof")
+                raw_sub = raw_cfg_key[4 : len(raw_cfg_key) - suffix_len].strip()
+                if len(raw_sub) >= 2 and raw_sub.startswith('"') and raw_sub.endswith('"'):
+                    raw_sub = raw_sub[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+                if raw_sub.lower().startswith("ext::"):
+                    ext_rewrite_targets.append(raw_sub)
+                if not from_env and cfg_val.strip().lower().startswith("ext::"):
+                    ext_rewrite_targets.append(cfg_val.strip())
+            elif (
+                cfg_key.startswith("remote.")
+                and cfg_key.endswith((".url", ".pushurl"))
+                and cfg_key.count(".") >= 2
+                and not from_env
+                and cfg_val.strip().lower().startswith("ext::")
+            ):
+                ext_rewrite_targets.append(cfg_val.strip())
+            for ext_target in ext_rewrite_targets:
+                _add_finding(
+                    findings,
+                    seen,
+                    RiskFinding(
+                        rule_id="SANDBOX-BYPASS-GIT-EXT-REMOTE",
+                        category="indirect_execution_bypass",
+                        severity="critical",
+                        summary=f"Git config '{cfg_key}' rewrites remote transport to ext:: local command execution.",
+                        os_control="seatbelt:deny-default + bwrap:unshare-net",
+                        remediation="Use standard https:// or ssh:// Git remotes instead of ext:: URL rewrites.",
+                        matched_segment=raw_segment,
+                    ),
+                )
+                ext_argv = _parse_git_ext_argv(ext_target[5:].strip())
+                if ext_argv:
+                    _check_segment_tokens(
+                        ext_argv,
+                        raw_segment,
+                        findings,
+                        seen,
+                        depth=depth + 1,
+                        allow_substitutions=False,
+                    )
+
         git_args = _skip_global_options(args, "git")
         sub = git_args[0] if git_args else ""
         rest = git_args[1:]
 
-        # 阻擋 git-remote-ext (ext::...) 與 --upload-pack / --receive-pack / clone -u 等外部傳輸執行覆寫。
+        # 阻擋 git-remote-ext (ext::...) 與 --upload-pack / --receive-pack / push|archive --exec / clone -u 等外部傳輸執行覆寫。
         # 排除 git commit/tag/notes/merge 之 -m/--message 純文字說明，避免提交訊息提及這些字串造成誤報。
         r_idx = 0
         after_double_dash = False
@@ -1790,6 +2009,12 @@ def _check_segment_tokens(
                     pack_flag, pack_cmd = rtok.split("=", 1)
                 elif rtok in {"--upload-pack", "--receive-pack"} and r_idx + 1 < len(git_args):
                     pack_flag = rtok
+                    pack_cmd = git_args[r_idx + 1]
+                    step = 2
+                elif sub in {"push", "archive"} and rtok.startswith("--exec="):
+                    pack_flag, pack_cmd = rtok.split("=", 1)
+                elif sub in {"push", "archive"} and rtok == "--exec" and r_idx + 1 < len(git_args):
+                    pack_flag = "--exec"
                     pack_cmd = git_args[r_idx + 1]
                     step = 2
                 # 僅 clone 的 -u 代表 --upload-pack；push -u 是 --set-upstream，fetch -u 是 --update-head-ok，不可誤擋。
@@ -1832,9 +2057,16 @@ def _check_segment_tokens(
                         matched_segment=raw_segment,
                     ),
                 )
-                ext_cmd = rtok[5:].replace("% ", " ").replace("%%", "%").strip()
-                if ext_cmd:
-                    _classify_shell_string(ext_cmd, findings, seen, depth=depth + 1)
+                ext_argv = _parse_git_ext_argv(rtok[5:].strip())
+                if ext_argv:
+                    _check_segment_tokens(
+                        ext_argv,
+                        raw_segment,
+                        findings,
+                        seen,
+                        depth=depth + 1,
+                        allow_substitutions=False,
+                    )
                 break
             r_idx += 1
 
@@ -2205,45 +2437,81 @@ def _check_segment_tokens(
 
     # 7. 資料外洩與遠端傳輸。
     if cmd == "curl":
-        upload_flags = {"-T", "--upload-file", "-d", "--data", "--data-binary", "--data-raw", "--data-ascii", "--data-urlencode", "-F", "--form"}
-        for idx, arg in enumerate(args):
-            next_val = args[idx + 1] if idx + 1 < len(args) else ""
-            if arg in {"-T", "--upload-file"} and next_val:
-                is_upload = True
-            elif arg.startswith("--upload-file=") and len(arg) > len("--upload-file="):
-                is_upload = True
-            elif arg in upload_flags and (next_val.startswith("@") or "=@" in next_val or next_val == "@-"):
-                is_upload = True
-            elif arg == "--data-urlencode" and next_val and "@" in next_val and "=" not in next_val.split("@", 1)[0]:
-                # curl --data-urlencode name@file 會讀檔上傳，但 name=user@example.com 屬一般值，故僅在 '=' 出現於 '@' 之前時放行。
-                is_upload = True
-            elif any(
-                arg.startswith(prefix)
-                for prefix in (
-                    "-d@",
-                    "--data=@",
-                    "--data-binary=@",
-                    "--data-raw=@",
-                    "--data-ascii=@",
-                    "--data-urlencode=@",
-                    "-T",
+        _CURL_OTHER_VALUE_SHORTS = frozenset({"o", "X", "u", "A", "e", "b", "c", "D", "w", "m", "x", "U", "E", "r", "Y", "y", "z"})
+        c_idx = 0
+        while c_idx < len(args):
+            arg = args[c_idx]
+            if arg == "--":
+                break
+            next_val = args[c_idx + 1] if c_idx + 1 < len(args) else ""
+            is_upload = False
+            step = 1
+            if arg in {"--upload-file", "--config"}:
+                is_upload = bool(next_val)
+                step = 2 if c_idx + 1 < len(args) else 1
+            elif arg.startswith(("--upload-file=", "--config=")):
+                is_upload = len(arg.split("=", 1)[1]) > 0
+            elif arg in {"--data", "--data-binary", "--data-raw", "--data-ascii"}:
+                is_upload = next_val.startswith("@") or "=@" in next_val
+                step = 2 if c_idx + 1 < len(args) else 1
+            elif arg.startswith(("--data=", "--data-binary=", "--data-raw=", "--data-ascii=")):
+                val = arg.split("=", 1)[1]
+                is_upload = val.startswith("@") or "=@" in val
+            elif arg == "--data-urlencode":
+                # curl --data-urlencode name@file 或 name=@file 會讀檔上傳，但 name=user@example.com 屬一般值。
+                is_upload = (
+                    next_val.startswith("@")
+                    or "=@" in next_val
+                    or (bool(next_val) and "@" in next_val and "=" not in next_val.split("@", 1)[0])
                 )
-            ) and len(arg) > 2:
-                is_upload = True
+                step = 2 if c_idx + 1 < len(args) else 1
             elif arg.startswith("--data-urlencode="):
                 val = arg.split("=", 1)[1]
-                is_upload = val.startswith("@") or ("@" in val and "=" not in val.split("@", 1)[0])
-            elif arg == "--json" and next_val.startswith("@"):
-                is_upload = True
-            elif arg.startswith("--json=@"):
-                is_upload = True
-            elif arg in {"-F", "--form"} and "=<" in next_val:
-                # curl -F/--form 的 field=<file 會讀取本機檔案作為表單文字欄位；--form-string 則是純字面字串故不阻擋。
-                is_upload = True
-            elif arg.startswith(("-F", "--form=")) and ("=@" in arg or "=<" in arg):
-                is_upload = True
-            else:
-                is_upload = False
+                is_upload = val.startswith("@") or "=@" in val or ("@" in val and "=" not in val.split("@", 1)[0])
+            elif arg == "--json":
+                is_upload = next_val.startswith("@")
+                step = 2 if c_idx + 1 < len(args) else 1
+            elif arg.startswith("--json="):
+                is_upload = arg.split("=", 1)[1].startswith("@")
+            elif arg == "--form":
+                # curl -F/--form 的 field=@file 或 field=<file 會讀取本機檔案；--form-string 則是純字面字串故不阻擋。
+                is_upload = "=@" in next_val or "=<" in next_val
+                step = 2 if c_idx + 1 < len(args) else 1
+            elif arg.startswith("--form="):
+                val = arg.split("=", 1)[1]
+                is_upload = "=@" in val or "=<" in val
+            elif arg in {"--header", "--proxy-header"}:
+                # curl -H @file / --header @file 會從本機檔案逐行讀取標頭並外傳。
+                is_upload = next_val.lstrip().startswith("@")
+                step = 2 if c_idx + 1 < len(args) else 1
+            elif arg.startswith(("--header=", "--proxy-header=")):
+                is_upload = arg.split("=", 1)[1].lstrip().startswith("@")
+            elif arg.startswith("-") and not arg.startswith("--") and len(arg) > 1:
+                # 逐字解析合併短旗標（如 -sd @file、-sT file、-sF f=@file、-sH @hdr、-sK cfg、-dkey=@file）。
+                pos = 1
+                while pos < len(arg):
+                    ch = arg[pos]
+                    if ch in {"T", "K", "d", "F", "H"}:
+                        if pos + 1 < len(arg):
+                            val = arg[pos + 1 :]
+                        else:
+                            val = next_val
+                            if c_idx + 1 < len(args):
+                                step = 2
+                        if ch in {"T", "K"}:
+                            is_upload = bool(val)
+                        elif ch == "d":
+                            is_upload = val.startswith("@") or "=@" in val
+                        elif ch == "F":
+                            is_upload = "=@" in val or "=<" in val
+                        elif ch == "H":
+                            is_upload = val.lstrip().startswith("@")
+                        break
+                    if ch in _CURL_OTHER_VALUE_SHORTS:
+                        if pos + 1 == len(arg) and c_idx + 1 < len(args):
+                            step = 2
+                        break
+                    pos += 1
             if is_upload:
                 _add_finding(
                     findings,
@@ -2252,28 +2520,34 @@ def _check_segment_tokens(
                         rule_id="SANDBOX-EXFIL-CURL-UPLOAD",
                         category="data_exfiltration",
                         severity="critical",
-                        summary="curl uploads local file or stdin data to an external endpoint.",
+                        summary="curl uploads local file/header data or loads external curl config.",
                         os_control="bwrap:unshare-net + egress-proxy-allowlist",
                         remediation="Deny arbitrary outbound egress in the OS sandbox; route approved API calls through an allowlisted proxy.",
                         matched_segment=raw_segment,
                     ),
                 )
                 break
+            c_idx += step
 
-    if cmd == "wget" and any(a == "--post-file" or a.startswith("--post-file=") for a in args):
-        _add_finding(
-            findings,
-            seen,
-            RiskFinding(
-                rule_id="SANDBOX-EXFIL-WGET-POST-FILE",
-                category="data_exfiltration",
-                severity="critical",
-                summary="wget --post-file uploads local file contents over HTTP.",
-                os_control="bwrap:unshare-net + egress-proxy-allowlist",
-                remediation="Block direct egress in the OS sandbox.",
-                matched_segment=raw_segment,
-            ),
-        )
+    if cmd == "wget":
+        for a in args:
+            if a == "--":
+                break
+            if a in {"--post-file", "--body-file"} or a.startswith(("--post-file=", "--body-file=")):
+                _add_finding(
+                    findings,
+                    seen,
+                    RiskFinding(
+                        rule_id="SANDBOX-EXFIL-WGET-POST-FILE",
+                        category="data_exfiltration",
+                        severity="critical",
+                        summary="wget --post-file/--body-file uploads local file contents over HTTP.",
+                        os_control="bwrap:unshare-net + egress-proxy-allowlist",
+                        remediation="Block direct egress in the OS sandbox.",
+                        matched_segment=raw_segment,
+                    ),
+                )
+                break
 
     if cmd == "scp":
         _add_finding(

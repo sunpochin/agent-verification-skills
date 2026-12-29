@@ -331,8 +331,8 @@ def generate_seatbelt_profile(policy: SandboxPolicy) -> str:
             lines.append(f"    (subpath {escape_seatbelt_string(alias)})")
     lines[-1] += ")"
 
-    # 位於 workspace／temp／writable_paths 之內的 read_only_paths（如 /ws/.git）須在可寫規則之後補上 deny file-write*。
-    # 統一以 Darwin 別名正規化比對包含關係，防止 /tmp/ws 與 /private/tmp/ws/locked 拼法不同而漏判。
+    # 位於 workspace／temp／writable_paths 之內的 read_only_paths（如 /ws/.git）須在可寫規則之後補上 deny file-write*；
+    # 若 read_only_paths 底層又顯式配置更深的 writable_paths／temp_dir，則依正規化路徑深度依序覆疊，避免上層唯讀遮蔽下層可寫子目錄。
     writable_roots = (policy.workspace, policy.temp_dir) + policy.writable_paths
     canonical_writable_roots = tuple(_canonical_darwin_path(wroot) for wroot in writable_roots)
     nested_ro_paths = [
@@ -341,18 +341,49 @@ def generate_seatbelt_profile(policy: SandboxPolicy) -> str:
         if any(_path_is_inside(_canonical_darwin_path(ro_path), cwroot) for cwroot in canonical_writable_roots)
     ]
     if nested_ro_paths:
-        lines.extend(
-            [
-                "",
-                ";; Re-enforce read-only subpaths nested inside writable roots (Seatbelt last-match precedence).",
-                "(deny file-write*",
+        canonical_nested_ro = tuple(_canonical_darwin_path(ro_p) for ro_p in nested_ro_paths)
+        deeper_rw_paths = [
+            wroot
+            for wroot in writable_roots
+            if any(
+                _path_is_inside(_canonical_darwin_path(wroot), cro)
+                and _canonical_darwin_path(wroot).casefold() != cro.casefold()
+                for cro in canonical_nested_ro
+            )
+        ]
+        if not deeper_rw_paths:
+            lines.extend(
+                [
+                    "",
+                    ";; Re-enforce read-only subpaths nested inside writable roots (Seatbelt last-match precedence).",
+                    "(deny file-write*",
+                ]
+            )
+            for ro_path in nested_ro_paths:
+                for alias in _darwin_path_aliases(ro_path):
+                    lines.append(f"    (subpath {escape_seatbelt_string(alias)})")
+                    lines.append(f"    (literal {escape_seatbelt_string(alias)})")
+            lines[-1] += ")"
+        else:
+            lines.append("")
+            lines.append(";; Re-enforce nested read-only and deeper writable subpaths in depth order (Seatbelt last-match precedence).")
+            layered_rules: list[tuple[int, str, str]] = [
+                (_canonical_darwin_path(ro_p).count("/"), "ro", ro_p) for ro_p in nested_ro_paths
+            ] + [
+                (_canonical_darwin_path(rw_p).count("/"), "rw", rw_p) for rw_p in deeper_rw_paths
             ]
-        )
-        for ro_path in nested_ro_paths:
-            for alias in _darwin_path_aliases(ro_path):
-                lines.append(f"    (subpath {escape_seatbelt_string(alias)})")
-                lines.append(f"    (literal {escape_seatbelt_string(alias)})")
-        lines[-1] += ")"
+            for _, kind, target_p in sorted(layered_rules, key=lambda item: (item[0], item[2])):
+                if kind == "ro":
+                    lines.append("(deny file-write*")
+                    for alias in _darwin_path_aliases(target_p):
+                        lines.append(f"    (subpath {escape_seatbelt_string(alias)})")
+                        lines.append(f"    (literal {escape_seatbelt_string(alias)})")
+                    lines[-1] += ")"
+                else:
+                    lines.append("(allow file-read* file-write*")
+                    for alias in _darwin_path_aliases(target_p):
+                        lines.append(f"    (subpath {escape_seatbelt_string(alias)})")
+                    lines[-1] += ")"
 
     # Seatbelt 採「最後相符規則優先」語意：先拒絕一般敏感檔名模式，再放行公開範本／CA 例外，
     # 最後才套用明確列舉的 effective_denied_secret_paths()，確保顯式拒絕（如 /ws/vault/.env.example）不被公開例外覆寫。
@@ -472,6 +503,25 @@ def generate_seatbelt_profile(policy: SandboxPolicy) -> str:
 
     lines.append("")
     return "\n".join(lines)
+
+
+def _darwin_overlap_inside(candidate: str, root: str) -> bool:
+    """同時以原始路徑與 Darwin /private/{tmp,var,etc} 別名比對包含關係（不分大小寫），確保與 policy.py 語意一致。"""
+    return any(
+        _path_is_inside(cand_alias, root_alias)
+        for cand_alias in _darwin_path_aliases(candidate)
+        for root_alias in _darwin_path_aliases(root)
+    )
+
+
+def _project_darwin_secret_onto_mount(secret_path: str, mount_root: str) -> str:
+    """離線產生 bwrap 遮罩時，將 /private/{tmp,var,etc} 別名投影回實際掛載的容器路徑前綴。"""
+    if _path_is_inside(secret_path, mount_root):
+        return secret_path
+    canon_sec = _canonical_darwin_path(secret_path)
+    canon_root = _canonical_darwin_path(mount_root).rstrip("/")
+    rel_tail = canon_sec[len(canon_root) :]
+    return mount_root.rstrip("/") + rel_tail
 
 
 def _path_is_inside(candidate: str, root: str) -> bool:
@@ -629,62 +679,38 @@ def generate_bwrap_argv(
     sandbox_home = SANDBOX_HOME_DIR
     argv.extend(["--dir", sandbox_home])
 
-    # 區分獨立唯讀路徑與「嵌套在可寫根目錄內」的唯讀路徑（如 /ws/.git），
-    # 後者必須在可寫掛載與 temp_dir tmpfs 之後才 --ro-bind，否則會被上層覆蓋。
-    writable_roots = (policy.workspace, policy.temp_dir) + policy.writable_paths
-    outer_ro_paths = sorted(
-        (p for p in policy.read_only_paths if not any(_path_is_inside(p, wroot) for wroot in writable_roots)),
-        key=lambda item: (item.count("/"), item),
-    )
-    nested_ro_paths = sorted(
-        (p for p in policy.read_only_paths if any(_path_is_inside(p, wroot) for wroot in writable_roots)),
-        key=lambda item: (item.count("/"), item),
-    )
-
-    for ro_path in outer_ro_paths:
-        argv.extend(["--ro-bind", ro_path, ro_path])
-
-    # 依 Linux 掛載樹包含關係決定 temp_dir tmpfs 時機：
-    # - 若 temp_dir 不在 workspace / writable_paths / read_only_paths 內（例如 temp_dir=/tmp/scratch、ws=/tmp/scratch/app），先掛 tmpfs；
-    # - 若 temp_dir 嚴格位於上述掛載根內（例如 ws=/opt/ws、temp_dir=/opt/ws/.tmp），必須排在外層 --bind / --ro-bind 之後，
-    #   並與 bind 掛載依路徑深度排序，確保暫存 tmpfs 不被父層 --bind 蓋掉且更深層的 writable_paths 仍能疊在上方。
-    mount_roots_excluding_temp = (policy.workspace,) + policy.writable_paths + policy.read_only_paths
-    temp_is_nested = policy.temp_dir != "/tmp" and any(
-        _path_is_inside(policy.temp_dir, root) and policy.temp_dir.casefold() != root.casefold()
-        for root in mount_roots_excluding_temp
-    )
-    if policy.temp_dir != "/tmp" and not temp_is_nested:
-        argv.extend(["--tmpfs", policy.temp_dir])
-
-    overlay_mounts: list[tuple[str, list[str]]] = [
+    # 將所有使用者掛載（workspace、read_only_paths、writable_paths 與非 /tmp 之 temp_dir）統一依路徑深度排序疊加：
+    # 父層掛載必先於子層掛載，確保 /ws/ro 的 --ro-bind 不會在最後才掛上而反過來遮蔽更深層的 --tmpfs /ws/ro/tmp 或 --bind /ws/ro/cache。
+    user_mounts: list[tuple[str, list[str]]] = [
         (policy.workspace, ["--bind", policy.workspace, policy.workspace]),
     ]
+    for ro_path in policy.read_only_paths:
+        user_mounts.append((ro_path, ["--ro-bind", ro_path, ro_path]))
     for rw_path in policy.writable_paths:
-        overlay_mounts.append((rw_path, ["--bind", rw_path, rw_path]))
-    if temp_is_nested:
-        overlay_mounts.append((policy.temp_dir, ["--tmpfs", policy.temp_dir]))
+        user_mounts.append((rw_path, ["--bind", rw_path, rw_path]))
+    if policy.temp_dir != "/tmp":
+        user_mounts.append((policy.temp_dir, ["--tmpfs", policy.temp_dir]))
 
-    # 依路徑深度與字典序穩定排序，確保父層掛載先於子層疊加（policy.py 已拒絕完全相同的路徑）。
-    for _, mount_args in sorted(overlay_mounts, key=lambda item: (item[0].count("/"), item[0])):
+    for _, mount_args in sorted(
+        user_mounts,
+        key=lambda item: (_canonical_darwin_path(item[0]).count("/"), item[0].count("/"), item[0]),
+    ):
         argv.extend(mount_args)
-
-    for ro_path in nested_ro_paths:
-        argv.extend(["--ro-bind", ro_path, ro_path])
 
     # 在所有掛載點之後套用敏感路徑遮罩：對既有目錄用 --tmpfs、對既有一般檔案用 --ro-bind /dev/null，
     # 避免對一般檔案套 --tmpfs 觸發 ENOTDIR，也避免在宿主機為不存在路徑建立殘留目錄。
-    # 將使用者掛載根與 BWRAP_SYSTEM_RO_BINDS 分離追蹤，既能遮罩 /etc/ssl/private 等系統子路徑，又禁止工作區內惡意 symlink 跨界遮罩系統執行檔造成 DoS。
+    # 將使用者掛載根與 BWRAP_SYSTEM_RO_BINDS 分離追蹤，並套用 Darwin /private/{tmp,var,etc} 別名正規化以對齊 policy.py 與 TECHNICAL.md。
     user_mounted_roots = (policy.workspace,) + policy.read_only_paths + policy.writable_paths
     system_ro_roots = tuple(sys_path for sys_path, _ in BWRAP_SYSTEM_RO_BINDS)
-    workspace_exists_on_host = Path(policy.workspace).exists()
+    workspace_exists_on_host = any(Path(alias).exists() for alias in _darwin_path_aliases(policy.workspace))
     masked_dirs: set[str] = set()
     masked_files: set[str] = set()
 
     explicit_denied_set = set(policy.denied_secret_paths)
     for secret_path in policy.effective_denied_secret_paths():
-        # 若敏感路徑等於或涵蓋任何系統唯讀綁定根（如 /etc、/usr、/bin、/etc/ssl），bwrap 無法整座移除系統執行環境，須與 Landlock 一致 fail-closed 拒絕。
+        # 若敏感路徑等於或涵蓋任何系統唯讀綁定根（如 /etc、/private/etc、/usr、/bin、/etc/ssl），bwrap 無法整座移除系統執行環境，須與 Landlock 一致 fail-closed 拒絕。
         overlapping_sys_ro = next(
-            (sys_ro for sys_ro in system_ro_roots if _path_is_inside(sys_ro, secret_path)),
+            (sys_ro for sys_ro in system_ro_roots if _darwin_overlap_inside(sys_ro, secret_path)),
             None,
         )
         if overlapping_sys_ro is not None:
@@ -693,8 +719,8 @@ def generate_bwrap_argv(
                 f"{overlapping_sys_ro!r}; deny a specific subpath inside {overlapping_sys_ro!r} instead"
             )
 
-        in_user_mount = any(_path_is_inside(secret_path, root) for root in user_mounted_roots)
-        in_system_ro = any(_path_is_inside(secret_path, root) for root in system_ro_roots)
+        in_user_mount = any(_darwin_overlap_inside(secret_path, root) for root in user_mounted_roots)
+        in_system_ro = any(_darwin_overlap_inside(secret_path, root) for root in system_ro_roots)
         if not in_user_mount and not in_system_ro:
             continue
 
@@ -709,16 +735,22 @@ def generate_bwrap_argv(
         try:
             st = candidate.lstat()
         except FileNotFoundError as exc:
+            matching_uroots = [uroot for uroot in user_mounted_roots if _darwin_overlap_inside(secret_path, uroot)]
             if (
                 not workspace_exists_on_host
                 and not in_system_ro
                 and in_user_mount
-                and not any(Path(uroot).exists() for uroot in user_mounted_roots if _path_is_inside(secret_path, uroot))
+                and not any(
+                    Path(alias).exists()
+                    for uroot in matching_uroots
+                    for alias in _darwin_path_aliases(uroot)
+                )
             ):
+                projected_targets = [_project_darwin_secret_onto_mount(secret_path, uroot) for uroot in matching_uroots]
                 if _looks_like_secret_file(secret_path):
-                    masked_files.add(secret_path)
+                    masked_files.update(projected_targets)
                 else:
-                    masked_dirs.add(secret_path)
+                    masked_dirs.update(projected_targets)
                 continue
             if secret_path in explicit_denied_set:
                 # 顯式拒絕路徑位於已掛載的可寫根或唯讀根（含 BWRAP_SYSTEM_RO_BINDS）內卻不存在時必須 fail-closed：
