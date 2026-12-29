@@ -314,7 +314,7 @@ class _QuietStaticHandler(http.server.SimpleHTTPRequestHandler):
             raise
 
 
-def _wait_for_cdp_ws_url(port: int, timeout_s: float = 8.0) -> str:
+def _wait_for_cdp_ws_url(port: int, timeout_s: float = 20.0) -> str:
     deadline = time.monotonic() + timeout_s
     target_list_url = f"http://127.0.0.1:{port}/json/list"
     while time.monotonic() < deadline:
@@ -413,6 +413,8 @@ def observe_ui_journey(
 
             # 將 stderr 導向暫存檔而非未排空的 PIPE，防止 Chrome 輸出大量警告時塞滿 OS 管線緩衝區造成死鎖；
             # 並透過 --host-resolver-rules 封鎖除 127.0.0.1 以外的所有外部網路連線。
+            # 冷啟動 Linux CI 容器首次拉起 Chrome 時，會因缺少桌面 keyring/D-Bus 以及首次執行與擴充元件探測而超過 8 秒，
+            # 因此明確停用 first-run、keyring 與擴充元件探測，並給予 25 秒啟動預算以避免冷快取誤判逾時。
             chrome_err_file = stderr_log_path.open("w+b")
             chrome_cmd = [
                 str(chrome_bin),
@@ -421,6 +423,13 @@ def observe_ui_journey(
                 "--no-sandbox",
                 "--disable-dev-shm-usage",
                 "--disable-background-networking",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-extensions",
+                "--disable-component-update",
+                "--disable-sync",
+                "--password-store=basic",
+                "--use-mock-keychain",
                 "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
                 "--remote-debugging-port=0",
                 f"--user-data-dir={profile_dir}",
@@ -435,7 +444,7 @@ def observe_ui_journey(
 
             active_port_file = profile_dir / "DevToolsActivePort"
             cdp_port: int | None = None
-            deadline = time.monotonic() + 8.0
+            deadline = time.monotonic() + 25.0
             while time.monotonic() < deadline:
                 if chrome_proc.poll() is not None:
                     err_txt = ""
@@ -475,7 +484,7 @@ def observe_ui_journey(
                 ],
                 capture_output=True,
                 text=True,
-                timeout=20,
+                timeout=30,
                 check=False,
             )
             finished_dt = _utc_now()
