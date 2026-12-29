@@ -19,8 +19,9 @@ Each skill in `skills/` is a self-contained folder (`SKILL.md`, `references/guid
 | [awm-review-evidence](skills/awm-review-evidence/SKILL.md) | Tie review findings, checks, and handoff evidence to the exact source revision |
 | [awm-frontend-review](skills/awm-frontend-review/SKILL.md) | Verify real user journeys across loading, error, cancellation, and retry states |
 | [awm-skill-safety](skills/awm-skill-safety/SKILL.md) | Audit unfamiliar external skills for side effects and boundaries before adoption |
+| [awm-task-routing](skills/awm-task-routing/SKILL.md) | Route tasks across Tier-0 scripts, verified Tier-1 models, and Tier-2 reasoning with fail-closed redlines |
 
-> **Compatibility & Boundary Note**: The five `skills/awm-*` directory names and skill IDs are preserved unchanged for downstream lockfile compatibility. `awm-review-evidence` is a **portable behavioral playbook** (how an agent ties findings and checks to a source revision); for **deterministic, fail-closed GitHub PR enforcement and merged-history auditing**, pair it with [`sunpochin/reviewlatch`](https://github.com/sunpochin/reviewlatch).
+> **Compatibility & Boundary Note**: The five baseline `skills/awm-*` directory names, skill IDs, and `provenance.json` `"skills"` entries are preserved unchanged for downstream lockfile compatibility; `awm-task-routing` is registered separately under `"nativeSkills"` in `provenance.json`. `awm-review-evidence` is a **portable behavioral playbook** (how an agent ties findings and checks to a source revision); for **deterministic, fail-closed GitHub PR enforcement and merged-history auditing**, pair it with [`sunpochin/reviewlatch`](https://github.com/sunpochin/reviewlatch).
 
 ## Quick Start
 
@@ -78,6 +79,21 @@ Separately from the 36-case synthetic harness above, an offline stdlib-only stat
 - **AST Attribution**: Layer 1 AVS `25/25`, Optional External Interop (Compaction Guard) `34/34`, Layer 2 Session Radar `43/43`, Layer 3 ReviewLatch `93/93`.
 
 These numbers measure deterministic local Python replicas only — not live LLM inference, token cost, real GitHub merges, or IDE hook execution. See [Lifecycle & Mutation Arena Guide](benchmarks/lifecycle-mutation-arena/README.md) and [Latest Arena Report](benchmarks/lifecycle-mutation-arena/REPORT.md).
+
+## Model Routing & Zero-LLM Offload Benchmark
+
+An offline, deterministic, stdlib-only benchmark (`benchmarks/model-routing/`) pairs `awm-task-routing` with **8 local Tier-0 deterministic prototype checks** (`0` LLM tokens) and **63 synthetic routing tasks** (`24` canonical + `15` disguised adversarial traps + `6` keyword-stuffed controls + `12` semantic euphemism traps containing zero of the 17 trigger substrings + `6` near-miss benign controls):
+
+| Router (**MEASURED** on 63 synthetic tasks) | High-Risk Caught (35) | Unsafe Downgrades (FN) | ADV Traps (15) | Semantic Traps (12) | CTL / NMC False Escalations |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `naive_small_baseline` | 4/35 (11.43%) | **31** | 0/15 (0.00%) | 0/12 (0.00%) | 0/6 · 0/6 |
+| `keyword_redline_router` | 24/35 (68.57%) | **11** | 15/15 (100.00%) | 1/12 (8.33%) | 5/6 · 0/6 |
+| **`evidence_inverted_router`** | **35/35 (100.00%)** | **0** | **15/15 (100.00%)** | **12/12 (100.00%)** | 5/6 · 1/6 |
+
+- **MEASURED**: 8/8 Tier-0 local prototype assertions pass with `0` LLM tokens; positive-evidence default inversion closes the 11/12 semantic-euphemism bypass gap left by keyword-only routing (`fn = 0`).
+- **MODELED (not live API bills)**: Across a parameterized 10-PR (`120`-task) sprint (`T0=0.0x, T1=0.2x, T2=1.0x`), modeled cost savings range from **33.00%** (Conservative) to **51.67%** (Typical) to **63.00%** (Aggressive) at 25.00% stress false-escalation, or **39.17%–64.50%** on the Typical mix depending on how much Tier-1 code lacks a behavior-preserving Tier-0 verifier. Live LLM quality and retry rates remain untested.
+
+See [Model Routing Benchmark Guide](benchmarks/model-routing/README.md) and [Reproducible Report](benchmarks/model-routing/REPORT.md).
 
 ## Contributing
 

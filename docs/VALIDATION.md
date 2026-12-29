@@ -30,3 +30,16 @@ The subsequent Dance Stamp #249 / PR #250 pilot is separately linked with source
 Related workspace evidence belongs to **jia-jian-log PR #1401**, head `91669d59deab3bdc20dfe03a716cae7a050ccd82`, base/merge-base `7b15efdf20d429e95757333458de090e1956f3c0`. The initial documentation pass only read its synthetic test/verification note and rechecked PR/CI/review state. The closing review reran the four directly affected files with Bun 1.4.4: **97 pass, 0 fail** (worktreeGuard, requireChecksPassHook, taskCloneSubmodule, agentWorkMethods); no product files were changed. Prior app/security CI remains linked separately from the still-pending `codex-review/current` status. Independent clone pin/update/rollback/missing/wrong/dirty checks do not prove linked-worktree/submodule, candidate workflow, desktop attachment, Mission Control or product migration acceptance. This local macOS run does not replace the designated CI environment or independent review.
 
 Both product lock manifests were read at pinned product commits and are identical, declaring AWM v0.1.0 and 33 file fingerprints. No fresh per-file comparison against upstream or product integrity test was run here. No recurring candidate gap has been demonstrated to require custom code or an AWM adapter. Trial outcomes may support direct adoption, configuration only, a small supplement, or no change; adding a shared layer is not an acceptance criterion. Run the README checks for this PR and record exact results in its description: those checks validate this repository's documentation/bundle structure and representative failures, not candidate adherence or independent review.
+
+## Model routing skill & benchmark (`awm-task-routing`, Issue #27)
+
+Run `python3 benchmarks/model-routing/routing_bench.py --check` and `python3 -m unittest tests/test_model_routing_benchmark.py -v` alongside `python3 scripts/check.py` and `python3 -m unittest discover -s tests -v`.
+
+- **What is verified (MEASURED)**:
+  - `skills/awm-task-routing/` passes independent-copy, frontmatter, link-boundary, Unicode, license-byte, and `nativeSkills` provenance checks in `scripts/check.py` and `tests/test_bundle.py`.
+  - All 8 local Tier-0 deterministic prototype checks (`T0-01`–`T0-08`) run inside `tempfile.TemporaryDirectory()` with `0` LLM tokens and catch their exact synthetic defects.
+  - Across `63` synthetic routing tasks (`24` canonical + `15` `ADV` + `6` `CTL` + `12` `SEM` with `0` leaked trigger substrings + `6` `NMC`), `evidence_inverted_router` achieves `35/35` high-risk recall (`fn = 0`) and `keyword_redline_router` achieves `23/23` (`fn = 0`) on the 45-case canonical+`ADV` suite while honestly reporting its `1/12` semantic-trap catch rate.
+- **What is modeled (MODELED)**:
+  - The 10-PR (`120`-task) cost, token, and wait sensitivity tables use fixed vendor-neutral relative ratios (`T0=0.0x, T1=0.2x, T2=1.0x`) and explicit unverified Tier-1 code-share sweeps; they are parameterized projections, not live API invoices or provider benchmarks.
+- **What remains untested (UNTESTED)**:
+  - Live LLM adherence, real-world Tier-1 task completion quality, actual lightweight-model retry rates, real repository diff distributions, and AST-based semantic vulnerability detection. Text/diff routing does not replace `CODEOWNERS`, branch protection, or deterministic CI enforcement.

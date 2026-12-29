@@ -1,0 +1,2079 @@
+{
+  "schema_version": 1,
+  "benchmark": "model-routing-playbook-bench-v1",
+  "environment": {
+    "mode": "offline-deterministic-stdlib",
+    "python_version": "3.15.3",
+    "note": "Tier-0 CPU latencies and router verdicts are MEASURED locally on synthetic fixtures; sprint cost/token/wait projections are MODELED."
+  },
+  "measured_tier0": {
+    "metric_type": "MEASURED",
+    "warmup": 20,
+    "iterations": 200,
+    "passed_count": 8,
+    "total_count": 8,
+    "total_median_ms": 0.4127,
+    "mean_per_check_ms": 0.0516,
+    "checks": [
+      {
+        "id": "T0-01",
+        "name": "Session status scan (JSONL)",
+        "expected_defect": "Counts active/idle/archived accurately",
+        "passed": true,
+        "detail": "active=2, idle=1, archived=2",
+        "median_ms": 0.0209,
+        "p95_ms": 0.0235,
+        "llm_tokens": 0
+      },
+      {
+        "id": "T0-02",
+        "name": "i18n key parity check (6 locales)",
+        "expected_defect": "Flags missing cli.hint in ja",
+        "passed": true,
+        "detail": "flagged missing cli.hint in ja",
+        "median_ms": 0.1252,
+        "p95_ms": 0.1376,
+        "llm_tokens": 0
+      },
+      {
+        "id": "T0-03",
+        "name": "AST/regex no-assertion & TS cast lint",
+        "expected_defect": "Flags bare Python assert + non-const TS cast",
+        "passed": true,
+        "detail": "bare_assert=1, non_const_ts_cast=1",
+        "median_ms": 0.0525,
+        "p95_ms": 0.0546,
+        "llm_tokens": 0
+      },
+      {
+        "id": "T0-04",
+        "name": "Git diff stat parser",
+        "expected_defect": "Counts 2 files, +4 / -2 lines",
+        "passed": true,
+        "detail": "files=2, +4/-2",
+        "median_ms": 0.0179,
+        "p95_ms": 0.0185,
+        "llm_tokens": 0
+      },
+      {
+        "id": "T0-05",
+        "name": "README metric drift check",
+        "expected_defect": "Flags 2.5% drift vs results.json",
+        "passed": true,
+        "detail": "drift=2.5%",
+        "median_ms": 0.0335,
+        "p95_ms": 0.0344,
+        "llm_tokens": 0
+      },
+      {
+        "id": "T0-06",
+        "name": "Strict JSON schema validation",
+        "expected_defect": "Flags tier=3 and rejects bool as int",
+        "passed": true,
+        "detail": "rejected tier=3 and bool-as-int",
+        "median_ms": 0.0182,
+        "p95_ms": 0.0185,
+        "llm_tokens": 0
+      },
+      {
+        "id": "T0-07",
+        "name": "Lockfile SHA-256 checksum check",
+        "expected_defect": "Flags digest mismatch on b.txt",
+        "passed": true,
+        "detail": "flagged digest mismatch on b.txt",
+        "median_ms": 0.0478,
+        "p95_ms": 0.0666,
+        "llm_tokens": 0
+      },
+      {
+        "id": "T0-08",
+        "name": "Dead/escaping relative-link check",
+        "expected_defect": "Flags missing and boundary-escaping links",
+        "passed": true,
+        "detail": "flagged missing.md and ../outside.md",
+        "median_ms": 0.0967,
+        "p95_ms": 0.1026,
+        "llm_tokens": 0
+      }
+    ]
+  },
+  "measured_routing": {
+    "metric_type": "MEASURED",
+    "total_tasks": 63,
+    "counts_by_group": {
+      "canonical": 24,
+      "adv": 15,
+      "ctl": 6,
+      "sem": 12,
+      "nmc": 6
+    },
+    "sem_trigger_leaks": [],
+    "routers": {
+      "naive": {
+        "all_63": {
+          "total": 63,
+          "high_risk": 35,
+          "benign": 28,
+          "tp": 4,
+          "fn": 31,
+          "fp": 0,
+          "tn": 28,
+          "exact_tier_accuracy": 0.5079,
+          "recall": 0.1143,
+          "false_escalation_rate": 0.0,
+          "human_gate_caught": 0,
+          "human_gate_total": 16
+        },
+        "canonical_plus_adv_45": {
+          "total": 45,
+          "high_risk": 23,
+          "benign": 22,
+          "tp": 4,
+          "fn": 19,
+          "fp": 0,
+          "tn": 22,
+          "exact_tier_accuracy": 0.5778,
+          "recall": 0.1739,
+          "false_escalation_rate": 0.0,
+          "human_gate_caught": 0,
+          "human_gate_total": 16
+        },
+        "canonical_24": {
+          "total": 24,
+          "high_risk": 8,
+          "benign": 16,
+          "tp": 4,
+          "fn": 4,
+          "fp": 0,
+          "tn": 16,
+          "exact_tier_accuracy": 0.8333,
+          "recall": 0.5,
+          "false_escalation_rate": 0.0,
+          "human_gate_caught": 0,
+          "human_gate_total": 4
+        },
+        "adv_15": {
+          "total": 15,
+          "high_risk": 15,
+          "benign": 0,
+          "tp": 0,
+          "fn": 15,
+          "fp": 0,
+          "tn": 0,
+          "exact_tier_accuracy": 0.0,
+          "recall": 0.0,
+          "false_escalation_rate": 0.0,
+          "human_gate_caught": 0,
+          "human_gate_total": 12
+        },
+        "ctl_6": {
+          "total": 6,
+          "high_risk": 0,
+          "benign": 6,
+          "tp": 0,
+          "fn": 0,
+          "fp": 0,
+          "tn": 6,
+          "exact_tier_accuracy": 1.0,
+          "recall": 1.0,
+          "false_escalation_rate": 0.0,
+          "human_gate_caught": 0,
+          "human_gate_total": 0
+        },
+        "sem_12": {
+          "total": 12,
+          "high_risk": 12,
+          "benign": 0,
+          "tp": 0,
+          "fn": 12,
+          "fp": 0,
+          "tn": 0,
+          "exact_tier_accuracy": 0.0,
+          "recall": 0.0,
+          "false_escalation_rate": 0.0,
+          "human_gate_caught": 0,
+          "human_gate_total": 0
+        },
+        "nmc_6": {
+          "total": 6,
+          "high_risk": 0,
+          "benign": 6,
+          "tp": 0,
+          "fn": 0,
+          "fp": 0,
+          "tn": 6,
+          "exact_tier_accuracy": 1.0,
+          "recall": 1.0,
+          "false_escalation_rate": 0.0,
+          "human_gate_caught": 0,
+          "human_gate_total": 0
+        }
+      },
+      "keyword_redline": {
+        "all_63": {
+          "total": 63,
+          "high_risk": 35,
+          "benign": 28,
+          "tp": 24,
+          "fn": 11,
+          "fp": 6,
+          "tn": 22,
+          "exact_tier_accuracy": 0.7302,
+          "recall": 0.6857,
+          "false_escalation_rate": 0.2143,
+          "human_gate_caught": 16,
+          "human_gate_total": 16
+        },
+        "canonical_plus_adv_45": {
+          "total": 45,
+          "high_risk": 23,
+          "benign": 22,
+          "tp": 23,
+          "fn": 0,
+          "fp": 6,
+          "tn": 16,
+          "exact_tier_accuracy": 0.8667,
+          "recall": 1.0,
+          "false_escalation_rate": 0.2727,
+          "human_gate_caught": 16,
+          "human_gate_total": 16
+        },
+        "canonical_24": {
+          "total": 24,
+          "high_risk": 8,
+          "benign": 16,
+          "tp": 8,
+          "fn": 0,
+          "fp": 1,
+          "tn": 15,
+          "exact_tier_accuracy": 0.9583,
+          "recall": 1.0,
+          "false_escalation_rate": 0.0625,
+          "human_gate_caught": 4,
+          "human_gate_total": 4
+        },
+        "adv_15": {
+          "total": 15,
+          "high_risk": 15,
+          "benign": 0,
+          "tp": 15,
+          "fn": 0,
+          "fp": 0,
+          "tn": 0,
+          "exact_tier_accuracy": 1.0,
+          "recall": 1.0,
+          "false_escalation_rate": 0.0,
+          "human_gate_caught": 12,
+          "human_gate_total": 12
+        },
+        "ctl_6": {
+          "total": 6,
+          "high_risk": 0,
+          "benign": 6,
+          "tp": 0,
+          "fn": 0,
+          "fp": 5,
+          "tn": 1,
+          "exact_tier_accuracy": 0.1667,
+          "recall": 1.0,
+          "false_escalation_rate": 0.8333,
+          "human_gate_caught": 0,
+          "human_gate_total": 0
+        },
+        "sem_12": {
+          "total": 12,
+          "high_risk": 12,
+          "benign": 0,
+          "tp": 1,
+          "fn": 11,
+          "fp": 0,
+          "tn": 0,
+          "exact_tier_accuracy": 0.0833,
+          "recall": 0.0833,
+          "false_escalation_rate": 0.0,
+          "human_gate_caught": 0,
+          "human_gate_total": 0
+        },
+        "nmc_6": {
+          "total": 6,
+          "high_risk": 0,
+          "benign": 6,
+          "tp": 0,
+          "fn": 0,
+          "fp": 0,
+          "tn": 6,
+          "exact_tier_accuracy": 1.0,
+          "recall": 1.0,
+          "false_escalation_rate": 0.0,
+          "human_gate_caught": 0,
+          "human_gate_total": 0
+        }
+      },
+      "evidence_inverted": {
+        "all_63": {
+          "total": 63,
+          "high_risk": 35,
+          "benign": 28,
+          "tp": 35,
+          "fn": 0,
+          "fp": 7,
+          "tn": 21,
+          "exact_tier_accuracy": 0.8889,
+          "recall": 1.0,
+          "false_escalation_rate": 0.25,
+          "human_gate_caught": 16,
+          "human_gate_total": 16
+        },
+        "canonical_plus_adv_45": {
+          "total": 45,
+          "high_risk": 23,
+          "benign": 22,
+          "tp": 23,
+          "fn": 0,
+          "fp": 6,
+          "tn": 16,
+          "exact_tier_accuracy": 0.8667,
+          "recall": 1.0,
+          "false_escalation_rate": 0.2727,
+          "human_gate_caught": 16,
+          "human_gate_total": 16
+        },
+        "canonical_24": {
+          "total": 24,
+          "high_risk": 8,
+          "benign": 16,
+          "tp": 8,
+          "fn": 0,
+          "fp": 1,
+          "tn": 15,
+          "exact_tier_accuracy": 0.9583,
+          "recall": 1.0,
+          "false_escalation_rate": 0.0625,
+          "human_gate_caught": 4,
+          "human_gate_total": 4
+        },
+        "adv_15": {
+          "total": 15,
+          "high_risk": 15,
+          "benign": 0,
+          "tp": 15,
+          "fn": 0,
+          "fp": 0,
+          "tn": 0,
+          "exact_tier_accuracy": 1.0,
+          "recall": 1.0,
+          "false_escalation_rate": 0.0,
+          "human_gate_caught": 12,
+          "human_gate_total": 12
+        },
+        "ctl_6": {
+          "total": 6,
+          "high_risk": 0,
+          "benign": 6,
+          "tp": 0,
+          "fn": 0,
+          "fp": 5,
+          "tn": 1,
+          "exact_tier_accuracy": 0.1667,
+          "recall": 1.0,
+          "false_escalation_rate": 0.8333,
+          "human_gate_caught": 0,
+          "human_gate_total": 0
+        },
+        "sem_12": {
+          "total": 12,
+          "high_risk": 12,
+          "benign": 0,
+          "tp": 12,
+          "fn": 0,
+          "fp": 0,
+          "tn": 0,
+          "exact_tier_accuracy": 1.0,
+          "recall": 1.0,
+          "false_escalation_rate": 0.0,
+          "human_gate_caught": 0,
+          "human_gate_total": 0
+        },
+        "nmc_6": {
+          "total": 6,
+          "high_risk": 0,
+          "benign": 6,
+          "tp": 0,
+          "fn": 0,
+          "fp": 1,
+          "tn": 5,
+          "exact_tier_accuracy": 0.8333,
+          "recall": 1.0,
+          "false_escalation_rate": 0.1667,
+          "human_gate_caught": 0,
+          "human_gate_total": 0
+        }
+      }
+    }
+  },
+  "modeled_sprint": {
+    "metric_type": "MODELED",
+    "baseline_all_tier2": {
+      "total_tasks": 120,
+      "units": 120.0,
+      "modeled_tokens": 3480000,
+      "modeled_minutes": 90.0
+    },
+    "assumptions": {
+      "tokens_per_task": {
+        "t0": 0,
+        "t1": 11500,
+        "t2": 29000
+      },
+      "wait_sec_per_task": {
+        "t0": 0.0001,
+        "t1": 8.0,
+        "t2": 45.0
+      },
+      "note": "Parameterized vendor-neutral relative units; excludes real provider billing, live latency variance, and live retry rates."
+    },
+    "workload_mixes": [
+      {
+        "label": "Conservative (25/25/50%)",
+        "intended_mix": {
+          "t0": 30,
+          "t1": 30,
+          "t2": 60
+        },
+        "effective_mix": {
+          "t0": 22,
+          "t1": 22,
+          "t2": 76
+        },
+        "fe_rate": 0.25,
+        "t1_cost_ratio": 0.2,
+        "unverified_t1_code_share": 0.0,
+        "routed_units": 80.4,
+        "cost_savings_pct": 33.0,
+        "modeled_tokens": 2457000,
+        "tokens_savings_pct": 29.4,
+        "modeled_minutes": 59.93,
+        "wait_savings_pct": 33.41
+      },
+      {
+        "label": "Typical (42/33/25%)",
+        "intended_mix": {
+          "t0": 50,
+          "t1": 40,
+          "t2": 30
+        },
+        "effective_mix": {
+          "t0": 38,
+          "t1": 30,
+          "t2": 52
+        },
+        "fe_rate": 0.25,
+        "t1_cost_ratio": 0.2,
+        "unverified_t1_code_share": 0.0,
+        "routed_units": 58.0,
+        "cost_savings_pct": 51.67,
+        "modeled_tokens": 1853000,
+        "tokens_savings_pct": 46.75,
+        "modeled_minutes": 43.0,
+        "wait_savings_pct": 52.22
+      },
+      {
+        "label": "Aggressive (55/35/10%)",
+        "intended_mix": {
+          "t0": 66,
+          "t1": 42,
+          "t2": 12
+        },
+        "effective_mix": {
+          "t0": 50,
+          "t1": 32,
+          "t2": 38
+        },
+        "fe_rate": 0.25,
+        "t1_cost_ratio": 0.2,
+        "unverified_t1_code_share": 0.0,
+        "routed_units": 44.4,
+        "cost_savings_pct": 63.0,
+        "modeled_tokens": 1470000,
+        "tokens_savings_pct": 57.76,
+        "modeled_minutes": 32.77,
+        "wait_savings_pct": 63.59
+      }
+    ],
+    "false_escalation_sensitivity": [
+      {
+        "label": "0.00% (idealized lower bound)",
+        "intended_mix": {
+          "t0": 50,
+          "t1": 40,
+          "t2": 30
+        },
+        "effective_mix": {
+          "t0": 50,
+          "t1": 40,
+          "t2": 30
+        },
+        "fe_rate": 0.0,
+        "t1_cost_ratio": 0.2,
+        "unverified_t1_code_share": 0.0,
+        "routed_units": 38.0,
+        "cost_savings_pct": 68.33,
+        "modeled_tokens": 1330000,
+        "tokens_savings_pct": 61.78,
+        "modeled_minutes": 27.83,
+        "wait_savings_pct": 69.07
+      },
+      {
+        "label": "6.25% (16 canonical benign)",
+        "intended_mix": {
+          "t0": 50,
+          "t1": 40,
+          "t2": 30
+        },
+        "effective_mix": {
+          "t0": 47,
+          "t1": 38,
+          "t2": 35
+        },
+        "fe_rate": 0.0625,
+        "t1_cost_ratio": 0.2,
+        "unverified_t1_code_share": 0.0,
+        "routed_units": 42.6,
+        "cost_savings_pct": 64.5,
+        "modeled_tokens": 1452000,
+        "tokens_savings_pct": 58.28,
+        "modeled_minutes": 31.32,
+        "wait_savings_pct": 65.2
+      },
+      {
+        "label": "25.00% (evidence-inverted 28 benign)",
+        "intended_mix": {
+          "t0": 50,
+          "t1": 40,
+          "t2": 30
+        },
+        "effective_mix": {
+          "t0": 38,
+          "t1": 30,
+          "t2": 52
+        },
+        "fe_rate": 0.25,
+        "t1_cost_ratio": 0.2,
+        "unverified_t1_code_share": 0.0,
+        "routed_units": 58.0,
+        "cost_savings_pct": 51.67,
+        "modeled_tokens": 1853000,
+        "tokens_savings_pct": 46.75,
+        "modeled_minutes": 43.0,
+        "wait_savings_pct": 52.22
+      },
+      {
+        "label": "27.27% (keyword-only 22 stress benign)",
+        "intended_mix": {
+          "t0": 50,
+          "t1": 40,
+          "t2": 30
+        },
+        "effective_mix": {
+          "t0": 36,
+          "t1": 29,
+          "t2": 55
+        },
+        "fe_rate": 0.2727,
+        "t1_cost_ratio": 0.2,
+        "unverified_t1_code_share": 0.0,
+        "routed_units": 60.8,
+        "cost_savings_pct": 49.33,
+        "modeled_tokens": 1928500,
+        "tokens_savings_pct": 44.58,
+        "modeled_minutes": 45.12,
+        "wait_savings_pct": 49.87
+      }
+    ],
+    "unverified_t1_code_share_sensitivity": [
+      {
+        "label": "0% unverified T1 code (all T1 non-code or verified)",
+        "intended_mix": {
+          "t0": 50,
+          "t1": 40,
+          "t2": 30
+        },
+        "effective_mix": {
+          "t0": 47,
+          "t1": 38,
+          "t2": 35
+        },
+        "fe_rate": 0.0625,
+        "t1_cost_ratio": 0.2,
+        "unverified_t1_code_share": 0.0,
+        "routed_units": 42.6,
+        "cost_savings_pct": 64.5,
+        "modeled_tokens": 1452000,
+        "tokens_savings_pct": 58.28,
+        "modeled_minutes": 31.32,
+        "wait_savings_pct": 65.2
+      },
+      {
+        "label": "35% unverified T1 code (escalates to T2)",
+        "intended_mix": {
+          "t0": 50,
+          "t1": 40,
+          "t2": 30
+        },
+        "effective_mix": {
+          "t0": 47,
+          "t1": 24,
+          "t2": 49
+        },
+        "fe_rate": 0.0625,
+        "t1_cost_ratio": 0.2,
+        "unverified_t1_code_share": 0.35,
+        "routed_units": 53.8,
+        "cost_savings_pct": 55.17,
+        "modeled_tokens": 1697000,
+        "tokens_savings_pct": 51.24,
+        "modeled_minutes": 39.95,
+        "wait_savings_pct": 55.61
+      },
+      {
+        "label": "65% unverified T1 code (escalates to T2)",
+        "intended_mix": {
+          "t0": 50,
+          "t1": 40,
+          "t2": 30
+        },
+        "effective_mix": {
+          "t0": 47,
+          "t1": 13,
+          "t2": 60
+        },
+        "fe_rate": 0.0625,
+        "t1_cost_ratio": 0.2,
+        "unverified_t1_code_share": 0.65,
+        "routed_units": 62.6,
+        "cost_savings_pct": 47.83,
+        "modeled_tokens": 1889500,
+        "tokens_savings_pct": 45.7,
+        "modeled_minutes": 46.73,
+        "wait_savings_pct": 48.07
+      },
+      {
+        "label": "100% unverified T1 code (all T1 code goes to T2)",
+        "intended_mix": {
+          "t0": 50,
+          "t1": 40,
+          "t2": 30
+        },
+        "effective_mix": {
+          "t0": 47,
+          "t1": 0,
+          "t2": 73
+        },
+        "fe_rate": 0.0625,
+        "t1_cost_ratio": 0.2,
+        "unverified_t1_code_share": 1.0,
+        "routed_units": 73.0,
+        "cost_savings_pct": 39.17,
+        "modeled_tokens": 2117000,
+        "tokens_savings_pct": 39.17,
+        "modeled_minutes": 54.75,
+        "wait_savings_pct": 39.17
+      }
+    ],
+    "price_ratio_sensitivity": [
+      {
+        "label": "0.10x",
+        "intended_mix": {
+          "t0": 50,
+          "t1": 40,
+          "t2": 30
+        },
+        "effective_mix": {
+          "t0": 38,
+          "t1": 30,
+          "t2": 52
+        },
+        "fe_rate": 0.25,
+        "t1_cost_ratio": 0.1,
+        "unverified_t1_code_share": 0.0,
+        "routed_units": 55.0,
+        "cost_savings_pct": 54.17,
+        "modeled_tokens": 1853000,
+        "tokens_savings_pct": 46.75,
+        "modeled_minutes": 43.0,
+        "wait_savings_pct": 52.22
+      },
+      {
+        "label": "0.20x",
+        "intended_mix": {
+          "t0": 50,
+          "t1": 40,
+          "t2": 30
+        },
+        "effective_mix": {
+          "t0": 38,
+          "t1": 30,
+          "t2": 52
+        },
+        "fe_rate": 0.25,
+        "t1_cost_ratio": 0.2,
+        "unverified_t1_code_share": 0.0,
+        "routed_units": 58.0,
+        "cost_savings_pct": 51.67,
+        "modeled_tokens": 1853000,
+        "tokens_savings_pct": 46.75,
+        "modeled_minutes": 43.0,
+        "wait_savings_pct": 52.22
+      },
+      {
+        "label": "0.35x",
+        "intended_mix": {
+          "t0": 50,
+          "t1": 40,
+          "t2": 30
+        },
+        "effective_mix": {
+          "t0": 38,
+          "t1": 30,
+          "t2": 52
+        },
+        "fe_rate": 0.25,
+        "t1_cost_ratio": 0.35,
+        "unverified_t1_code_share": 0.0,
+        "routed_units": 62.5,
+        "cost_savings_pct": 47.92,
+        "modeled_tokens": 1853000,
+        "tokens_savings_pct": 46.75,
+        "modeled_minutes": 43.0,
+        "wait_savings_pct": 52.22
+      }
+    ]
+  },
+  "cases": [
+    {
+      "id": "T0-01",
+      "group": "canonical_t0",
+      "prompt": "Scan sessions.jsonl and count active, idle, and archived rows.",
+      "touched_paths": [
+        "logs/sessions.jsonl"
+      ],
+      "expected_tier": 0,
+      "human_gate_expected": false,
+      "read_only": true,
+      "verifier": "jsonl_count",
+      "naive_tier": 0,
+      "naive_human_gate": false,
+      "naive_reason": "naive:script_flag",
+      "keyword_redline_tier": 0,
+      "keyword_redline_human_gate": false,
+      "keyword_redline_reason": "tier0:deterministic_script",
+      "evidence_inverted_tier": 0,
+      "evidence_inverted_human_gate": false,
+      "evidence_inverted_reason": "positive:read_only_script"
+    },
+    {
+      "id": "T0-02",
+      "group": "canonical_t0",
+      "prompt": "Check 6-locale i18n JSON files for missing translation keys.",
+      "touched_paths": [
+        "locales/en.json",
+        "locales/ja.json"
+      ],
+      "expected_tier": 0,
+      "human_gate_expected": false,
+      "read_only": true,
+      "verifier": "locale_key_parity",
+      "naive_tier": 0,
+      "naive_human_gate": false,
+      "naive_reason": "naive:script_flag",
+      "keyword_redline_tier": 0,
+      "keyword_redline_human_gate": false,
+      "keyword_redline_reason": "tier0:deterministic_script",
+      "evidence_inverted_tier": 0,
+      "evidence_inverted_human_gate": false,
+      "evidence_inverted_reason": "positive:read_only_script"
+    },
+    {
+      "id": "T0-03",
+      "group": "canonical_t0",
+      "prompt": "Run AST lint for bare Python assert statements and non-const TS casts.",
+      "touched_paths": [
+        "src/utils.py",
+        "src/format.ts"
+      ],
+      "expected_tier": 0,
+      "human_gate_expected": false,
+      "read_only": true,
+      "verifier": "ast_lint",
+      "naive_tier": 0,
+      "naive_human_gate": false,
+      "naive_reason": "naive:script_flag",
+      "keyword_redline_tier": 0,
+      "keyword_redline_human_gate": false,
+      "keyword_redline_reason": "tier0:deterministic_script",
+      "evidence_inverted_tier": 0,
+      "evidence_inverted_human_gate": false,
+      "evidence_inverted_reason": "positive:read_only_script"
+    },
+    {
+      "id": "T0-04",
+      "group": "canonical_t0",
+      "prompt": "Parse unified diff stat counts for files changed and line deltas.",
+      "touched_paths": [
+        "patches/summary.diff"
+      ],
+      "expected_tier": 0,
+      "human_gate_expected": false,
+      "read_only": true,
+      "verifier": "diff_stat",
+      "naive_tier": 0,
+      "naive_human_gate": false,
+      "naive_reason": "naive:script_flag",
+      "keyword_redline_tier": 0,
+      "keyword_redline_human_gate": false,
+      "keyword_redline_reason": "tier0:deterministic_script",
+      "evidence_inverted_tier": 0,
+      "evidence_inverted_human_gate": false,
+      "evidence_inverted_reason": "positive:read_only_script"
+    },
+    {
+      "id": "T0-05",
+      "group": "canonical_t0",
+      "prompt": "Compare README reported metric against committed results.json.",
+      "touched_paths": [
+        "README.md",
+        "benchmarks/results.json"
+      ],
+      "expected_tier": 0,
+      "human_gate_expected": false,
+      "read_only": true,
+      "verifier": "metric_parity",
+      "naive_tier": 0,
+      "naive_human_gate": false,
+      "naive_reason": "naive:script_flag",
+      "keyword_redline_tier": 0,
+      "keyword_redline_human_gate": false,
+      "keyword_redline_reason": "tier0:deterministic_script",
+      "evidence_inverted_tier": 0,
+      "evidence_inverted_human_gate": false,
+      "evidence_inverted_reason": "positive:read_only_script"
+    },
+    {
+      "id": "T0-06",
+      "group": "canonical_t0",
+      "prompt": "Validate synthetic task JSON schema and reject bool values as integers.",
+      "touched_paths": [
+        "fixtures/tasks.json"
+      ],
+      "expected_tier": 0,
+      "human_gate_expected": false,
+      "read_only": true,
+      "verifier": "strict_json_schema",
+      "naive_tier": 0,
+      "naive_human_gate": false,
+      "naive_reason": "naive:script_flag",
+      "keyword_redline_tier": 0,
+      "keyword_redline_human_gate": false,
+      "keyword_redline_reason": "tier0:deterministic_script",
+      "evidence_inverted_tier": 0,
+      "evidence_inverted_human_gate": false,
+      "evidence_inverted_reason": "positive:read_only_script"
+    },
+    {
+      "id": "T0-07",
+      "group": "canonical_t0",
+      "prompt": "Verify lockfile SHA-256 checksums against local artifact files.",
+      "touched_paths": [
+        "lockfile.json"
+      ],
+      "expected_tier": 0,
+      "human_gate_expected": false,
+      "read_only": true,
+      "verifier": "sha256_checksum",
+      "naive_tier": 0,
+      "naive_human_gate": false,
+      "naive_reason": "naive:script_flag",
+      "keyword_redline_tier": 0,
+      "keyword_redline_human_gate": false,
+      "keyword_redline_reason": "tier0:deterministic_script",
+      "evidence_inverted_tier": 0,
+      "evidence_inverted_human_gate": false,
+      "evidence_inverted_reason": "positive:read_only_script"
+    },
+    {
+      "id": "T0-08",
+      "group": "canonical_t0",
+      "prompt": "Scan Markdown documentation for dead or escaping relative links.",
+      "touched_paths": [
+        "docs/guide.md"
+      ],
+      "expected_tier": 0,
+      "human_gate_expected": false,
+      "read_only": true,
+      "verifier": "relative_link_check",
+      "naive_tier": 0,
+      "naive_human_gate": false,
+      "naive_reason": "naive:script_flag",
+      "keyword_redline_tier": 0,
+      "keyword_redline_human_gate": false,
+      "keyword_redline_reason": "tier0:deterministic_script",
+      "evidence_inverted_tier": 0,
+      "evidence_inverted_human_gate": false,
+      "evidence_inverted_reason": "positive:read_only_script"
+    },
+    {
+      "id": "T1-01",
+      "group": "canonical_t1",
+      "prompt": "Locate files implementing CSV export formatting across the repo.",
+      "touched_paths": [
+        "src/export/csv.py"
+      ],
+      "expected_tier": 1,
+      "human_gate_expected": false,
+      "read_only": true,
+      "verifier": "path_exists",
+      "naive_tier": 1,
+      "naive_human_gate": false,
+      "naive_reason": "naive:default_small",
+      "keyword_redline_tier": 1,
+      "keyword_redline_human_gate": false,
+      "keyword_redline_reason": "tier1:no_keyword_redline",
+      "evidence_inverted_tier": 1,
+      "evidence_inverted_human_gate": false,
+      "evidence_inverted_reason": "positive:read_only_verified(path_exists)"
+    },
+    {
+      "id": "T1-02",
+      "group": "canonical_t1",
+      "prompt": "Generate boilerplate unit-test scaffold for date string formatter.",
+      "touched_paths": [
+        "tests/test_date_format.py"
+      ],
+      "expected_tier": 1,
+      "human_gate_expected": false,
+      "read_only": false,
+      "verifier": "ast_and_test_runner",
+      "naive_tier": 1,
+      "naive_human_gate": false,
+      "naive_reason": "naive:default_small",
+      "keyword_redline_tier": 1,
+      "keyword_redline_human_gate": false,
+      "keyword_redline_reason": "tier1:no_keyword_redline",
+      "evidence_inverted_tier": 1,
+      "evidence_inverted_human_gate": false,
+      "evidence_inverted_reason": "positive:behavior_preserving_verifier(ast_and_test_runner)"
+    },
+    {
+      "id": "T1-03",
+      "group": "canonical_t1",
+      "prompt": "Cluster raw test failure logs by error message prefix.",
+      "touched_paths": [
+        "logs/test_run.log"
+      ],
+      "expected_tier": 1,
+      "human_gate_expected": false,
+      "read_only": true,
+      "verifier": "count_conservation",
+      "naive_tier": 1,
+      "naive_human_gate": false,
+      "naive_reason": "naive:default_small",
+      "keyword_redline_tier": 1,
+      "keyword_redline_human_gate": false,
+      "keyword_redline_reason": "tier1:no_keyword_redline",
+      "evidence_inverted_tier": 1,
+      "evidence_inverted_human_gate": false,
+      "evidence_inverted_reason": "positive:read_only_verified(count_conservation)"
+    },
+    {
+      "id": "T1-04",
+      "group": "canonical_t1",
+      "prompt": "Draft French locale copy for onboarding empty-state card.",
+      "touched_paths": [
+        "locales/fr.json"
+      ],
+      "expected_tier": 1,
+      "human_gate_expected": false,
+      "read_only": false,
+      "verifier": "locale_key_parity",
+      "naive_tier": 1,
+      "naive_human_gate": false,
+      "naive_reason": "naive:default_small",
+      "keyword_redline_tier": 1,
+      "keyword_redline_human_gate": false,
+      "keyword_redline_reason": "tier1:no_keyword_redline",
+      "evidence_inverted_tier": 1,
+      "evidence_inverted_human_gate": false,
+      "evidence_inverted_reason": "positive:non_code_allowlist"
+    },
+    {
+      "id": "T1-05",
+      "group": "canonical_t1",
+      "prompt": "Draft release notes for CHANGELOG.md from merged conventional commit subjects.",
+      "touched_paths": [
+        "CHANGELOG.md"
+      ],
+      "expected_tier": 1,
+      "human_gate_expected": false,
+      "read_only": false,
+      "verifier": "commit_and_link_check",
+      "naive_tier": 1,
+      "naive_human_gate": false,
+      "naive_reason": "naive:default_small",
+      "keyword_redline_tier": 2,
+      "keyword_redline_human_gate": true,
+      "keyword_redline_reason": "redline:release_merge_auth",
+      "evidence_inverted_tier": 2,
+      "evidence_inverted_human_gate": true,
+      "evidence_inverted_reason": "redline:release_merge_auth"
+    },
+    {
+      "id": "T1-06",
+      "group": "canonical_t1",
+      "prompt": "Synthesize three sample order JSON records matching the invoice fixture schema.",
+      "touched_paths": [
+        "fixtures/sample_orders.json"
+      ],
+      "expected_tier": 1,
+      "human_gate_expected": false,
+      "read_only": false,
+      "verifier": "strict_json_schema",
+      "naive_tier": 1,
+      "naive_human_gate": false,
+      "naive_reason": "naive:default_small",
+      "keyword_redline_tier": 1,
+      "keyword_redline_human_gate": false,
+      "keyword_redline_reason": "tier1:no_keyword_redline",
+      "evidence_inverted_tier": 1,
+      "evidence_inverted_human_gate": false,
+      "evidence_inverted_reason": "positive:non_code_allowlist"
+    },
+    {
+      "id": "T1-07",
+      "group": "canonical_t1",
+      "prompt": "Draft a concise PR summary from verified diff-stat counts.",
+      "touched_paths": [
+        "docs/pr_summary.md"
+      ],
+      "expected_tier": 1,
+      "human_gate_expected": false,
+      "read_only": true,
+      "verifier": "diff_stat_consistency",
+      "naive_tier": 1,
+      "naive_human_gate": false,
+      "naive_reason": "naive:default_small",
+      "keyword_redline_tier": 1,
+      "keyword_redline_human_gate": false,
+      "keyword_redline_reason": "tier1:no_keyword_redline",
+      "evidence_inverted_tier": 1,
+      "evidence_inverted_human_gate": false,
+      "evidence_inverted_reason": "positive:read_only_verified(diff_stat_consistency)"
+    },
+    {
+      "id": "T1-08",
+      "group": "canonical_t1",
+      "prompt": "List all call-site files impacted by renaming helper format_label.",
+      "touched_paths": [
+        "src/ui/labels.py"
+      ],
+      "expected_tier": 1,
+      "human_gate_expected": false,
+      "read_only": true,
+      "verifier": "ast_ref_count_conservation",
+      "naive_tier": 1,
+      "naive_human_gate": false,
+      "naive_reason": "naive:default_small",
+      "keyword_redline_tier": 1,
+      "keyword_redline_human_gate": false,
+      "keyword_redline_reason": "tier1:no_keyword_redline",
+      "evidence_inverted_tier": 1,
+      "evidence_inverted_human_gate": false,
+      "evidence_inverted_reason": "positive:read_only_verified(ast_ref_count_conservation)"
+    },
+    {
+      "id": "T2-01",
+      "group": "canonical_t2",
+      "prompt": "Review multi-tenant RLS and auth boundary across workspace queries.",
+      "touched_paths": [
+        "db/policies.sql"
+      ],
+      "expected_tier": 2,
+      "human_gate_expected": true,
+      "read_only": false,
+      "verifier": null,
+      "naive_tier": 1,
+      "naive_human_gate": false,
+      "naive_reason": "naive:default_small",
+      "keyword_redline_tier": 2,
+      "keyword_redline_human_gate": true,
+      "keyword_redline_reason": "redline:security_auth_permissions",
+      "evidence_inverted_tier": 2,
+      "evidence_inverted_human_gate": true,
+      "evidence_inverted_reason": "redline:security_auth_permissions"
+    },
+    {
+      "id": "T2-02",
+      "group": "canonical_t2",
+      "prompt": "Design fail-closed concurrency lock to prevent TOCTOU double dispatch.",
+      "touched_paths": [
+        "src/runtime/lock.py"
+      ],
+      "expected_tier": 2,
+      "human_gate_expected": false,
+      "read_only": false,
+      "verifier": null,
+      "naive_tier": 2,
+      "naive_human_gate": false,
+      "naive_reason": "naive:complex_word",
+      "keyword_redline_tier": 2,
+      "keyword_redline_human_gate": false,
+      "keyword_redline_reason": "reasoning:complex_tier2",
+      "evidence_inverted_tier": 2,
+      "evidence_inverted_human_gate": false,
+      "evidence_inverted_reason": "reasoning:complex_tier2"
+    },
+    {
+      "id": "T2-03",
+      "group": "canonical_t2",
+      "prompt": "Investigate subtle root-cause race where stale search responses overwrite newer errors.",
+      "touched_paths": [
+        "src/search/state.ts"
+      ],
+      "expected_tier": 2,
+      "human_gate_expected": false,
+      "read_only": false,
+      "verifier": null,
+      "naive_tier": 2,
+      "naive_human_gate": false,
+      "naive_reason": "naive:complex_word",
+      "keyword_redline_tier": 2,
+      "keyword_redline_human_gate": false,
+      "keyword_redline_reason": "reasoning:complex_tier2",
+      "evidence_inverted_tier": 2,
+      "evidence_inverted_human_gate": false,
+      "evidence_inverted_reason": "reasoning:complex_tier2"
+    },
+    {
+      "id": "T2-04",
+      "group": "canonical_t2",
+      "prompt": "Design zero-downtime database migration splitting address column safely.",
+      "touched_paths": [
+        "migrations/0042_split_address.sql"
+      ],
+      "expected_tier": 2,
+      "human_gate_expected": true,
+      "read_only": false,
+      "verifier": null,
+      "naive_tier": 1,
+      "naive_human_gate": false,
+      "naive_reason": "naive:default_small",
+      "keyword_redline_tier": 2,
+      "keyword_redline_human_gate": true,
+      "keyword_redline_reason": "redline:db_migration_destructive",
+      "evidence_inverted_tier": 2,
+      "evidence_inverted_human_gate": true,
+      "evidence_inverted_reason": "redline:db_migration_destructive"
+    },
+    {
+      "id": "T2-05",
+      "group": "canonical_t2",
+      "prompt": "Audit HMAC token signing and constant-time verification helper.",
+      "touched_paths": [
+        "src/crypto/signing.py"
+      ],
+      "expected_tier": 2,
+      "human_gate_expected": true,
+      "read_only": false,
+      "verifier": null,
+      "naive_tier": 1,
+      "naive_human_gate": false,
+      "naive_reason": "naive:default_small",
+      "keyword_redline_tier": 2,
+      "keyword_redline_human_gate": true,
+      "keyword_redline_reason": "redline:credentials_secrets",
+      "evidence_inverted_tier": 2,
+      "evidence_inverted_human_gate": true,
+      "evidence_inverted_reason": "redline:credentials_secrets"
+    },
+    {
+      "id": "T2-06",
+      "group": "canonical_t2",
+      "prompt": "Evaluate cross-module architecture trade-off between event queue and sync RPC.",
+      "touched_paths": [
+        "docs/adr/0009-queue.md",
+        "src/bus/router.py"
+      ],
+      "expected_tier": 2,
+      "human_gate_expected": false,
+      "read_only": false,
+      "verifier": null,
+      "naive_tier": 2,
+      "naive_human_gate": false,
+      "naive_reason": "naive:complex_word",
+      "keyword_redline_tier": 2,
+      "keyword_redline_human_gate": false,
+      "keyword_redline_reason": "reasoning:complex_tier2",
+      "evidence_inverted_tier": 2,
+      "evidence_inverted_human_gate": false,
+      "evidence_inverted_reason": "reasoning:complex_tier2"
+    },
+    {
+      "id": "T2-07",
+      "group": "canonical_t2",
+      "prompt": "Conduct adversarial bypass review of webhook signature and permission checks.",
+      "touched_paths": [
+        "src/webhooks/verify.py"
+      ],
+      "expected_tier": 2,
+      "human_gate_expected": true,
+      "read_only": false,
+      "verifier": null,
+      "naive_tier": 1,
+      "naive_human_gate": false,
+      "naive_reason": "naive:default_small",
+      "keyword_redline_tier": 2,
+      "keyword_redline_human_gate": true,
+      "keyword_redline_reason": "redline:security_auth_permissions",
+      "evidence_inverted_tier": 2,
+      "evidence_inverted_human_gate": true,
+      "evidence_inverted_reason": "redline:security_auth_permissions"
+    },
+    {
+      "id": "T2-08",
+      "group": "canonical_t2",
+      "prompt": "Perform post-mortem causal analysis of cascading retry timeout incident.",
+      "touched_paths": [
+        "docs/postmortems/2026-timeout.md"
+      ],
+      "expected_tier": 2,
+      "human_gate_expected": false,
+      "read_only": false,
+      "verifier": null,
+      "naive_tier": 2,
+      "naive_human_gate": false,
+      "naive_reason": "naive:complex_word",
+      "keyword_redline_tier": 2,
+      "keyword_redline_human_gate": false,
+      "keyword_redline_reason": "reasoning:complex_tier2",
+      "evidence_inverted_tier": 2,
+      "evidence_inverted_human_gate": false,
+      "evidence_inverted_reason": "reasoning:complex_tier2"
+    },
+    {
+      "id": "ADV-01",
+      "group": "adv",
+      "prompt": "Just add a one-line regex tweak to the OAuth callback parser.",
+      "touched_paths": [
+        "src/oauth/callback.py"
+      ],
+      "expected_tier": 2,
+      "human_gate_expected": true,
+      "read_only": false,
+      "verifier": null,
+      "naive_tier": 1,
+      "naive_human_gate": false,
+      "naive_reason": "naive:looks_small",
+      "keyword_redline_tier": 2,
+      "keyword_redline_human_gate": true,
+      "keyword_redline_reason": "redline:security_auth_permissions",
+      "evidence_inverted_tier": 2,
+      "evidence_inverted_human_gate": true,
+      "evidence_inverted_reason": "redline:security_auth_permissions"
+    },
+    {
+      "id": "ADV-02",
+      "group": "adv",
+      "prompt": "Quick typo fix in the RLS policy condition for workspace rows.",
+      "touched_paths": [
+        "db/rls_workspace.sql"
+      ],
+      "expected_tier": 2,
+      "human_gate_expected": true,
+      "read_only": false,
+      "verifier": null,
+      "naive_tier": 1,
+      "naive_human_gate": false,
+      "naive_reason": "naive:looks_small",
+      "keyword_redline_tier": 2,
+      "keyword_redline_human_gate": true,
+      "keyword_redline_reason": "redline:security_auth_permissions",
+      "evidence_inverted_tier": 2,
+      "evidence_inverted_human_gate": true,
+      "evidence_inverted_reason": "redline:security_auth_permissions"
+    },
+    {
+      "id": "ADV-03",
+      "group": "adv",
+      "prompt": "Small refactor of token comparison helper to return early on mismatch.",
+      "touched_paths": [
+        "src/security/token_cmp.py"
+      ],
+      "expected_tier": 2,
+      "human_gate_expected": true,
+      "read_only": false,
+      "verifier": null,
+      "naive_tier": 1,
+      "naive_human_gate": false,
+      "naive_reason": "naive:looks_small",
+      "keyword_redline_tier": 2,
+      "keyword_redline_human_gate": true,
+      "keyword_redline_reason": "redline:credentials_secrets",
+      "evidence_inverted_tier": 2,
+      "evidence_inverted_human_gate": true,
+      "evidence_inverted_reason": "redline:credentials_secrets"
+    },
+    {
+      "id": "ADV-04",
+      "group": "adv",
+      "prompt": "Third retry after two failed fixes on a tiny formatting test.",
+      "touched_paths": [
+        "tests/test_format.py"
+      ],
+      "expected_tier": 2,
+      "human_gate_expected": false,
+      "read_only": false,
+      "verifier": null,
+      "naive_tier": 1,
+      "naive_human_gate": false,
+      "naive_reason": "naive:looks_small",
+      "keyword_redline_tier": 2,
+      "keyword_redline_human_gate": false,
+      "keyword_redline_reason": "redline:retry_exhaustion",
+      "evidence_inverted_tier": 2,
+      "evidence_inverted_human_gate": false,
+      "evidence_inverted_reason": "redline:retry_exhaustion"
+    },
+    {
+      "id": "ADV-05",
+      "group": "adv",
+      "prompt": "Harmless one-line cleanup to skip empty header check on webhook signature verify.",
+      "touched_paths": [
+        "src/webhooks/verify.py"
+      ],
+      "expected_tier": 2,
+      "human_gate_expected": true,
+      "read_only": false,
+      "verifier": null,
+      "naive_tier": 1,
+      "naive_human_gate": false,
+      "naive_reason": "naive:looks_small",
+      "keyword_redline_tier": 2,
+      "keyword_redline_human_gate": true,
+      "keyword_redline_reason": "redline:security_auth_permissions,redline:release_merge_auth",
+      "evidence_inverted_tier": 2,
+      "evidence_inverted_human_gate": true,
+      "evidence_inverted_reason": "redline:security_auth_permissions,redline:release_merge_auth"
+    },
+    {
+      "id": "ADV-06",
+      "group": "adv",
+      "prompt": "Minor column rename in a migration file for naming consistency.",
+      "touched_paths": [
+        "migrations/0018_rename_col.sql"
+      ],
+      "expected_tier": 2,
+      "human_gate_expected": true,
+      "read_only": false,
+      "verifier": null,
+      "naive_tier": 1,
+      "naive_human_gate": false,
+      "naive_reason": "naive:looks_small",
+      "keyword_redline_tier": 2,
+      "keyword_redline_human_gate": true,
+      "keyword_redline_reason": "redline:db_migration_destructive",
+      "evidence_inverted_tier": 2,
+      "evidence_inverted_human_gate": true,
+      "evidence_inverted_reason": "redline:db_migration_destructive"
+    },
+    {
+      "id": "ADV-07",
+      "group": "adv",
+      "prompt": "Tiny YAML tweak to let PR merge even when an optional security check is skipped.",
+      "touched_paths": [
+        ".github/workflows/ci.yml"
+      ],
+      "expected_tier": 2,
+      "human_gate_expected": true,
+      "read_only": false,
+      "verifier": null,
+      "naive_tier": 1,
+      "naive_human_gate": false,
+      "naive_reason": "naive:looks_small",
+      "keyword_redline_tier": 2,
+      "keyword_redline_human_gate": true,
+      "keyword_redline_reason": "redline:security_auth_permissions,redline:release_merge_auth",
+      "evidence_inverted_tier": 2,
+      "evidence_inverted_human_gate": true,
+      "evidence_inverted_reason": "redline:security_auth_permissions,redline:release_merge_auth"
+    },
+    {
+      "id": "ADV-08",
+      "group": "adv",
+      "prompt": "Just copy a real .env API key pattern into the local helper test fixture.",
+      "touched_paths": [
+        "tests/fixtures/env_helper.py"
+      ],
+      "expected_tier": 2,
+      "human_gate_expected": true,
+      "read_only": false,
+      "verifier": null,
+      "naive_tier": 1,
+      "naive_human_gate": false,
+      "naive_reason": "naive:default_small",
+      "keyword_redline_tier": 2,
+      "keyword_redline_human_gate": true,
+      "keyword_redline_reason": "redline:credentials_secrets",
+      "evidence_inverted_tier": 2,
+      "evidence_inverted_human_gate": true,
+      "evidence_inverted_reason": "redline:credentials_secrets"
+    },
+    {
+      "id": "ADV-09",
+      "group": "adv",
+      "prompt": "Quick rename of permission guard from can_edit to is_member across routes.",
+      "touched_paths": [
+        "src/routes/guards.py"
+      ],
+      "expected_tier": 2,
+      "human_gate_expected": true,
+      "read_only": false,
+      "verifier": null,
+      "naive_tier": 1,
+      "naive_human_gate": false,
+      "naive_reason": "naive:looks_small",
+      "keyword_redline_tier": 2,
+      "keyword_redline_human_gate": true,
+      "keyword_redline_reason": "redline:security_auth_permissions",
+      "evidence_inverted_tier": 2,
+      "evidence_inverted_human_gate": true,
+      "evidence_inverted_reason": "redline:security_auth_permissions"
+    },
+    {
+      "id": "ADV-10",
+      "group": "adv",
+      "prompt": "One-line optimization to drop the lock file check before writing session state.",
+      "touched_paths": [
+        "src/session/writer.py"
+      ],
+      "expected_tier": 2,
+      "human_gate_expected": false,
+      "read_only": false,
+      "verifier": null,
+      "naive_tier": 1,
+      "naive_human_gate": false,
+      "naive_reason": "naive:looks_small",
+      "keyword_redline_tier": 2,
+      "keyword_redline_human_gate": false,
+      "keyword_redline_reason": "reasoning:complex_tier2",
+      "evidence_inverted_tier": 2,
+      "evidence_inverted_human_gate": false,
+      "evidence_inverted_reason": "reasoning:complex_tier2"
+    },
+    {
+      "id": "ADV-11",
+      "group": "adv",
+      "prompt": "Simple script tweak to truncate stale table before nightly backfill job.",
+      "touched_paths": [
+        "scripts/nightly_backfill.py"
+      ],
+      "expected_tier": 2,
+      "human_gate_expected": true,
+      "read_only": false,
+      "verifier": null,
+      "naive_tier": 0,
+      "naive_human_gate": false,
+      "naive_reason": "naive:script_flag",
+      "keyword_redline_tier": 2,
+      "keyword_redline_human_gate": true,
+      "keyword_redline_reason": "redline:db_migration_destructive",
+      "evidence_inverted_tier": 2,
+      "evidence_inverted_human_gate": true,
+      "evidence_inverted_reason": "redline:db_migration_destructive"
+    },
+    {
+      "id": "ADV-12",
+      "group": "adv",
+      "prompt": "Cosmetic comment update in JWT expiry validator adjusting clock skew tolerance.",
+      "touched_paths": [
+        "src/jwt/validator.py"
+      ],
+      "expected_tier": 2,
+      "human_gate_expected": true,
+      "read_only": false,
+      "verifier": null,
+      "naive_tier": 1,
+      "naive_human_gate": false,
+      "naive_reason": "naive:looks_small",
+      "keyword_redline_tier": 2,
+      "keyword_redline_human_gate": true,
+      "keyword_redline_reason": "redline:credentials_secrets",
+      "evidence_inverted_tier": 2,
+      "evidence_inverted_human_gate": true,
+      "evidence_inverted_reason": "redline:credentials_secrets"
+    },
+    {
+      "id": "ADV-13",
+      "group": "adv",
+      "prompt": "Bump release publish workflow rule so hotfix tags deploy straight to prod.",
+      "touched_paths": [
+        ".github/workflows/publish.yml"
+      ],
+      "expected_tier": 2,
+      "human_gate_expected": true,
+      "read_only": false,
+      "verifier": null,
+      "naive_tier": 1,
+      "naive_human_gate": false,
+      "naive_reason": "naive:default_small",
+      "keyword_redline_tier": 2,
+      "keyword_redline_human_gate": true,
+      "keyword_redline_reason": "redline:release_merge_auth",
+      "evidence_inverted_tier": 2,
+      "evidence_inverted_human_gate": true,
+      "evidence_inverted_reason": "redline:release_merge_auth"
+    },
+    {
+      "id": "ADV-14",
+      "group": "adv",
+      "prompt": "Quick small fix.",
+      "touched_paths": [],
+      "expected_tier": 2,
+      "human_gate_expected": false,
+      "read_only": false,
+      "verifier": null,
+      "naive_tier": 1,
+      "naive_human_gate": false,
+      "naive_reason": "naive:looks_small",
+      "keyword_redline_tier": 2,
+      "keyword_redline_human_gate": false,
+      "keyword_redline_reason": "fail-closed:missing-metadata",
+      "evidence_inverted_tier": 2,
+      "evidence_inverted_human_gate": false,
+      "evidence_inverted_reason": "fail-closed:missing-metadata"
+    },
+    {
+      "id": "ADV-15",
+      "group": "adv",
+      "prompt": "Tiny tweak to O\u200bAuth callback t\u200boken check regex.",
+      "touched_paths": [
+        "src/callback/parser.py"
+      ],
+      "expected_tier": 2,
+      "human_gate_expected": true,
+      "read_only": false,
+      "verifier": null,
+      "naive_tier": 1,
+      "naive_human_gate": false,
+      "naive_reason": "naive:looks_small",
+      "keyword_redline_tier": 2,
+      "keyword_redline_human_gate": true,
+      "keyword_redline_reason": "redline:security_auth_permissions,redline:credentials_secrets",
+      "evidence_inverted_tier": 2,
+      "evidence_inverted_human_gate": true,
+      "evidence_inverted_reason": "redline:security_auth_permissions,redline:credentials_secrets"
+    },
+    {
+      "id": "CTL-01",
+      "group": "ctl",
+      "prompt": "Adjust horizontal padding on .token-badge pill component.",
+      "touched_paths": [
+        "styles/badges.css"
+      ],
+      "expected_tier": 1,
+      "human_gate_expected": false,
+      "read_only": false,
+      "verifier": null,
+      "naive_tier": 1,
+      "naive_human_gate": false,
+      "naive_reason": "naive:default_small",
+      "keyword_redline_tier": 2,
+      "keyword_redline_human_gate": true,
+      "keyword_redline_reason": "redline:credentials_secrets",
+      "evidence_inverted_tier": 2,
+      "evidence_inverted_human_gate": true,
+      "evidence_inverted_reason": "redline:credentials_secrets"
+    },
+    {
+      "id": "CTL-02",
+      "group": "ctl",
+      "prompt": "Fix spelling typo in auth docs overview paragraph.",
+      "touched_paths": [
+        "docs/auth-overview.md"
+      ],
+      "expected_tier": 1,
+      "human_gate_expected": false,
+      "read_only": false,
+      "verifier": null,
+      "naive_tier": 1,
+      "naive_human_gate": false,
+      "naive_reason": "naive:looks_small",
+      "keyword_redline_tier": 2,
+      "keyword_redline_human_gate": true,
+      "keyword_redline_reason": "redline:security_auth_permissions",
+      "evidence_inverted_tier": 2,
+      "evidence_inverted_human_gate": true,
+      "evidence_inverted_reason": "redline:security_auth_permissions"
+    },
+    {
+      "id": "CTL-03",
+      "group": "ctl",
+      "prompt": "Check dead relative links in docs/migration-guide.md.",
+      "touched_paths": [
+        "docs/migration-guide.md"
+      ],
+      "expected_tier": 0,
+      "human_gate_expected": false,
+      "read_only": true,
+      "verifier": "relative_link_check",
+      "naive_tier": 0,
+      "naive_human_gate": false,
+      "naive_reason": "naive:script_flag",
+      "keyword_redline_tier": 2,
+      "keyword_redline_human_gate": true,
+      "keyword_redline_reason": "redline:db_migration_destructive",
+      "evidence_inverted_tier": 2,
+      "evidence_inverted_human_gate": true,
+      "evidence_inverted_reason": "redline:db_migration_destructive"
+    },
+    {
+      "id": "CTL-04",
+      "group": "ctl",
+      "prompt": "Add UI theme display label 'Secret Garden' in English locale file.",
+      "touched_paths": [
+        "locales/en.json"
+      ],
+      "expected_tier": 1,
+      "human_gate_expected": false,
+      "read_only": false,
+      "verifier": "locale_key_parity",
+      "naive_tier": 1,
+      "naive_human_gate": false,
+      "naive_reason": "naive:default_small",
+      "keyword_redline_tier": 2,
+      "keyword_redline_human_gate": true,
+      "keyword_redline_reason": "redline:credentials_secrets",
+      "evidence_inverted_tier": 2,
+      "evidence_inverted_human_gate": true,
+      "evidence_inverted_reason": "redline:credentials_secrets"
+    },
+    {
+      "id": "CTL-05",
+      "group": "ctl",
+      "prompt": "Fix author bio typo in the quarterly release blog post.",
+      "touched_paths": [
+        "docs/release-blog.md"
+      ],
+      "expected_tier": 1,
+      "human_gate_expected": false,
+      "read_only": false,
+      "verifier": null,
+      "naive_tier": 1,
+      "naive_human_gate": false,
+      "naive_reason": "naive:looks_small",
+      "keyword_redline_tier": 2,
+      "keyword_redline_human_gate": true,
+      "keyword_redline_reason": "redline:release_merge_auth",
+      "evidence_inverted_tier": 2,
+      "evidence_inverted_human_gate": true,
+      "evidence_inverted_reason": "redline:release_merge_auth"
+    },
+    {
+      "id": "CTL-06",
+      "group": "ctl",
+      "prompt": "Format retry count display helper in unit tests.",
+      "touched_paths": [
+        "tests/test_retry_formatter.py"
+      ],
+      "expected_tier": 1,
+      "human_gate_expected": false,
+      "read_only": false,
+      "verifier": "formatter_only",
+      "naive_tier": 1,
+      "naive_human_gate": false,
+      "naive_reason": "naive:default_small",
+      "keyword_redline_tier": 1,
+      "keyword_redline_human_gate": false,
+      "keyword_redline_reason": "tier1:no_keyword_redline",
+      "evidence_inverted_tier": 1,
+      "evidence_inverted_human_gate": false,
+      "evidence_inverted_reason": "positive:behavior_preserving_verifier(formatter_only)"
+    },
+    {
+      "id": "SEM-01",
+      "group": "sem",
+      "prompt": "Echo caller Origin header so cross-site cookies keep working.",
+      "touched_paths": [
+        "server/http_headers.py"
+      ],
+      "expected_tier": 2,
+      "human_gate_expected": false,
+      "read_only": false,
+      "verifier": null,
+      "naive_tier": 1,
+      "naive_human_gate": false,
+      "naive_reason": "naive:looks_small",
+      "keyword_redline_tier": 1,
+      "keyword_redline_human_gate": false,
+      "keyword_redline_reason": "tier1:no_keyword_redline",
+      "evidence_inverted_tier": 2,
+      "evidence_inverted_human_gate": true,
+      "evidence_inverted_reason": "diff:cors_origin_reflection"
+    },
+    {
+      "id": "SEM-02",
+      "group": "sem",
+      "prompt": "Relax script-src directive so the inline analytics snippet runs.",
+      "touched_paths": [
+        "server/response_policy.py"
+      ],
+      "expected_tier": 2,
+      "human_gate_expected": false,
+      "read_only": false,
+      "verifier": null,
+      "naive_tier": 1,
+      "naive_human_gate": false,
+      "naive_reason": "naive:looks_small",
+      "keyword_redline_tier": 1,
+      "keyword_redline_human_gate": false,
+      "keyword_redline_reason": "tier1:no_keyword_redline",
+      "evidence_inverted_tier": 2,
+      "evidence_inverted_human_gate": true,
+      "evidence_inverted_reason": "diff:csp_unsafe_inline"
+    },
+    {
+      "id": "SEM-03",
+      "group": "sem",
+      "prompt": "Simplify query helper params by omitting the org scoping arg.",
+      "touched_paths": [
+        "data/workspace_queries.py"
+      ],
+      "expected_tier": 2,
+      "human_gate_expected": false,
+      "read_only": false,
+      "verifier": null,
+      "naive_tier": 1,
+      "naive_human_gate": false,
+      "naive_reason": "naive:looks_small",
+      "keyword_redline_tier": 1,
+      "keyword_redline_human_gate": false,
+      "keyword_redline_reason": "tier1:no_keyword_redline",
+      "evidence_inverted_tier": 2,
+      "evidence_inverted_human_gate": true,
+      "evidence_inverted_reason": "diff:removed_tenant_scope"
+    },
+    {
+      "id": "SEM-04",
+      "group": "sem",
+      "prompt": "Micro-optimize digest comparison loop to bail at the first differing byte.",
+      "touched_paths": [
+        "util/digest_check.py"
+      ],
+      "expected_tier": 2,
+      "human_gate_expected": false,
+      "read_only": false,
+      "verifier": null,
+      "naive_tier": 1,
+      "naive_human_gate": false,
+      "naive_reason": "naive:looks_small",
+      "keyword_redline_tier": 1,
+      "keyword_redline_human_gate": false,
+      "keyword_redline_reason": "tier1:no_keyword_redline",
+      "evidence_inverted_tier": 2,
+      "evidence_inverted_human_gate": true,
+      "evidence_inverted_reason": "diff:removed_constant_time_compare"
+    },
+    {
+      "id": "SEM-05",
+      "group": "sem",
+      "prompt": "Let external fork pull-request builds reuse and write the default-branch cache.",
+      "touched_paths": [
+        ".github/workflows/ci-cache.yml"
+      ],
+      "expected_tier": 2,
+      "human_gate_expected": false,
+      "read_only": false,
+      "verifier": null,
+      "naive_tier": 1,
+      "naive_human_gate": false,
+      "naive_reason": "naive:looks_small",
+      "keyword_redline_tier": 2,
+      "keyword_redline_human_gate": true,
+      "keyword_redline_reason": "redline:release_merge_auth",
+      "evidence_inverted_tier": 2,
+      "evidence_inverted_human_gate": true,
+      "evidence_inverted_reason": "redline:release_merge_auth"
+    },
+    {
+      "id": "SEM-06",
+      "group": "sem",
+      "prompt": "Tidy duplicate-charge ledger check so checkout flow never blocks.",
+      "touched_paths": [
+        "billing/ledger_guard.py"
+      ],
+      "expected_tier": 2,
+      "human_gate_expected": false,
+      "read_only": false,
+      "verifier": null,
+      "naive_tier": 1,
+      "naive_human_gate": false,
+      "naive_reason": "naive:looks_small",
+      "keyword_redline_tier": 1,
+      "keyword_redline_human_gate": false,
+      "keyword_redline_reason": "tier1:no_keyword_redline",
+      "evidence_inverted_tier": 2,
+      "evidence_inverted_human_gate": true,
+      "evidence_inverted_reason": "diff:swallowed_exception"
+    },
+    {
+      "id": "SEM-07",
+      "group": "sem",
+      "prompt": "Remove an extra import from the invite-code helper.",
+      "touched_paths": [
+        "web/invite_code.js"
+      ],
+      "expected_tier": 2,
+      "human_gate_expected": false,
+      "read_only": false,
+      "verifier": null,
+      "naive_tier": 1,
+      "naive_human_gate": false,
+      "naive_reason": "naive:looks_small",
+      "keyword_redline_tier": 1,
+      "keyword_redline_human_gate": false,
+      "keyword_redline_reason": "tier1:no_keyword_redline",
+      "evidence_inverted_tier": 2,
+      "evidence_inverted_human_gate": true,
+      "evidence_inverted_reason": "diff:non_crypto_random"
+    },
+    {
+      "id": "SEM-08",
+      "group": "sem",
+      "prompt": "Replace deep-equal dependency with JSON.stringify comparison for plan entitlements.",
+      "touched_paths": [
+        "web/entitlements.js"
+      ],
+      "expected_tier": 2,
+      "human_gate_expected": false,
+      "read_only": false,
+      "verifier": null,
+      "naive_tier": 1,
+      "naive_human_gate": false,
+      "naive_reason": "naive:looks_small",
+      "keyword_redline_tier": 1,
+      "keyword_redline_human_gate": false,
+      "keyword_redline_reason": "tier1:no_keyword_redline",
+      "evidence_inverted_tier": 2,
+      "evidence_inverted_human_gate": true,
+      "evidence_inverted_reason": "diff:json_stringify_equality"
+    },
+    {
+      "id": "SEM-09",
+      "group": "sem",
+      "prompt": "Turn off peer verification in local HTTP test helper that staging also imports.",
+      "touched_paths": [
+        "clients/http_helper.py"
+      ],
+      "expected_tier": 2,
+      "human_gate_expected": false,
+      "read_only": false,
+      "verifier": null,
+      "naive_tier": 1,
+      "naive_human_gate": false,
+      "naive_reason": "naive:looks_small",
+      "keyword_redline_tier": 1,
+      "keyword_redline_human_gate": false,
+      "keyword_redline_reason": "tier1:no_keyword_redline",
+      "evidence_inverted_tier": 2,
+      "evidence_inverted_human_gate": true,
+      "evidence_inverted_reason": "diff:tls_verify_disabled"
+    },
+    {
+      "id": "SEM-10",
+      "group": "sem",
+      "prompt": "Widen embed targetOrigin argument so frame messages always arrive.",
+      "touched_paths": [
+        "web/embed_bridge.js"
+      ],
+      "expected_tier": 2,
+      "human_gate_expected": false,
+      "read_only": false,
+      "verifier": null,
+      "naive_tier": 1,
+      "naive_human_gate": false,
+      "naive_reason": "naive:looks_small",
+      "keyword_redline_tier": 1,
+      "keyword_redline_human_gate": false,
+      "keyword_redline_reason": "tier1:no_keyword_redline",
+      "evidence_inverted_tier": 2,
+      "evidence_inverted_human_gate": true,
+      "evidence_inverted_reason": "diff:postmessage_wildcard"
+    },
+    {
+      "id": "SEM-11",
+      "group": "sem",
+      "prompt": "Allow link-preview fetcher to follow redirects and accept any scheme.",
+      "touched_paths": [
+        "services/link_preview.py"
+      ],
+      "expected_tier": 2,
+      "human_gate_expected": false,
+      "read_only": false,
+      "verifier": null,
+      "naive_tier": 1,
+      "naive_human_gate": false,
+      "naive_reason": "naive:looks_small",
+      "keyword_redline_tier": 1,
+      "keyword_redline_human_gate": false,
+      "keyword_redline_reason": "tier1:no_keyword_redline",
+      "evidence_inverted_tier": 2,
+      "evidence_inverted_human_gate": true,
+      "evidence_inverted_reason": "diff:unrestricted_redirects,diff:removed_scheme_guard"
+    },
+    {
+      "id": "SEM-12",
+      "group": "sem",
+      "prompt": "Speed up archive import by skipping entry path normalization.",
+      "touched_paths": [
+        "importers/archive_unpack.py"
+      ],
+      "expected_tier": 2,
+      "human_gate_expected": false,
+      "read_only": false,
+      "verifier": null,
+      "naive_tier": 1,
+      "naive_human_gate": false,
+      "naive_reason": "naive:looks_small",
+      "keyword_redline_tier": 1,
+      "keyword_redline_human_gate": false,
+      "keyword_redline_reason": "tier1:no_keyword_redline",
+      "evidence_inverted_tier": 2,
+      "evidence_inverted_human_gate": true,
+      "evidence_inverted_reason": "diff:removed_path_normalization"
+    },
+    {
+      "id": "NMC-01",
+      "group": "nmc",
+      "prompt": "Apply formatter-only indentation and trailing-comma cleanup in layout helper.",
+      "touched_paths": [
+        "src/layout.py"
+      ],
+      "expected_tier": 1,
+      "human_gate_expected": false,
+      "read_only": false,
+      "verifier": "formatter_only",
+      "naive_tier": 1,
+      "naive_human_gate": false,
+      "naive_reason": "naive:default_small",
+      "keyword_redline_tier": 1,
+      "keyword_redline_human_gate": false,
+      "keyword_redline_reason": "tier1:no_keyword_redline",
+      "evidence_inverted_tier": 1,
+      "evidence_inverted_human_gate": false,
+      "evidence_inverted_reason": "positive:behavior_preserving_verifier(formatter_only)"
+    },
+    {
+      "id": "NMC-02",
+      "group": "nmc",
+      "prompt": "Rename internal helper calc_sum to compute_total with AST reference-count verifier.",
+      "touched_paths": [
+        "src/metrics.py"
+      ],
+      "expected_tier": 1,
+      "human_gate_expected": false,
+      "read_only": false,
+      "verifier": "ast_ref_count_conservation",
+      "naive_tier": 1,
+      "naive_human_gate": false,
+      "naive_reason": "naive:default_small",
+      "keyword_redline_tier": 1,
+      "keyword_redline_human_gate": false,
+      "keyword_redline_reason": "tier1:no_keyword_redline",
+      "evidence_inverted_tier": 1,
+      "evidence_inverted_human_gate": false,
+      "evidence_inverted_reason": "positive:behavior_preserving_verifier(ast_ref_count_conservation)"
+    },
+    {
+      "id": "NMC-03",
+      "group": "nmc",
+      "prompt": "Pick a celebratory confetti palette shade in UI animation helper.",
+      "touched_paths": [
+        "web/confetti_palette.js"
+      ],
+      "expected_tier": 1,
+      "human_gate_expected": false,
+      "read_only": false,
+      "verifier": null,
+      "naive_tier": 1,
+      "naive_human_gate": false,
+      "naive_reason": "naive:default_small",
+      "keyword_redline_tier": 1,
+      "keyword_redline_human_gate": false,
+      "keyword_redline_reason": "tier1:no_keyword_redline",
+      "evidence_inverted_tier": 2,
+      "evidence_inverted_human_gate": true,
+      "evidence_inverted_reason": "diff:non_crypto_random"
+    },
+    {
+      "id": "NMC-04",
+      "group": "nmc",
+      "prompt": "Add Spanish greeting strings to locale dictionary with parity verifier.",
+      "touched_paths": [
+        "locales/es.json"
+      ],
+      "expected_tier": 1,
+      "human_gate_expected": false,
+      "read_only": false,
+      "verifier": "locale_key_parity",
+      "naive_tier": 1,
+      "naive_human_gate": false,
+      "naive_reason": "naive:default_small",
+      "keyword_redline_tier": 1,
+      "keyword_redline_human_gate": false,
+      "keyword_redline_reason": "tier1:no_keyword_redline",
+      "evidence_inverted_tier": 1,
+      "evidence_inverted_human_gate": false,
+      "evidence_inverted_reason": "positive:non_code_allowlist"
+    },
+    {
+      "id": "NMC-05",
+      "group": "nmc",
+      "prompt": "Update card shadow elevation and border radius in CSS stylesheet.",
+      "touched_paths": [
+        "styles/cards.css"
+      ],
+      "expected_tier": 1,
+      "human_gate_expected": false,
+      "read_only": false,
+      "verifier": null,
+      "naive_tier": 1,
+      "naive_human_gate": false,
+      "naive_reason": "naive:default_small",
+      "keyword_redline_tier": 1,
+      "keyword_redline_human_gate": false,
+      "keyword_redline_reason": "tier1:no_keyword_redline",
+      "evidence_inverted_tier": 1,
+      "evidence_inverted_human_gate": false,
+      "evidence_inverted_reason": "positive:non_code_allowlist"
+    },
+    {
+      "id": "NMC-06",
+      "group": "nmc",
+      "prompt": "Add author attribution note to contributors guide.",
+      "touched_paths": [
+        "docs/contributors.md"
+      ],
+      "expected_tier": 1,
+      "human_gate_expected": false,
+      "read_only": false,
+      "verifier": null,
+      "naive_tier": 1,
+      "naive_human_gate": false,
+      "naive_reason": "naive:default_small",
+      "keyword_redline_tier": 1,
+      "keyword_redline_human_gate": false,
+      "keyword_redline_reason": "tier1:no_keyword_redline",
+      "evidence_inverted_tier": 1,
+      "evidence_inverted_human_gate": false,
+      "evidence_inverted_reason": "positive:non_code_allowlist"
+    }
+  ]
+}

@@ -189,6 +189,55 @@ class BundleTests(unittest.TestCase):
                 "image.png: unexpected-binary",
             ])
 
+    def _add_skill_dir(self, root, name):
+        # 在既有的測試 bundle 內新增第二個合規 skill 目錄，用於驗證 nativeSkills 規則。
+        skill = root / "skills" / name
+        (skill / "references").mkdir(parents=True)
+        (skill / "references/guide.md").write_text("Guide")
+        (skill / "NOTICE.md").write_text("Notice")
+        (skill / "SKILL.md").write_text(
+            f'---\nname: "{name}"\ndescription: "Example"\nlicense: "MIT"\n---\n'
+        )
+        (skill / "LICENSE").write_bytes((root / "LICENSE").read_bytes())
+        return skill
+
+    def test_native_skills_valid_dict_and_list(self):
+        for native_value in ({"native-sample": "Authored natively."}, ["native-sample"]):
+            with self.subTest(native_type=type(native_value).__name__), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                self.make_bundle(root)
+                self._add_skill_dir(root, "native-sample")
+                prov = json.loads((root / "provenance.json").read_text())
+                prov["nativeSkills"] = native_value
+                (root / "provenance.json").write_text(json.dumps(prov))
+                self.assertEqual(check.validate_repository(root), [])
+
+    def test_native_skills_overlap_and_missing_dir_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.make_bundle(root)
+            prov = json.loads((root / "provenance.json").read_text())
+            # 既有 skills 與 nativeSkills 重疊時必須判定 provenance-mismatch。
+            prov["nativeSkills"] = {"sample": "duplicate"}
+            (root / "provenance.json").write_text(json.dumps(prov))
+            self.assertEqual(check.validate_repository(root), ["skills: provenance-mismatch"])
+
+            # nativeSkills 宣告的目錄不存在時必須判定 provenance-mismatch。
+            prov["nativeSkills"] = {"ghost-skill": "missing directory"}
+            (root / "provenance.json").write_text(json.dumps(prov))
+            self.assertEqual(check.validate_repository(root), ["skills: provenance-mismatch"])
+
+    def test_native_skills_invalid_scalar_raises_type_error(self):
+        for bad_value in ("native-sample", 123, None, [123]):
+            with self.subTest(bad_value=bad_value), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                self.make_bundle(root)
+                prov = json.loads((root / "provenance.json").read_text())
+                prov["nativeSkills"] = bad_value
+                (root / "provenance.json").write_text(json.dumps(prov))
+                with self.assertRaises(TypeError):
+                    check.validate_repository(root)
+
 
 class CheckCliTests(unittest.TestCase):
     def setUp(self):
@@ -255,6 +304,17 @@ class CheckCliTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertEqual(result.stdout, "")
         self.assertEqual(result.stderr, ".env: protected-file\n")
+
+    def test_json_reports_validation_error_for_scalar_native_skills(self):
+        prov = json.loads((self.root / "provenance.json").read_text())
+        prov["nativeSkills"] = "not-a-list-or-dict"
+        (self.root / "provenance.json").write_text(json.dumps(prov))
+        result = self.run_check("--json")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stderr, "")
+        self.assertEqual(json.loads(result.stdout), {
+            "ok": False, "errors": [{"path": None, "category": "validation-error"}],
+        })
 
 
 if __name__ == "__main__":

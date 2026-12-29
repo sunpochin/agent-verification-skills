@@ -28,5 +28,8 @@
       "docs/agents/skill-security.md",
       ".codex/skills/safe-skill-usage/SKILL.md"
     ]
+  },
+  "nativeSkills": {
+    "awm-task-routing": "Authored natively in sunpochin/agent-verification-skills (Issue #27); no external sourceRepository files."
   }
 }

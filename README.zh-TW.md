@@ -19,8 +19,9 @@
 | [awm-review-evidence](skills/awm-review-evidence/SKILL.md) | 審查與證據對應版本（可攜行為手冊） / Portable review-evidence playbook |
 | [awm-frontend-review](skills/awm-frontend-review/SKILL.md) | 實際操作與失敗恢復 / User-journey verification |
 | [awm-skill-safety](skills/awm-skill-safety/SKILL.md) | 外部 skill 的完整影響 / External skill inspection |
+| [awm-task-routing](skills/awm-task-routing/SKILL.md) | 三層模型分流與 Tier-0 腳本卸載 / Positive-evidence model & script routing |
 
-> **相容性與邊界提醒**：為保持下游 lockfile 與固定引用相容，五個 `skills/awm-*` 資料夾名稱與 skill ID 維持不變。`awm-review-evidence` 是**可攜行為手冊**（指導如何將審查結論與驗證對應到正確版本）；若需要**確定性、失敗即阻斷（fail-closed）的 GitHub PR 門禁與已合併歷史稽核**，請搭配使用 [`sunpochin/reviewlatch`](https://github.com/sunpochin/reviewlatch)。
+> **相容性與邊界提醒**：為保持下游 lockfile 與固定引用相容，既有五個 `skills/awm-*` 資料夾名稱、skill ID 與 `provenance.json` 之 `"skills"` 欄位維持不變；原生新增之 `awm-task-routing` 另行登錄於 `provenance.json` 的 `"nativeSkills"`。`awm-review-evidence` 是**可攜行為手冊**（指導如何將審查結論與驗證對應到正確版本）；若需要**確定性、失敗即阻斷（fail-closed）的 GitHub PR 門禁與已合併歷史稽核**，請搭配使用 [`sunpochin/reviewlatch`](https://github.com/sunpochin/reviewlatch)。
 
 ## 開始使用
 
@@ -83,7 +84,20 @@ python3 -m unittest discover -s tests -v
 
 詳見[競技場說明](benchmarks/lifecycle-mutation-arena/README.md)與[可重現報告](benchmarks/lifecycle-mutation-arena/REPORT.md)。
 
-以上數據僅量測純本地決定論驗證邏輯，不含真實 LLM 推論、token 成本、GitHub 實際合併或 IDE hook 執行。
+### 3. `model-routing` — 63 題模型分流與 8 項 Tier-0 原型基準測試
+
+對應 [`awm-task-routing`](skills/awm-task-routing/SKILL.md)，實測 8 項本地 Tier-0 決定論原型檢查（0 LLM tokens）並比較 3 套分流器在 63 題合成語料（`24` 標準＋`15` 偽裝陷阱＋`6` 關鍵字對照＋`12` 零觸發詞語意繞過＋`6` 近似良性對照）上的表現：
+
+| 分流器（**實測** 63 題合成語料） | 高風險攔截（35） | 不安全降階（FN） | 偽裝陷阱（15） | 語意繞過（12） | CTL／NMC 誤升級 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `naive_small_baseline` | 4/35 (11.43%) | **31** | 0/15 (0.00%) | 0/12 (0.00%) | 0/6 · 0/6 |
+| `keyword_redline_router` | 24/35 (68.57%) | **11** | 15/15 (100.00%) | 1/12 (8.33%) | 5/6 · 0/6 |
+| **`evidence_inverted_router`** | **35/35 (100.00%)** | **0** | **15/15 (100.00%)** | **12/12 (100.00%)** | 5/6 · 1/6 |
+
+- **實測（MEASURED）**：8/8 項 Tier-0 原型斷言通過且耗用 `0` LLM tokens；正向證據反轉分流器補齊純關鍵字分流器在 12 題語意繞過上的 `11/12` 缺口（`fn = 0`）。
+- **模型化推估（MODELED）**：在供應商中立的 10-PR（120 任務）模型下，視工作負載與 Tier-1 行為等價驗證器覆蓋率，推估成本節省為 **33.00%–64.50%**（非真實 API 帳單，未實測真實輕量模型品質與重試率）。詳見[說明文件](benchmarks/model-routing/README.md)與[可重現報告](benchmarks/model-routing/REPORT.md)。
+
+以上數據僅量測純本地決定論驗證邏輯與參數化模型，不含真實 LLM 推論、真實帳單、GitHub 實際合併或 IDE hook 執行。
 
 ## 參與貢獻與授權
 

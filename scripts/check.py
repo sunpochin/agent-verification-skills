@@ -726,8 +726,23 @@ def validate_repository(root):
     if errors:
         return errors
     provenance = json.loads((root / "provenance.json").read_text())
+    if not isinstance(provenance, dict):
+        raise TypeError("provenance must be an object")
     skills = sorted((path for path in (root / "skills").iterdir() if path.is_dir()), key=lambda p: p.name)
-    if {p.name for p in skills} != set(provenance["skills"]):
+    # 支援原生技能清單 nativeSkills，同時保留既有 skills 欄位以相容下游鎖定檔。
+    baseline_skills = provenance["skills"]
+    if not isinstance(baseline_skills, (list, dict)):
+        raise TypeError("skills must be a list or dict")
+    if isinstance(baseline_skills, list) and any(not isinstance(item, str) for item in baseline_skills):
+        raise TypeError("skills entries must be strings")
+    native_skills = provenance.get("nativeSkills", [])
+    if not isinstance(native_skills, (list, dict)):
+        raise TypeError("nativeSkills must be a list or dict")
+    if isinstance(native_skills, list) and any(not isinstance(item, str) for item in native_skills):
+        raise TypeError("nativeSkills entries must be strings")
+    baseline_set = set(baseline_skills)
+    native_set = set(native_skills)
+    if (baseline_set & native_set) or {p.name for p in skills} != (baseline_set | native_set):
         errors.append("skills: provenance-mismatch")
     license_bytes = (root / "LICENSE").read_bytes()
     if hashlib.sha256(license_bytes).hexdigest() != provenance["sourceLicenseSha256"]:
