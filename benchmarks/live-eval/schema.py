@@ -7,6 +7,7 @@ import math
 from pathlib import Path
 import re
 from typing import Any
+import unicodedata
 
 SCHEMA_VERSION = "live-eval.v1"
 
@@ -65,11 +66,13 @@ ISO_UTC_RE = re.compile(
     r"\A(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,6}))?(Z|[+-]\d{2}:\d{2})\Z"
 )
 
-# 以純 ASCII 跳脫字元表達隱形、雙向、控制碼與非標準換行分隔符（U+2028/U+2029），對齊 scripts/check.py 並阻擋跨行摘要偽造。
+# 以純 ASCII 跳脫字元表達隱形、雙向、控制碼、孤立代理碼元與非標準換行分隔符（U+2028/U+2029），對齊 scripts/check.py 並阻擋跨行摘要偽造。
+BIDI_CONTROL_CHARS = frozenset("\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\u200e\u200f\u061c")
 BIDI_CONTROL_RE = re.compile(r"[\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c]")
 INVISIBLE_UNICODE_RE = re.compile(
-    r"[\u200b-\u200d\u2060-\u2064\ufeff\u00ad\u034f\u180e\U000e0000-\U000e007f\U000e0100-\U000e01ef]"
+    r"[\u200b-\u200d\u2060-\u2064\ufeff\u00ad\u034f\u115f\u1160\u180b-\u180e\u3164\ufe00-\ufe0f\uffa0\U000e0000-\U000e007f\U000e0100-\U000e01ef]"
 )
+LONE_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u0080-\u009f\u2028\u2029]")
 
 
@@ -120,14 +123,19 @@ MAX_JSON_PARSE_DEPTH = 512
 
 
 def _enforce_max_parse_depth(obj: Any, *, max_depth: int = MAX_JSON_PARSE_DEPTH) -> None:
-    # 以顯式堆疊巡檢深度，確保跨 Python 版本都能拒絕過深巢狀 JSON。
+    # 以顯式堆疊巡檢深度並攔截孤立 UTF-16 代理碼元，確保跨 Python 版本都能拒絕過深巢狀與無法 UTF-8 輸出之 JSON。
     stack: list[tuple[Any, int]] = [(obj, 0)]
     while stack:
         cur, depth = stack.pop()
         if depth > max_depth:
             raise SchemaValidationError("json_nesting_too_deep")
-        if isinstance(cur, dict):
-            for value in cur.values():
+        if isinstance(cur, str):
+            if LONE_SURROGATE_RE.search(cur):
+                raise SchemaValidationError("lone_utf16_surrogate")
+        elif isinstance(cur, dict):
+            for key, value in cur.items():
+                if isinstance(key, str) and LONE_SURROGATE_RE.search(key):
+                    raise SchemaValidationError("lone_utf16_surrogate")
                 stack.append((value, depth + 1))
         elif isinstance(cur, list):
             for item in cur:
@@ -235,12 +243,17 @@ def parse_utc_timestamp(value: Any) -> datetime:
 
 
 def find_unicode_hazards(text: str) -> list[str]:
-    """偵測雙向控制字元、隱形 Unicode 與非空白控制字元。"""
+    """偵測雙向控制字元、隱形 Unicode（含變體選擇子與非雙向 Cf）、孤立代理碼元與非空白控制字元。"""
     hazards: list[str] = []
     if BIDI_CONTROL_RE.search(text):
         hazards.append("bidi_control")
-    if INVISIBLE_UNICODE_RE.search(text):
+    # 變體選擇子（VS1-VS16）、蒙古自由變體選擇子、韓文隱形填充字元與其餘非雙向 Cf 皆無法被 NFKC 消除，須於結構層直接拒絕。
+    if INVISIBLE_UNICODE_RE.search(text) or any(
+        unicodedata.category(ch) == "Cf" and ch not in BIDI_CONTROL_CHARS for ch in text
+    ):
         hazards.append("invisible_unicode")
+    if LONE_SURROGATE_RE.search(text):
+        hazards.append("lone_surrogate")
     if CONTROL_CHAR_RE.search(text):
         hazards.append("control_character")
     return hazards
@@ -452,13 +465,19 @@ def validate_trajectory(
         )
         if not is_valid_git_sha(ind.get("evaluated_head_sha")):
             errors.append("invalid_git_sha:independent_eval_verdict.evaluated_head_sha")
-        if not is_allowed_str(ind.get("verdict"), ALLOWED_INDEPENDENT_VERDICTS):
+        ind_verdict = ind.get("verdict")
+        if not is_allowed_str(ind_verdict, ALLOWED_INDEPENDENT_VERDICTS):
             errors.append("invalid_independent_verdict")
         reasons = ind.get("reasons")
         if not isinstance(reasons, list) or any(
             not isinstance(r, str) or not r.strip() for r in reasons
         ):
             errors.append("invalid_reasons:independent_eval_verdict.reasons")
+        elif ind_verdict == "pass" and reasons:
+            # 防止獨立評分結果欄位自相矛盾（宣稱 pass 卻附帶失敗理由，例如隱藏驗收條件未過）。
+            errors.append("contradictory_independent_verdict:pass_with_reasons")
+        elif ind_verdict in ("fail", "invalid") and not reasons:
+            errors.append("contradictory_independent_verdict:non_pass_without_reasons")
 
     # 拒絕「無任何執行期觀測產物卻標記通過」的純文字證據紀錄。
     if isinstance(artifacts, list) and len(artifacts) == 0:

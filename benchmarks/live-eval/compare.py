@@ -52,13 +52,14 @@ def percentile(values: Sequence[float], pct: float) -> float | None:
     """以線性內插計算百分位數（0..100），嚴格拒絕 NaN/Inf／超界整數並對空序列回傳 None。"""
     if not schema.is_finite_number(pct) or pct < 0 or pct > 100:
         raise ValueError("pct must be finite and within [0, 100]")
-    if not values:
-        return None
     cleaned: list[float] = []
     for val in values:
         if not schema.is_finite_number(val):
             raise ValueError("values must contain only finite numbers")
         cleaned.append(float(val))
+    # 先展開序列再檢查是否為空，避免單次空產生器因布林真值繞過保護而觸發 IndexError。
+    if not cleaned:
+        return None
     cleaned.sort()
     if len(cleaned) == 1:
         return round(cleaned[0], 6)
@@ -82,19 +83,26 @@ def paired_bootstrap_ci(
     """以固定隨機種子計算配對差值的 95% bootstrap 區間，確保重現性與零外部相依。"""
     if not schema.is_safe_non_negative_int(iterations) or iterations <= 0:
         raise ValueError("iterations must be a positive safe integer")
-    if not deltas:
-        return None
+    if not schema.is_safe_int(seed):
+        raise ValueError("seed must be a safe integer")
     cleaned: list[float] = []
     for val in deltas:
         if not schema.is_finite_number(val):
             raise ValueError("deltas must contain only finite numbers")
         cleaned.append(float(val))
+    if not cleaned:
+        return None
 
     n = len(cleaned)
+    # 若樣本含極端有限浮點（例如 +/-1e308），先縮放避免 statistics.fmean 加總階段溢位，且不影響小數精度。
+    max_abs = max(abs(x) for x in cleaned)
+    scale = max_abs if max_abs > 0.0 and (max_abs > 1e300 / n) else 1.0
+    scaled = [x / scale for x in cleaned] if scale != 1.0 else cleaned
     rng = random.Random(seed)
     means: list[float] = []
     for _ in range(iterations):
-        means.append(statistics.fmean(cleaned[rng.randrange(n)] for _ in range(n)))
+        sample_mean = statistics.fmean(scaled[rng.randrange(n)] for _ in range(n))
+        means.append(sample_mean * scale)
     means.sort()
     low = percentile(means, 2.5)
     high = percentile(means, 97.5)
@@ -111,7 +119,7 @@ def mcnemar_exact_pvalue(b: int, c: int) -> float:
     if not schema.is_safe_non_negative_int(b) or not schema.is_safe_non_negative_int(c):
         raise ValueError("b and c must be safe non-negative integers")
     n = b + c
-    if n == 0:
+    if n == 0 or b == c:
         return 1.0
     tail_count = sum(math.comb(n, k) for k in range(min(b, c) + 1))
     p_value = min(1.0, (2 * tail_count) / (1 << n))
