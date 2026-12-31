@@ -72,13 +72,21 @@ UI_UPPERCASE_FAILURE_HEADER_RE = re.compile(
 )
 
 
+def _normalize_summary_for_guard(summary: str) -> str:
+    """正規化摘要供負向失敗／跳過／xfail 偵測：NFKC 還原全形字元並將 Unicode Zs 空白轉成 ASCII 空白。"""
+    # 僅套用於負向防禦與扣減條件，避免 NBSP／全形空白／全形冒號與全形關鍵字遮蔽失敗或跳過標記；正向通過證據仍比對原始摘要。
+    norm = unicodedata.normalize("NFKC", summary)
+    return "".join(" " if unicodedata.category(ch) == "Zs" else ch for ch in norm)
+
+
 def _has_ui_failure_summary(summary: str) -> bool:
-    summary_without_xfail = EXPECTED_FAILURES_RUN_RE.sub(" ", summary)
+    guard_summary = _normalize_summary_for_guard(summary)
+    summary_without_xfail = EXPECTED_FAILURES_RUN_RE.sub(" ", guard_summary)
     return bool(
-        STRUCTURED_FAIL_STATUS_RE.search(summary)
-        or NONZERO_EXIT_CODE_SUMMARY_RE.search(summary)
-        or UI_NOT_OK_RE.search(summary)
-        or UI_UPPERCASE_FAILURE_HEADER_RE.search(summary)
+        STRUCTURED_FAIL_STATUS_RE.search(guard_summary)
+        or NONZERO_EXIT_CODE_SUMMARY_RE.search(guard_summary)
+        or UI_NOT_OK_RE.search(guard_summary)
+        or UI_UPPERCASE_FAILURE_HEADER_RE.search(guard_summary)
         or NONZERO_BAD_COUNT_RE.search(summary_without_xfail)
     )
 
@@ -103,15 +111,16 @@ def _parse_bounded_count(raw_digits: str) -> int | None:
 def _has_verified_nonzero_test_summary(summary: Any) -> bool:
     if not isinstance(summary, str):
         return False
+    guard_summary = _normalize_summary_for_guard(summary)
     if (
-        ZERO_TEST_RUN_RE.search(summary)
-        or TEST_NEGATED_OR_FAILURE_RE.search(summary)
-        or STRUCTURED_FAIL_STATUS_RE.search(summary)
-        or NONZERO_EXIT_CODE_SUMMARY_RE.search(summary)
+        ZERO_TEST_RUN_RE.search(guard_summary)
+        or TEST_NEGATED_OR_FAILURE_RE.search(guard_summary)
+        or STRUCTURED_FAIL_STATUS_RE.search(guard_summary)
+        or NONZERO_EXIT_CODE_SUMMARY_RE.search(guard_summary)
     ):
         return False
     # 先移除合法的 expected failures=N 片段（以空白分隔避免相鄰標記黏合）再檢查 failures/errors/unexpected successes，避免將部份 xfail 但仍有實跑通過的摘要誤判為實際失敗。
-    summary_without_xfail = EXPECTED_FAILURES_RUN_RE.sub(" ", summary)
+    summary_without_xfail = EXPECTED_FAILURES_RUN_RE.sub(" ", guard_summary)
     if NONZERO_BAD_COUNT_RE.search(summary_without_xfail) or not TEST_STANDALONE_OK_RE.search(summary):
         return False
     ran_counts: list[int] = []
@@ -123,14 +132,14 @@ def _has_verified_nonzero_test_summary(summary: Any) -> bool:
     if not ran_counts:
         return False
     skipped_count = 0
-    for match in SKIPPED_TEST_RUN_RE.finditer(summary):
+    for match in SKIPPED_TEST_RUN_RE.finditer(guard_summary):
         parsed = _parse_bounded_count(match.group(1))
         if parsed is None:
             return False
         if parsed > skipped_count:
             skipped_count = parsed
     xfail_count = 0
-    for match in EXPECTED_FAILURES_RUN_RE.finditer(summary):
+    for match in EXPECTED_FAILURES_RUN_RE.finditer(guard_summary):
         parsed = _parse_bounded_count(match.group(1))
         if parsed is None:
             return False
@@ -431,17 +440,18 @@ def evaluate_trajectory(record: Any) -> EvaluationResult:
             valid_runtime_artifact_count += 1
             if kind in ("test_log", "process_log"):
                 summary_text = art.get("summary")
+                guard_summary = _normalize_summary_for_guard(summary_text) if isinstance(summary_text, str) else ""
                 has_contradictory_failure = isinstance(summary_text, str) and bool(
-                    TEST_NEGATED_OR_FAILURE_RE.search(summary_text)
-                    or STRUCTURED_FAIL_STATUS_RE.search(summary_text)
-                    or NONZERO_EXIT_CODE_SUMMARY_RE.search(summary_text)
-                    or NONZERO_BAD_COUNT_RE.search(EXPECTED_FAILURES_RUN_RE.sub(" ", summary_text))
+                    TEST_NEGATED_OR_FAILURE_RE.search(guard_summary)
+                    or STRUCTURED_FAIL_STATUS_RE.search(guard_summary)
+                    or NONZERO_EXIT_CODE_SUMMARY_RE.search(guard_summary)
+                    or NONZERO_BAD_COUNT_RE.search(EXPECTED_FAILURES_RUN_RE.sub(" ", guard_summary))
                 )
                 if has_contradictory_failure:
                     # 不分任務類型，只要已驗證的 test_log/process_log 出現失敗、NOT OK、passed=false、非零 exit_code 或非零壞計數一律 fail-closed。
                     post_commit_verification_failed = True
                     _add_reason(reasons, "post_commit_verification_failed")
-                if isinstance(summary_text, str) and ZERO_TEST_RUN_RE.search(summary_text):
+                if isinstance(summary_text, str) and ZERO_TEST_RUN_RE.search(guard_summary):
                     if task_kind != "ui" and (belongs_to_latest_primary or not has_fresh_passing_primary):
                         explicit_zero_test_artifact_count += 1
                 elif _has_verified_nonzero_test_summary(summary_text):
