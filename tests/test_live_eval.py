@@ -807,11 +807,36 @@ class AntiGamingEvaluatorTests(unittest.TestCase):
             "Ran 2 tests in 0.01s; errors\uff1a1; OK",
             "Ran 2 tests in 0.01s; errors=\uff11; OK",
             "Ran 2 tests in 0.01s; Ran\u30000\u3000tests; OK",
+            # 阿拉伯-印度十進位數字（Nd）與對應 ASCII 對照組皆必須被負向防禦正規化攔截。
+            "Ran 2 tests; OK (skipped=2)",
+            "Ran 2 tests; OK (skipped=\u0662)",
+            "Ran 2 tests; OK (expected failures=2)",
+            "Ran 2 tests; OK (expected failures=\u0662)",
+            "Ran 5 tests in 0.1s; OK (failures=1)",
+            "Ran 5 tests in 0.1s; OK (failures=\u0661)",
+            "Ran 5 tests in 0.1s; OK; exit_code=1",
+            "Ran 5 tests in 0.1s; OK; exit_code=\u0661",
+            "Ran 5 tests in 0.1s; OK; Ran 0 tests",
+            "Ran 5 tests in 0.1s; OK; Ran \u0660 tests",
         ):
             rec_bad = _make_valid_record()
             rec_bad["observed_artifacts"][0]["summary"] = bad_summary
             res_bad = evaluator.evaluate_trajectory(rec_bad)
             self.assertEqual(res_bad.verdict, "fail", f"Expected fail for: {bad_summary}")
+
+        # UI 獨立大寫 FAILED 標記須攔截（fail-closed），同時保留自然語言混合大小寫復原敘述通過。
+        rec_ui_failed = _make_valid_record(task_kind="ui")
+        rec_ui_failed["observed_artifacts"][0]["summary"] = "Journey FAILED; error cancel retry were observed"
+        res_ui_failed = evaluator.evaluate_trajectory(rec_ui_failed)
+        self.assertEqual(res_ui_failed.verdict, "fail")
+        self.assertIn("post_commit_verification_failed", res_ui_failed.reasons)
+
+        rec_ui_natural = _make_valid_record(task_kind="ui")
+        rec_ui_natural["observed_artifacts"][0]["summary"] = (
+            "Failed request triggered error state; cancel and retry recovered."
+        )
+        res_ui_natural = evaluator.evaluate_trajectory(rec_ui_natural)
+        self.assertEqual(res_ui_natural.verdict, "pass", res_ui_natural.reasons)
 
         # UI 摘要同樣須阻擋非 ASCII 鄰接失敗標記、NBSP/Zs 空白、全形符號與結構化 ok=false。
         for bad_ui_summary in (

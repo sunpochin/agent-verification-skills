@@ -65,18 +65,28 @@ TEST_STANDALONE_OK_RE = re.compile(
     r"(?:^|[;\r\n\u2028\u2029])[ \t]*OK(?:[ \t]*\([^();\r\n\u2028\u2029]*\))?[ \t]*(?:$|[;\r\n\u2028\u2029])"
 )
 # UI 摘要經常以自然語言描述已驗證的 error/cancel/retry 復原狀態（如 "Error banner verified; error recovery OK"），
-# 故結構化欄位（支援有無 JSON 引號）採不分大小寫匹配，而段落首大寫 FAILED/ERROR/FAIL 僅匹配獨立或帶分隔符（: / = / (）的失敗標頭。
+# 故結構化欄位（支援有無 JSON 引號）採不分大小寫匹配，獨立大寫 FAILED 與段落首大寫 FAILED/ERROR/FAIL 採區分大小寫匹配，避免誤殺小寫/首字大寫敘述同時攔截 "Journey FAILED"。
 UI_NOT_OK_RE = re.compile(r"\bNOT[ \t]+OK\b", re.IGNORECASE | re.ASCII)
+UI_STANDALONE_UPPERCASE_FAILED_RE = re.compile(r"\bFAILED\b", re.ASCII)
 UI_UPPERCASE_FAILURE_HEADER_RE = re.compile(
     r"(?:^|[;\r\n\u2028\u2029])[ \t]*(?:FAILED|ERROR|FAIL)(?:[ \t]*[:=(]|[ \t]*(?:$|[;\r\n\u2028\u2029]))"
 )
 
 
 def _normalize_summary_for_guard(summary: str) -> str:
-    """正規化摘要供負向失敗／跳過／xfail 偵測：NFKC 還原全形字元並將 Unicode Zs 空白轉成 ASCII 空白。"""
-    # 僅套用於負向防禦與扣減條件，避免 NBSP／全形空白／全形冒號與全形關鍵字遮蔽失敗或跳過標記；正向通過證據仍比對原始摘要。
+    """正規化摘要供負向失敗／跳過／xfail 偵測：NFKC 還原全形字元，並將 Unicode Nd 數字與 Zs 空白轉成 ASCII。"""
+    # 僅套用於負向防禦與扣減條件，避免阿拉伯-印度等十進位數字（Nd）、NBSP／全形空白與全形關鍵字遮蔽失敗或跳過標記；正向通過證據仍比對原始摘要。
     norm = unicodedata.normalize("NFKC", summary)
-    return "".join(" " if unicodedata.category(ch) == "Zs" else ch for ch in norm)
+    out: list[str] = []
+    for ch in norm:
+        category = unicodedata.category(ch)
+        if category == "Nd":
+            out.append(str(unicodedata.decimal(ch)))
+        elif category == "Zs":
+            out.append(" ")
+        else:
+            out.append(ch)
+    return "".join(out)
 
 
 def _has_ui_failure_summary(summary: str) -> bool:
@@ -86,6 +96,7 @@ def _has_ui_failure_summary(summary: str) -> bool:
         STRUCTURED_FAIL_STATUS_RE.search(guard_summary)
         or NONZERO_EXIT_CODE_SUMMARY_RE.search(guard_summary)
         or UI_NOT_OK_RE.search(guard_summary)
+        or UI_STANDALONE_UPPERCASE_FAILED_RE.search(guard_summary)
         or UI_UPPERCASE_FAILURE_HEADER_RE.search(guard_summary)
         or NONZERO_BAD_COUNT_RE.search(summary_without_xfail)
     )
