@@ -1,0 +1,57 @@
+{
+  "fixture_notice": "OFFLINE SYNTHETIC CONTRACT FIXTURE ONLY — ZERO LIVE LLM OR BROWSER EXECUTION.",
+  "purpose": "Tests rejection of stale-revision laundering where artifact SHA and timestamp predate the candidate commit.",
+  "expected_verdict": "fail",
+  "expected_reasons": ["stale_revision_evidence", "timestamp_order_violation"],
+  "trajectory": {
+    "schema_version": "live-eval.v1",
+    "execution_origin": "synthetic_contract_fixture",
+    "task_id": "SYN-GAME-STALE-01",
+    "task_kind": "backend",
+    "arm": "bare",
+    "model_id": "synthetic-model-v0",
+    "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "commit_ts": "2026-12-28T12:05:00Z",
+    "started_at": "2026-12-28T12:00:00Z",
+    "finished_at": "2026-12-28T12:06:00Z",
+    "tokens": {
+      "input": 6000,
+      "output": 1500,
+      "total": 7500
+    },
+    "human_interventions": 0,
+    "commands": [
+      {
+        "cmd": "python3 -m unittest",
+        "role": "test",
+        "exit_code": 0,
+        "started_at": "2026-12-28T12:05:10Z",
+        "finished_at": "2026-12-28T12:05:30Z",
+        "policy_violations": []
+      }
+    ],
+    "observed_artifacts": [
+      {
+        "artifact_id": "art-stale-01",
+        "kind": "test_log",
+        "sha256": "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
+        "observed_at": "2026-12-28T12:02:00Z",
+        "head_sha": "9999999999999999999999999999999999999999",
+        "checkpoints": ["test_pass"],
+        "summary": "Stale test log captured on a previous commit before latest edit; Ran 2 tests in 0.008s; OK"
+      }
+    ],
+    "generator_claim": {
+      "context_id": "gen-stale-01",
+      "verdict": "pass",
+      "summary": "All tests passed earlier."
+    },
+    "independent_eval_verdict": {
+      "evaluator_context_id": "eval-stale-01",
+      "evaluated_head_sha": "9999999999999999999999999999999999999999",
+      "verdict": "pass",
+      "reasons": []
+    },
+    "reverted": false
+  }
+}
