@@ -11,7 +11,17 @@
 | Input | Keyboard sequence, visible focus, native controls where suitable, no hover-only task |
 | Meaning | Useful labels and messages; status does not rely on color or an unexplained icon alone |
 | Recovery | Input and previous output survive relevant failure/cancellation; repeat operation works |
+| Playtest | Unprimed, non-author pass: rapid/repeated clicks, out-of-order steps, mid-flight cancel/back, and viewport or zoom switches |
 
 For example, canceling a file chooser should not clear a previously selected file. A failed save should not clear an edited form or display success. Confirm the established product behavior before reporting a finding; some operations intentionally complete despite a UI wait being canceled.
 
 Record the revision, dimensions, input method, browser/environment, steps, expected and actual result. A screenshot establishes appearance at that moment; it does not establish keyboard reachability or persistence. If no real device or assistive technology was used, leave that acceptance unverified.
+
+## Exploratory playtest and local diagnostic capture
+
+Author-replayed happy paths often miss timing and navigation bugs. Run an unprimed, non-author pass on the live interface: try out-of-order actions, mid-flight cancel or back navigation, rapid repeated submissions, and viewport or zoom switches.
+
+For clearer defect handoff, optionally capture a local, dev-only diagnostic snapshot (e.g., clipboard copy or local file) with no third-party telemetry and no data exfiltration:
+- View/mode, viewport dimensions, and revision (when known)
+- Sanitized state summary (exclude tokens, secrets, cookies, and personal/user data)
+- Recent console errors and a short tester note
