@@ -10,6 +10,7 @@ license: "MIT"
 2. Walk the primary task and relevant empty, loading, success, error, cancellation, and retry states. Confirm that displayed success corresponds to the operation's actual result.
 3. Check the changed interface at relevant widths, orientations, text lengths, and zoom levels. Use keyboard and available touch input; verify readable labels, visible focus, sensible focus return, and access to essential actions.
 4. Keep read and write status distinguishable. Check that late results do not replace newer state and that failure or cancellation preserves previous input and successful output according to the product contract.
-5. Verify in the actual interface where available, check console errors, and report exact environment and gaps. Use [the guide](references/guide.md) for a focused checklist.
+5. Run a short exploratory playtest from an unprimed, non-author perspective: try out-of-order, interrupted, and repeated actions on the live interface rather than only replaying the author's happy path.
+6. Verify in the actual interface where available, check console errors, and report exact environment and gaps. Optionally capture a local, dev-only diagnostic snapshot (view/mode, viewport, sanitized state summary, console errors, tester note) without exfiltrating user data or requiring third-party telemetry. Use [the guide](references/guide.md) for a focused checklist.
 
 Reuse the host project's components and acceptance criteria. Do not impose a framework, color scheme, language count, package manager, media workflow, or deployment policy. Simulated viewport and input evidence must retain those limits.
