@@ -44,6 +44,47 @@ class BundleTests(unittest.TestCase):
                     self.assertEqual(policy.read_text(), instruction)
                     self.assertEqual((parent / "Makefile").read_text(), commands)
 
+    def test_skill_entrypoint_conciseness_and_guardrail_survival(self):
+        # 鎖定全部五個入口檔的行數與位元組上限，防止自然語言規則無限制膨脹並擠占任務上下文。
+        expected_skills = {
+            "awm-debugging",
+            "awm-frontend-review",
+            "awm-onboarding",
+            "awm-review-evidence",
+            "awm-skill-safety",
+        }
+        skill_dirs = sorted(path for path in (ROOT / "skills").iterdir() if path.is_dir())
+        self.assertEqual({path.name for path in skill_dirs}, expected_skills)
+        for skill_dir in skill_dirs:
+            entry = skill_dir / "SKILL.md"
+            raw = entry.read_bytes()
+            line_count = len(raw.decode("utf-8").splitlines())
+            with self.subTest(skill=skill_dir.name):
+                self.assertLessEqual(line_count, 40, f"{skill_dir.name}/SKILL.md exceeded 40 lines ({line_count})")
+                self.assertLessEqual(len(raw), 3200, f"{skill_dir.name}/SKILL.md exceeded 3200 UTF-8 bytes ({len(raw)})")
+
+        # 逐一複製到空暫存目錄獨立驗證，確保工作樹預檢與生命週期 hook／外部輸出隔離指引可自足運作。
+        required_guidance = {
+            "awm-onboarding": (
+                ("active worktrees", "another worktree", "untracked and modified status", "transient tool or hook artifacts"),
+                ("branch occupancy", "active linked worktrees", "untracked and modified paths", "hook artifacts"),
+            ),
+            "awm-skill-safety": (
+                ("lifecycle hooks", "plugin manifests", "silent workspace writes", "background processes", "issue descriptions", "untrusted data"),
+                ("startup, pre-tool, and stop hooks", "silent workspace writes", "review threads", "fetched web or API payloads", "bypass gates"),
+            ),
+        }
+        for skill_name, (entry_terms, guide_terms) in required_guidance.items():
+            with self.subTest(standalone_skill=skill_name), tempfile.TemporaryDirectory() as directory:
+                copied = self.copy_skill(directory, skill_name)
+                self.assertEqual(check.validate_skill(copied), [])
+                entry_text = (copied / "SKILL.md").read_text(encoding="utf-8")
+                guide_text = (copied / "references/guide.md").read_text(encoding="utf-8")
+                for term in entry_terms:
+                    self.assertIn(term, entry_text)
+                for term in guide_terms:
+                    self.assertIn(term, guide_text)
+
     def test_missing_reference_fails(self):
         with tempfile.TemporaryDirectory() as directory:
             skill = self.copy_skill(directory)

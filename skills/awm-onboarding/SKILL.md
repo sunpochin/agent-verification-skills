@@ -8,10 +8,10 @@ license: "MIT"
 
 Find the smallest reliable map for the requested task. This method does not supply project policy or authorize changes to other repositories.
 
-1. Establish the requested outcome, repository root, current revision, and existing changes. Preserve work that is not part of the request.
+1. Establish the requested outcome, repository root, current revision, existing changes, and active worktrees before switching branches or editing. Preserve work that is not part of the request, and avoid mutating a shared dirty checkout or colliding with a branch already checked out in another worktree.
 2. Read applicable project instructions and the repository's documented entry point. Follow its links only as needed; do not assume a particular rule filename, documentation layout, package manager, or branch model.
 3. Trace the relevant entry point, shared implementation, callers, data boundary, and existing checks. Distinguish current behavior from plans and historical evidence.
-4. Identify local commands and prerequisites from owning configuration. Read commands before running them; do not install tools, load credentials, or contact external services merely because an old guide says to.
+4. Identify local commands and prerequisites from owning configuration. Read commands before running them; do not install tools, load credentials, or contact external services merely because an old guide says to. Snapshot untracked and modified status before and after running unfamiliar local tools or checks so transient tool or hook artifacts dropped into the repository are caught and never committed.
 5. State the intended result, focused change, validation, and material gaps. Continue authorized work; ask only for information or approval that the next action actually needs.
 
 For an unfamiliar layout or handoff, read [the guide](references/guide.md). Report concrete paths and findings, rather than a generic repository tour.

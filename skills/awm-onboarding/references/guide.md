@@ -11,8 +11,14 @@ Start with the requested behavior, then collect only evidence that changes the i
 | What actually runs? | Entry points, imports, configuration, existing commands and tests |
 | Who else uses it? | Callers, shared state owners, public interfaces, persistence format |
 | What must survive? | Existing changes, user data, previous successful output, compatibility |
+| Is the checkout safe to touch? | Working-tree status, active worktree list, and branch occupancy before switching or editing |
 | How will success be observed? | An existing behavior check and its actual prerequisites |
 
 A missing conventional filename is not an instruction failure. A Python service, static website, and command-line utility can have different maps. Search for the owning source instead of creating a new convention to satisfy this method.
+
+Workspace and check hygiene:
+
+- **Preflight branch and worktree occupancy**: Before switching branches or editing in a shared repository, inspect working-tree status and active linked worktrees so you do not overwrite unrelated dirty edits or collide with a branch already checked out elsewhere.
+- **Verify pre/post-check cleanliness**: Snapshot untracked and modified paths before running unfamiliar local tools or checks, then re-check afterward so transient caches, state directories, or hook artifacts dropped into the repository are removed or excluded rather than committed.
 
 Handoff: record the goal, exact revision and working-tree state, relevant paths, decisions, checks and results, gaps, and next action. Keep durable design in the project's chosen documentation location; link to it rather than duplicating an entire specification into chat.
