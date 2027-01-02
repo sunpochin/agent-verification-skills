@@ -219,10 +219,11 @@ def is_valid_sha256(value: Any) -> bool:
 
 
 def is_safe_relative_posix_path(value: Any, *, allow_trailing_slash: bool = False) -> bool:
-    """驗證相對 POSIX 路徑：拒絕空字串、外圍空白、絕對／家目錄／Windows 磁碟前綴、反斜線、. 與 .. 區段及隱形字元。"""
+    """驗證相對 POSIX 路徑：拒絕空字串、外圍空白、內嵌換行／定位字元、絕對／家目錄／Windows 磁碟前綴、反斜線、. 與 .. 區段及隱形字元。"""
     if not isinstance(value, str) or not value or value != value.strip():
         return False
-    if find_unicode_hazards(value):
+    # CONTROL_CHAR_RE 為支援多行摘要而放行 \r/\n/\t，路徑欄位必須額外嚴格禁止內嵌控制空白。
+    if any(ch in value for ch in ("\r", "\n", "\t")) or find_unicode_hazards(value):
         return False
     if value.startswith(("/", "~")) or "\\" in value or WINDOWS_DRIVE_PREFIX_RE.match(value):
         return False
