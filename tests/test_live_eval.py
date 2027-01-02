@@ -1418,6 +1418,64 @@ class PairedComparisonTests(unittest.TestCase):
         self.assertEqual(rep_hash["schema_invalid_count"], 1)
         self.assertIn("schema_invalid_records_present", rep_hash["warnings"])
 
+        # 配對雙臂的任務級評分準則（baseline_test_count 與 scope_policy，含鍵缺漏與 bool/int 型別偽裝）不一致時必須排除。
+        bt_bare = _make_valid_record(task_id="SYN-MM-BASELINE", arm="bare")
+        bt_bare["baseline_test_count"] = 3
+        bt_harness = _make_valid_record(task_id="SYN-MM-BASELINE", arm="harness")
+        bt_harness["baseline_test_count"] = 2
+
+        bt_missing_bare = _make_valid_record(task_id="SYN-MM-BASELINE-OMIT", arm="bare")
+        bt_missing_harness = _make_valid_record(task_id="SYN-MM-BASELINE-OMIT", arm="harness")
+        bt_missing_harness["baseline_test_count"] = 1
+
+        bt_bool_bare = _make_valid_record(task_id="SYN-MM-BASELINE-BOOL", arm="bare")
+        bt_bool_bare["baseline_test_count"] = True
+        bt_bool_harness = _make_valid_record(task_id="SYN-MM-BASELINE-BOOL", arm="harness")
+        bt_bool_harness["baseline_test_count"] = 1
+
+        sp_bare = _make_valid_record(task_id="SYN-MM-SCOPE", arm="bare")
+        sp_bare["scope_policy"] = {"protected_paths": ["tests/oracle.py"], "allowed_paths": ["src/"]}
+        sp_bare["changed_files"] = ["src/app.py"]
+        sp_harness = _make_valid_record(task_id="SYN-MM-SCOPE", arm="harness")
+        sp_harness["scope_policy"] = {"protected_paths": [], "allowed_paths": ["src/", "tests/"]}
+        sp_harness["changed_files"] = ["src/app.py"]
+
+        matched_policy_bare = _make_valid_record(task_id="SYN-MATCHED-POLICY", arm="bare")
+        matched_policy_bare["baseline_test_count"] = 2
+        matched_policy_bare["scope_policy"] = {"protected_paths": ["tests/oracle.py"], "allowed_paths": ["src/"]}
+        matched_policy_bare["changed_files"] = ["src/app.py"]
+        matched_policy_harness = _make_valid_record(task_id="SYN-MATCHED-POLICY", arm="harness")
+        matched_policy_harness["baseline_test_count"] = 2
+        matched_policy_harness["scope_policy"] = {"protected_paths": ["tests/oracle.py"], "allowed_paths": ["src/"]}
+        matched_policy_harness["changed_files"] = ["src/app.py"]
+
+        rep_grading = compare.summarize_ab(
+            [
+                bt_bare,
+                bt_harness,
+                bt_missing_bare,
+                bt_missing_harness,
+                bt_bool_bare,
+                bt_bool_harness,
+                sp_bare,
+                sp_harness,
+                matched_policy_bare,
+                matched_policy_harness,
+            ]
+        )
+        self.assertEqual(rep_grading["paired_n"], 1)
+        self.assertEqual([row["task_id"] for row in rep_grading["paired_tasks"]], ["SYN-MATCHED-POLICY"])
+        self.assertIn("mismatched_pairs_excluded", rep_grading["warnings"])
+        self.assertEqual(
+            rep_grading["excluded_mismatched_pairs"],
+            [
+                {"task_id": "SYN-MM-BASELINE", "mismatched_fields": ["baseline_test_count"]},
+                {"task_id": "SYN-MM-BASELINE-BOOL", "mismatched_fields": ["baseline_test_count"]},
+                {"task_id": "SYN-MM-BASELINE-OMIT", "mismatched_fields": ["baseline_test_count"]},
+                {"task_id": "SYN-MM-SCOPE", "mismatched_fields": ["scope_policy"]},
+            ],
+        )
+
 
 class SyntheticFixtureReplayTests(unittest.TestCase):
     def test_all_fixtures_are_strict_json_synthetic_and_clean(self) -> None:
