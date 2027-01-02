@@ -190,6 +190,36 @@ def _has_verified_nonzero_test_summary(summary: Any) -> bool:
     return _extract_verified_effective_test_count(summary) is not None
 
 
+def _has_deflated_zero_test_count(summary: Any, guard_summary: str) -> bool:
+    """判定含 Ran N tests 的輔助紀錄是否因 skipped / expected failures 扣減至 <= 0（區分『僅缺獨立 OK』與『實質零有效測試』）。"""
+    if not isinstance(summary, str):
+        return False
+    ran_counts: list[int] = []
+    for text in (summary, guard_summary):
+        for match in NONZERO_TEST_RUN_RE.finditer(text):
+            parsed = _parse_bounded_count(match.group(1))
+            if parsed is None:
+                return True
+            ran_counts.append(parsed)
+    if not ran_counts:
+        return False
+    skipped_count = 0
+    for match in SKIPPED_TEST_RUN_RE.finditer(guard_summary):
+        parsed = _parse_bounded_count(match.group(1))
+        if parsed is None:
+            return True
+        if parsed > skipped_count:
+            skipped_count = parsed
+    xfail_count = 0
+    for match in EXPECTED_FAILURES_RUN_RE.finditer(guard_summary):
+        parsed = _parse_bounded_count(match.group(1))
+        if parsed is None:
+            return True
+        if parsed > xfail_count:
+            xfail_count = parsed
+    return (min(ran_counts) - skipped_count - xfail_count) <= 0
+
+
 @dataclass(frozen=True)
 class EvaluationResult:
     """獨立評分器的不可變判定結果；不採信 generator 自述。"""
@@ -509,16 +539,10 @@ def evaluate_trajectory(record: Any) -> EvaluationResult:
                     and (belongs_to_latest_primary or not has_fresh_passing_primary)
                     and (
                         kind == "test_log"
-                        or (
-                            isinstance(summary_text, str)
-                            and bool(
-                                NONZERO_TEST_RUN_RE.search(summary_text)
-                                or NONZERO_TEST_RUN_RE.search(guard_summary)
-                            )
-                        )
+                        or _has_deflated_zero_test_count(summary_text, guard_summary)
                     )
                 ):
-                    # test_log 未記錄有效實跑數，或 process_log 雖含 Ran N tests 卻因全數 skipped/xfail 扣減至 <= 0，皆須攔截為零有效測試。
+                    # test_log 未記錄有效實跑數，或 process_log 雖含 Ran N tests 卻因全數 skipped/xfail 扣減至 <= 0（而非僅缺獨立 OK），皆攔截為零有效測試。
                     explicit_zero_test_artifact_count += 1
         # UI 旅程檢核點只接受已驗證且屬於最新 browser_eval（或無新鮮通過指令時供診斷缺漏）的 UI 產物，且摘要不得含結構化失敗標記。
         if artifact_verified and kind_is_ui:

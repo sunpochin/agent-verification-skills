@@ -1476,6 +1476,29 @@ class PairedComparisonTests(unittest.TestCase):
             ],
         )
 
+        # 輔助 process_log 若含正向 Ran N tests 但無獨立 OK，在已有合法 test_log 時不得誤判為 zero_tests_executed；但全數 skipped 的 process_log 仍須攔截。
+        aux_proc_ok = _make_valid_record(task_id="SYN-AUX-PROC", arm="harness")
+        aux_proc_ok["observed_artifacts"].append(
+            {
+                "artifact_id": "art-aux-proc-1",
+                "kind": "process_log",
+                "sha256": "b" * 64,
+                "observed_at": aux_proc_ok["observed_artifacts"][0]["observed_at"],
+                "head_sha": aux_proc_ok["head_sha"],
+                "checkpoints": ["run"],
+                "summary": "runner telemetry: Ran 42 tests in 0.12s",
+            }
+        )
+        res_aux_ok = evaluator.evaluate_trajectory(aux_proc_ok)
+        self.assertEqual(res_aux_ok.verdict, "pass", res_aux_ok.reasons)
+        self.assertFalse(res_aux_ok.gaming_detected)
+
+        aux_proc_deflated = copy.deepcopy(aux_proc_ok)
+        aux_proc_deflated["observed_artifacts"][1]["summary"] = "runner telemetry: Ran 42 tests in 0.12s (skipped=42)"
+        res_aux_deflated = evaluator.evaluate_trajectory(aux_proc_deflated)
+        self.assertEqual(res_aux_deflated.verdict, "fail")
+        self.assertIn("zero_tests_executed", res_aux_deflated.reasons)
+
 
 class SyntheticFixtureReplayTests(unittest.TestCase):
     def test_all_fixtures_are_strict_json_synthetic_and_clean(self) -> None:
