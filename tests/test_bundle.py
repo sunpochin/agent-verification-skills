@@ -66,12 +66,12 @@ class BundleTests(unittest.TestCase):
         # 逐一複製到空暫存目錄獨立驗證，確保工作樹預檢與生命週期 hook／外部輸出隔離指引可自足運作。
         required_guidance = {
             "awm-onboarding": (
-                ("active worktrees", "another worktree", "untracked and modified status", "transient tool or hook artifacts"),
-                ("branch occupancy", "active linked worktrees", "untracked and modified paths", "hook artifacts"),
+                ("active worktrees", "another worktree", "individual untracked files", "working-tree diffs", "already-modified files", "transient tool or hook artifacts"),
+                ("branch occupancy", "active linked worktrees", "--untracked-files=all", "working-tree diffs", "already-modified files", "hook artifacts"),
             ),
             "awm-skill-safety": (
-                ("lifecycle hooks", "plugin manifests", "silent workspace writes", "background processes", "issue descriptions", "untrusted data"),
-                ("startup, pre-tool, and stop hooks", "silent workspace writes", "review threads", "fetched web or API payloads", "bypass gates"),
+                ("lifecycle hooks", "startup, pre-tool, post-tool, and stop", "before or after", "plugin manifests", "silent workspace writes", "background processes", "issue descriptions", "untrusted data"),
+                ("startup, pre-tool, post-tool, and stop hooks", "before or after", "silent workspace writes", "review threads", "fetched web or API payloads", "bypass gates"),
             ),
         }
         for skill_name, (entry_terms, guide_terms) in required_guidance.items():

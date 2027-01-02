@@ -19,6 +19,6 @@ A missing conventional filename is not an instruction failure. A Python service,
 Workspace and check hygiene:
 
 - **Preflight branch and worktree occupancy**: Before switching branches or editing in a shared repository, inspect working-tree status and active linked worktrees so you do not overwrite unrelated dirty edits or collide with a branch already checked out elsewhere.
-- **Verify pre/post-check cleanliness**: Snapshot untracked and modified paths before running unfamiliar local tools or checks, then re-check afterward so transient caches, state directories, or hook artifacts dropped into the repository are removed or excluded rather than committed.
+- **Verify pre/post-check cleanliness**: Snapshot individual untracked files (for example, `git status --short --untracked-files=all` rather than directory-collapsed status output) and working-tree diffs or file contents before running unfamiliar local tools or checks, then compare afterward so transient caches, nested hook artifacts, or unintended edits inside already-modified files are removed or reverted rather than committed.
 
 Handoff: record the goal, exact revision and working-tree state, relevant paths, decisions, checks and results, gaps, and next action. Keep durable design in the project's chosen documentation location; link to it rather than duplicating an entire specification into chat.
