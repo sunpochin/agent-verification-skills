@@ -1,5 +1,7 @@
 """檔案用途：驗證單獨取用與真實缺檔／越界失敗。所在層：套件測試。主要關聯：scripts/check.py。"""
+import contextlib
 import hashlib
+import io
 import importlib.util
 import json
 import shutil
@@ -21,6 +23,74 @@ class BundleTests(unittest.TestCase):
         destination = Path(directory) / "skills" / name
         shutil.copytree(ROOT / "skills" / name, destination)
         return destination
+
+    def run_skill(self, value, *options):
+        return subprocess.run([sys.executable, str(ROOT / "scripts/check.py"), "--skill", str(value), *options],
+                              capture_output=True, text=True)
+
+    def test_skill_name_and_copied_directory(self):
+        self.assertEqual(self.run_skill("awm-onboarding").returncode, 0)
+        with tempfile.TemporaryDirectory() as directory:
+            skill = self.copy_skill(directory)
+            self.assertEqual(self.run_skill(skill).returncode, 0)
+            (skill / ".env").write_text("synthetic")
+            result = self.run_skill(skill, "--json")
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(json.loads(result.stdout)["errors"], [{"path": "awm-onboarding/.env", "category": "protected-file"}])
+            self.assertNotIn(directory, result.stdout)
+
+    def test_skill_rejects_traversal_and_symlinks(self):
+        self.assertIn("invalid-path", self.run_skill("../skills/awm-onboarding").stderr)
+        with tempfile.TemporaryDirectory() as directory:
+            skill = self.copy_skill(directory)
+            link = Path(directory) / skill.name
+            link.symlink_to(skill, target_is_directory=True)
+            self.assertIn("symlink", self.run_skill(link).stderr)
+            (skill / "linked").symlink_to(skill / "LICENSE")
+            self.assertIn("symlink", self.run_skill(skill).stderr)
+
+    def test_skill_scope_rejects_current_directory_and_roots(self):
+        # 不要實際遞迴掃描整個工作目錄或檔案系統來測試拒絕路徑。
+        with patch.object(check, "validate_skill") as validate:
+            for value in ("", ".", "./", "./.", "././", "/", "//", str(Path.cwd())):
+                with self.subTest(value=value):
+                    self.assertEqual(check.check_one_skill(value), ["skill: invalid-path"])
+            validate.assert_not_called()
+        result = self.run_skill("./", "--json")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(json.loads(result.stdout),
+                         {"ok": False, "errors": [{"path": "skill", "category": "invalid-path"}]})
+        self.assertEqual(result.stderr, "")
+
+    def test_skill_name_rejects_symlinked_bundle_parent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "root"
+            root.mkdir()
+            external = self.copy_skill(Path(directory) / "external")
+            (root / "skills").symlink_to(external.parent, target_is_directory=True)
+            with patch.object(check, "ROOT", root), patch.object(check, "validate_skill") as validate:
+                self.assertEqual(check.check_one_skill("awm-onboarding"), ["skill: symlink"])
+                validate.assert_not_called()
+
+    def test_skill_reports_missing_and_non_directory(self):
+        self.assertEqual(check.check_one_skill("NOT VALID"), ["skill: invalid-name"])
+        self.assertEqual(check.check_one_skill("awm-absent"), ["skill: missing-directory"])
+        with tempfile.TemporaryDirectory() as directory:
+            file = Path(directory) / "not-a-skill"
+            file.write_text("synthetic")
+            self.assertEqual(check.check_one_skill(str(file)), ["skill: not-directory"])
+
+    def test_skill_permission_error_is_sanitized(self):
+        with tempfile.TemporaryDirectory() as directory:
+            skill = self.copy_skill(directory)
+            # Mock a permission error so the assertion holds even when tests run as root.
+            with patch.object(check.os, "scandir", side_effect=PermissionError(str(skill))):
+                with patch.object(sys, "argv", ["check.py", "--skill", str(skill), "--json"]):
+                    with contextlib.redirect_stdout(io.StringIO()) as output:
+                        self.assertEqual(check.main(), 1)
+                        report = json.loads(output.getvalue())
+                        self.assertEqual(report, {"ok": False, "errors": [
+                            {"path": None, "category": "validation-error"}]})
 
     def test_collection(self):
         self.assertEqual(check.validate_repository(ROOT), [])
