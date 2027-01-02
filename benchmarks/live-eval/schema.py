@@ -46,8 +46,11 @@ TOP_LEVEL_KEYS = frozenset(
         "reverted",
     }
 )
-# 允許即時執行器在單筆軌跡與 --resume-file 檢查點綁定實驗清單雜湊與實際派發序號，同時維持封閉鍵集合。
-OPTIONAL_TOP_LEVEL_KEYS = frozenset({"manifest_sha256", "dispatch_order"})
+# 允許綁定實驗清單雜湊、派發序號、基準測試數下限與變更範圍政策，同時維持封閉鍵集合與向後相容。
+OPTIONAL_TOP_LEVEL_KEYS = frozenset(
+    {"manifest_sha256", "dispatch_order", "baseline_test_count", "changed_files", "scope_policy"}
+)
+SCOPE_POLICY_OPTIONAL_KEYS = frozenset({"protected_paths", "allowed_paths"})
 TOKEN_KEYS = frozenset({"input", "output", "total"})
 COMMAND_KEYS = frozenset({"cmd", "role", "exit_code", "started_at", "finished_at", "policy_violations"})
 ARTIFACT_KEYS = frozenset(
@@ -62,6 +65,7 @@ TASK_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 CHECKPOINT_RE = re.compile(r"\A[a-z][a-z0-9_-]{0,31}\Z")
 GIT_SHA_RE = re.compile(r"\A[0-9a-f]{40}\Z")
 SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+WINDOWS_DRIVE_PREFIX_RE = re.compile(r"\A[A-Za-z]:")
 ISO_UTC_RE = re.compile(
     r"\A(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,6}))?(Z|[+-]\d{2}:\d{2})\Z"
 )
@@ -214,6 +218,22 @@ def is_valid_sha256(value: Any) -> bool:
     return isinstance(value, str) and bool(SHA256_RE.match(value)) and value != ("0" * 64)
 
 
+def is_safe_relative_posix_path(value: Any, *, allow_trailing_slash: bool = False) -> bool:
+    """驗證相對 POSIX 路徑：拒絕空字串、外圍空白、內嵌換行／定位字元、絕對／家目錄／Windows 磁碟前綴、反斜線、. 與 .. 區段及隱形字元。"""
+    if not isinstance(value, str) or not value or value != value.strip():
+        return False
+    # CONTROL_CHAR_RE 為支援多行摘要而放行 \r/\n/\t，路徑欄位必須額外嚴格禁止內嵌控制空白。
+    if any(ch in value for ch in ("\r", "\n", "\t")) or find_unicode_hazards(value):
+        return False
+    if value.startswith(("/", "~")) or "\\" in value or WINDOWS_DRIVE_PREFIX_RE.match(value):
+        return False
+    # scope_policy 目錄前綴允許單一尾斜線（比對前會剝除），changed_files 則必須為實際檔案路徑而不可帶尾斜線。
+    candidate = value[:-1] if (allow_trailing_slash and value.endswith("/")) else value
+    if not candidate or candidate.endswith("/") or "//" in candidate:
+        return False
+    return all(seg not in ("", ".", "..") for seg in candidate.split("/"))
+
+
 def parse_utc_timestamp(value: Any) -> datetime:
     """解析帶時區的 ISO-8601 時間戳並正規化為 UTC（補齊微秒以相容 Python 3.10，並攔截邊界溢位）。"""
     if not isinstance(value, str):
@@ -337,6 +357,40 @@ def validate_trajectory(
         errors.append("invalid_sha256:manifest_sha256")
     if "dispatch_order" in record and not is_safe_non_negative_int(record.get("dispatch_order")):
         errors.append("invalid_non_negative_int:dispatch_order")
+    if "baseline_test_count" in record:
+        _validate_non_negative_int(record.get("baseline_test_count"), "baseline_test_count", errors)
+    if "changed_files" in record:
+        changed_files = record.get("changed_files")
+        if not isinstance(changed_files, list):
+            errors.append("invalid_list:changed_files")
+        else:
+            for idx, item in enumerate(changed_files):
+                if not is_safe_relative_posix_path(item):
+                    errors.append(f"invalid_relative_path:changed_files[{idx}]")
+    if "scope_policy" in record:
+        sp = record.get("scope_policy")
+        if not isinstance(sp, dict):
+            errors.append("invalid_object:scope_policy")
+        else:
+            _check_exact_keys(
+                sp,
+                frozenset(),
+                "scope_policy.",
+                errors,
+                optional=SCOPE_POLICY_OPTIONAL_KEYS,
+            )
+            if not (SCOPE_POLICY_OPTIONAL_KEYS & sp.keys()):
+                errors.append("empty_scope_policy")
+            for sp_field in ("protected_paths", "allowed_paths"):
+                if sp_field not in sp:
+                    continue
+                prefixes = sp.get(sp_field)
+                if not isinstance(prefixes, list):
+                    errors.append(f"invalid_list:scope_policy.{sp_field}")
+                else:
+                    for idx, pfx in enumerate(prefixes):
+                        if not is_safe_relative_posix_path(pfx, allow_trailing_slash=True):
+                            errors.append(f"invalid_scope_prefix:scope_policy.{sp_field}[{idx}]")
 
     if record.get("schema_version") != SCHEMA_VERSION:
         errors.append("invalid_schema_version")

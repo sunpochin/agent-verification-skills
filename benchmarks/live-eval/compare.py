@@ -176,6 +176,31 @@ def _rate_block(successes: int, total: int) -> dict[str, Any]:
     }
 
 
+def _strict_pair_value_equal(left: Any, right: Any) -> bool:
+    """以顯式堆疊比對配對控制欄位之精確型別與值，防止 Python bool/int 等價（True == 1）或巢狀政策不一致被放行。"""
+    stack: list[tuple[Any, Any]] = [(left, right)]
+    while stack:
+        a, b = stack.pop()
+        if a is b:
+            continue
+        if type(a) is not type(b):
+            return False
+        if isinstance(a, dict):
+            if a.keys() != b.keys():
+                return False
+            for k in a:
+                stack.append((a[k], b[k]))
+        elif isinstance(a, list):
+            if len(a) != len(b):
+                return False
+            for x, y in zip(a, b):
+                stack.append((x, y))
+        else:
+            if a != b:
+                return False
+    return True
+
+
 def summarize_ab(
     records: Sequence[dict[str, Any]],
     *,
@@ -229,10 +254,21 @@ def summarize_ab(
             continue
         bare_rec = arms_map["bare"][0]
         harness_rec = arms_map["harness"][0]
-        # 因果 A/B 要求配對組在 schema_version、model_id、task_kind、execution_origin 與 manifest_sha256（含鍵是否存在）完全一致，否則排除該對。
+        # 因果 A/B 要求配對組在 schema_version、model_id、task_kind、execution_origin、manifest_sha256 與任務級評分準則（baseline_test_count、scope_policy，含鍵是否存在）完全一致，否則排除該對。
         mismatched_fields: list[str] = []
-        for field in ("schema_version", "model_id", "task_kind", "execution_origin", "manifest_sha256"):
-            if bare_rec.get(field, missing_sentinel) != harness_rec.get(field, missing_sentinel):
+        for field in (
+            "schema_version",
+            "model_id",
+            "task_kind",
+            "execution_origin",
+            "manifest_sha256",
+            "baseline_test_count",
+            "scope_policy",
+        ):
+            if not _strict_pair_value_equal(
+                bare_rec.get(field, missing_sentinel),
+                harness_rec.get(field, missing_sentinel),
+            ):
                 mismatched_fields.append(field)
         if mismatched_fields:
             if "model_id" in mismatched_fields:
