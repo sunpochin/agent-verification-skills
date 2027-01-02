@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import html
 import json
+import os
 import re
 import stat
 import sys
@@ -769,18 +770,32 @@ def validate_repository(root):
 def check_one_skill(value):
     # 單一名稱只在套件內尋找；外部副本必須明確指定路徑。
     target = Path(value)
-    if not value or value == "." or ".." in target.parts:
+    if not target.parts or ".." in target.parts:
         return ["skill: invalid-path"]
     if "/" not in value and "\\" not in value:
         if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", value):
             return ["skill: invalid-name"]
+        # 裸名稱只接受套件原本的 skills 目錄，不跟隨被替換的父層連結。
+        if (ROOT / "skills").is_symlink():
+            return ["skill: symlink"]
         target = ROOT / "skills" / value
     # resolve 會抹掉連結資訊，須先檢查原始路徑。
     if target.is_symlink():
         return ["skill: symlink"]
-    if not target.is_dir():
+    resolved = target.resolve()
+    # 根目錄或目前工作目錄不是明確選定的 skill；在任何遞迴搜尋前拒絕。
+    if resolved == resolved.parent or resolved == Path.cwd().resolve():
+        return ["skill: invalid-path"]
+    try:
+        mode = resolved.stat().st_mode
+    except (FileNotFoundError, NotADirectoryError):
         return ["skill: missing-directory"]
-    return validate_skill(target.resolve())
+    if not stat.S_ISDIR(mode):
+        return ["skill: not-directory"]
+    # pathlib 的 glob/is_file 在部分版本會吞掉權限錯誤；先確認目錄可讀。
+    with os.scandir(resolved) as entries:
+        next(entries, None)
+    return validate_skill(resolved)
 
 
 def json_problem(problem):

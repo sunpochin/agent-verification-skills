@@ -1,5 +1,7 @@
 """檔案用途：驗證單獨取用與真實缺檔／越界失敗。所在層：套件測試。主要關聯：scripts/check.py。"""
+import contextlib
 import hashlib
+import io
 import importlib.util
 import json
 import shutil
@@ -47,6 +49,49 @@ class BundleTests(unittest.TestCase):
             (skill / "linked").symlink_to(skill / "LICENSE")
             self.assertIn("symlink", self.run_skill(skill).stderr)
 
+    def test_skill_scope_rejects_current_directory_and_roots(self):
+        # 不要實際遞迴掃描整個工作目錄或檔案系統來測試拒絕路徑。
+        with patch.object(check, "validate_skill") as validate:
+            for value in ("", ".", "./", "./.", "././", "/", "//", str(Path.cwd())):
+                with self.subTest(value=value):
+                    self.assertEqual(check.check_one_skill(value), ["skill: invalid-path"])
+            validate.assert_not_called()
+        result = self.run_skill("./", "--json")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(json.loads(result.stdout),
+                         {"ok": False, "errors": [{"path": "skill", "category": "invalid-path"}]})
+        self.assertEqual(result.stderr, "")
+
+    def test_skill_name_rejects_symlinked_bundle_parent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "root"
+            root.mkdir()
+            external = self.copy_skill(Path(directory) / "external")
+            (root / "skills").symlink_to(external.parent, target_is_directory=True)
+            with patch.object(check, "ROOT", root), patch.object(check, "validate_skill") as validate:
+                self.assertEqual(check.check_one_skill("awm-onboarding"), ["skill: symlink"])
+                validate.assert_not_called()
+
+    def test_skill_reports_missing_and_non_directory(self):
+        self.assertEqual(check.check_one_skill("NOT VALID"), ["skill: invalid-name"])
+        self.assertEqual(check.check_one_skill("awm-absent"), ["skill: missing-directory"])
+        with tempfile.TemporaryDirectory() as directory:
+            file = Path(directory) / "not-a-skill"
+            file.write_text("synthetic")
+            self.assertEqual(check.check_one_skill(str(file)), ["skill: not-directory"])
+
+    def test_skill_permission_error_is_sanitized(self):
+        with tempfile.TemporaryDirectory() as directory:
+            skill = self.copy_skill(directory)
+            # Mock a permission error so the assertion holds even when tests run as root.
+            with patch.object(check.os, "scandir", side_effect=PermissionError(str(skill))):
+                with patch.object(sys, "argv", ["check.py", "--skill", str(skill), "--json"]):
+                    with contextlib.redirect_stdout(io.StringIO()) as output:
+                        self.assertEqual(check.main(), 1)
+                        report = json.loads(output.getvalue())
+                        self.assertEqual(report, {"ok": False, "errors": [
+                            {"path": None, "category": "validation-error"}]})
+
     def test_collection(self):
         self.assertEqual(check.validate_repository(ROOT), [])
 
@@ -68,6 +113,47 @@ class BundleTests(unittest.TestCase):
                     self.assertEqual(check.validate_skill(skill), [])
                     self.assertEqual(policy.read_text(), instruction)
                     self.assertEqual((parent / "Makefile").read_text(), commands)
+
+    def test_skill_entrypoint_conciseness_and_guardrail_survival(self):
+        # 鎖定全部五個入口檔的行數與位元組上限，防止自然語言規則無限制膨脹並擠占任務上下文。
+        expected_skills = {
+            "awm-debugging",
+            "awm-frontend-review",
+            "awm-onboarding",
+            "awm-review-evidence",
+            "awm-skill-safety",
+        }
+        skill_dirs = sorted(path for path in (ROOT / "skills").iterdir() if path.is_dir())
+        self.assertEqual({path.name for path in skill_dirs}, expected_skills)
+        for skill_dir in skill_dirs:
+            entry = skill_dir / "SKILL.md"
+            raw = entry.read_bytes()
+            line_count = len(raw.decode("utf-8").splitlines())
+            with self.subTest(skill=skill_dir.name):
+                self.assertLessEqual(line_count, 40, f"{skill_dir.name}/SKILL.md exceeded 40 lines ({line_count})")
+                self.assertLessEqual(len(raw), 3200, f"{skill_dir.name}/SKILL.md exceeded 3200 UTF-8 bytes ({len(raw)})")
+
+        # 逐一複製到空暫存目錄獨立驗證，確保工作樹預檢與生命週期 hook／外部輸出隔離指引可自足運作。
+        required_guidance = {
+            "awm-onboarding": (
+                ("active worktrees", "another worktree", "individual untracked files", "working-tree diffs", "already-modified files", "transient tool or hook artifacts"),
+                ("branch occupancy", "active linked worktrees", "--untracked-files=all", "working-tree diffs", "already-modified files", "hook artifacts"),
+            ),
+            "awm-skill-safety": (
+                ("lifecycle hooks", "startup, pre-tool, post-tool, and stop", "before or after", "plugin manifests", "silent workspace writes", "background processes", "issue descriptions", "untrusted data"),
+                ("startup, pre-tool, post-tool, and stop hooks", "before or after", "silent workspace writes", "review threads", "fetched web or API payloads", "bypass gates"),
+            ),
+        }
+        for skill_name, (entry_terms, guide_terms) in required_guidance.items():
+            with self.subTest(standalone_skill=skill_name), tempfile.TemporaryDirectory() as directory:
+                copied = self.copy_skill(directory, skill_name)
+                self.assertEqual(check.validate_skill(copied), [])
+                entry_text = (copied / "SKILL.md").read_text(encoding="utf-8")
+                guide_text = (copied / "references/guide.md").read_text(encoding="utf-8")
+                for term in entry_terms:
+                    self.assertIn(term, entry_text)
+                for term in guide_terms:
+                    self.assertIn(term, guide_text)
 
     def test_missing_reference_fails(self):
         with tempfile.TemporaryDirectory() as directory:
